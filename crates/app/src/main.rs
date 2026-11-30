@@ -676,6 +676,7 @@ fn run() -> Result<(), slint::PlatformError> {
     window.set_version(env!("CARGO_PKG_VERSION").into());
     // Wayland compositors pick the taskbar icon from the desktop entry whose name matches the app id.
     slint::set_xdg_app_id("sebwatch")?;
+    theme.set_windows(cfg!(windows));
     theme.set_desktop_dark(platform::theme::dark());
     let weak = window.as_weak();
     platform::theme::watch(move |dark| {

@@ -252,6 +252,16 @@ fn toggle(ui: &MainWindow, key: &str) {
     });
 }
 
+/// Each theme: its choice, whether on Windows, its files' name and the window's size, which in
+/// SebChat adds its 9 px shadow (#132).
+const THEMES: [(ThemeChoice, bool, &str, u32, u32); 5] = [
+    (ThemeChoice::Light, false, "light", 1000, 844),
+    (ThemeChoice::Dark, false, "dark", 1000, 844),
+    (ThemeChoice::Light, true, "windows-light", 1000, 844),
+    (ThemeChoice::Dark, true, "windows-dark", 1000, 844),
+    (ThemeChoice::Sebchat, false, "sebchat", 1009, 853),
+];
+
 #[test]
 #[ignore = "writes PNG files; run through scripts/screenshots"]
 fn screenshots() {
@@ -267,16 +277,12 @@ fn screenshots() {
     }))
     .unwrap();
 
-    // The same window as seen in each theme, as SebWatch restores it; SebChat's size adds its
-    // 9 px shadow (#132).
-    for (choice, name, width, height) in [
-        (ThemeChoice::Light, "light", 1000, 844),
-        (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
-    ] {
+    // The same window as seen in each theme, as SebWatch restores it.
+    for (choice, windows, name, width, height) in THEMES {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.global::<Theme>().set_choice(choice);
+        ui.global::<Theme>().set_windows(windows);
         crate::setup(
             &ui,
             crate::sample::snapshot(),
@@ -610,7 +616,7 @@ fn screenshots() {
         window.set_size(PhysicalSize::new(shot.width, shot.height));
         ui.set_page(2);
         shot.render();
-        if choice == ThemeChoice::Light {
+        if name == "light" {
             // Back out, over the Other used space row: what it holds.
             ui.invoke_disk_crumb(0);
             shot.render();
@@ -641,7 +647,7 @@ fn screenshots() {
         shot.pointer(4.0, 4.0, false);
         ui.set_page(0);
 
-        if choice == ThemeChoice::Light {
+        if name == "light" {
             // The menu button, left of the title bar's three 24 px buttons.
             shot.pointer(1000.0 - 110.0, 15.0, true);
             shot.save(&shot.render(), &dir.join("app-light-menu.png"));
@@ -805,14 +811,11 @@ fn screenshots() {
     // header, table): the swap popup, the tiles and the header with their tooltips open at once,
     // the Android emulator's row, its leftover row with the tooltip, the search field, then the
     // menu.
-    for (choice, name, width, height) in [
-        (ThemeChoice::Light, "light", 1000, 844),
-        (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
-    ] {
+    for (choice, windows, name, width, height) in THEMES {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.global::<Theme>().set_choice(choice);
+        ui.global::<Theme>().set_windows(windows);
         crate::setup(
             &ui,
             crate::sample::snapshot(),
@@ -934,7 +937,7 @@ fn screenshots() {
         for _ in 0..5 {
             shot.tap(Key::Backtab);
         }
-        if choice == ThemeChoice::Light {
+        if name == "light" {
             shot.save(&shot.render(), &dir.join("focus-search-light.png"));
         }
         let button = ElementHandle::find_by_accessible_label(&ui, "Menu")
@@ -967,14 +970,11 @@ fn screenshots() {
     // #42 and #63: the qemu process selected, with End and Kill beside the search field; its
     // menu from the menu key; Kill asked from Shift+Delete; End's strip 5 s on; the app selected
     // in a narrow window; then paused, with netsimd ended. Nothing is ended or killed.
-    for (choice, name, width, height) in [
-        (ThemeChoice::Light, "light", 1000, 844),
-        (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
-    ] {
+    for (choice, windows, name, width, height) in THEMES {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.global::<Theme>().set_choice(choice);
+        ui.global::<Theme>().set_windows(windows);
         crate::setup(
             &ui,
             crate::sample::snapshot(),
@@ -1437,7 +1437,7 @@ fn bars_stay_inside_their_cards() {
 
 /// #132: in a window of the same size, SebChat's tiles, bars and table sit where Breeze Light's
 /// do: its 3 px outline and its own title bar take their room from the margins, not from the
-/// contents. Across, exactly; down, within 1 px, and only with the desktop's Noto Sans, which
+/// contents. Windows Light's too (#114), with its smaller Segoe UI. Across, exactly; down, within 1 px, and only with the desktop's Noto Sans, which
 /// SebChat was matched to: Breeze's heights follow the system's font.
 #[test]
 fn sebchat_lines_up_with_breeze() {
@@ -1635,6 +1635,12 @@ fn sebchat_lines_up_with_breeze() {
     shot.render();
     let (light_across, light_down) = measure(&ui);
     let (light_popups, light_short) = popups(&shot, 0);
+    ui.global::<Theme>().set_windows(true);
+    shot.render();
+    let (windows_across, windows_down) = measure(&ui);
+    assert_eq!(windows_across, light_across, "Windows Light across");
+    let (windows_popups, windows_short) = popups(&shot, 0);
+    ui.global::<Theme>().set_windows(false);
     ui.global::<Theme>().set_choice(ThemeChoice::Sebchat);
     let drop = ui.global::<WindowFrame>().get_drop() as u32;
     let sebchat = Shot {
@@ -1685,11 +1691,16 @@ fn sebchat_lines_up_with_breeze() {
         "a tooltip at the right edge stays off the shadow"
     );
     sebchat.pointer(4.0, 4.0, false);
-    for ((name, a, tolerance), (_, b, _)) in sebchat_popups.iter().zip(&light_popups) {
-        assert!(
-            (a - b).abs() <= *tolerance,
-            "{name}: SebChat {a}, Breeze Light {b}"
-        );
+    for (theme, popups) in [
+        ("SebChat", &sebchat_popups),
+        ("Windows Light", &windows_popups),
+    ] {
+        for ((name, a, tolerance), (_, b, _)) in popups.iter().zip(&light_popups) {
+            assert!(
+                (a - b).abs() <= *tolerance,
+                "{name}: {theme} {a}, Breeze Light {b}"
+            );
+        }
     }
     let sans = std::process::Command::new("fc-match")
         .args(["-f", "%{family}", "sans-serif"])
@@ -1704,19 +1715,21 @@ fn sebchat_lines_up_with_breeze() {
             "header below the tile",
             "rows' height",
         ];
-        let sebchat_down = names
-            .iter()
-            .map(|n| n.to_string())
-            .zip(down)
-            .chain(sebchat_short);
-        let light_down = light_down
+        let light_down: Vec<f32> = light_down
             .into_iter()
-            .chain(light_short.into_iter().map(|(_, b)| b));
-        for ((name, a), b) in sebchat_down.zip(light_down) {
-            assert!(
-                (a - b).abs() <= 1.0,
-                "{name}: SebChat {a}, Breeze Light {b}"
-            );
+            .chain(light_short.into_iter().map(|(_, b)| b))
+            .collect();
+        for (theme, down, short) in [
+            ("SebChat", down, sebchat_short),
+            ("Windows Light", windows_down, windows_short),
+        ] {
+            let down = names.iter().map(|n| n.to_string()).zip(down).chain(short);
+            for ((name, a), b) in down.zip(&light_down) {
+                assert!(
+                    (a - b).abs() <= 1.0,
+                    "{name}: {theme} {a}, Breeze Light {b}"
+                );
+            }
         }
     } else {
         // CI installs Noto Sans, so the check that guards merges never skips.
@@ -1815,6 +1828,32 @@ fn sebchat_lines_up_with_breeze() {
         };
         light.window.set_size(PhysicalSize::new(width, height));
         let breeze = pages(&ui, &light);
+        // #114: Windows Light and Dark, in the narrowest window: the pages and what they hold,
+        // and the search field below them, where Breeze Light has them.
+        if width == 760 {
+            let search = |ui: &MainWindow| {
+                let f = ElementHandle::find_by_accessible_label(ui, "Search apps, groups or PIDs")
+                    .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+                    .unwrap();
+                (f.absolute_position(), f.size())
+            };
+            let field = search(&ui);
+            for choice in [ThemeChoice::Light, ThemeChoice::Dark] {
+                ui.global::<Theme>().set_choice(choice);
+                ui.global::<Theme>().set_windows(true);
+                assert!(
+                    pages(&ui, &light) == breeze,
+                    "the pages in Windows {choice:?} at {width}×{height}"
+                );
+                light.render();
+                assert_eq!(
+                    search(&ui),
+                    field,
+                    "the search field in Windows {choice:?} at {width}×{height}"
+                );
+            }
+            ui.global::<Theme>().set_windows(false);
+        }
         ui.global::<Theme>().set_choice(ThemeChoice::Sebchat);
         let sebchat = Shot {
             width: width + drop,
@@ -1844,6 +1883,162 @@ fn sebchat_lines_up_with_breeze() {
             assert_eq!(chart, 270.0, "the sunburst at {width}×{height}");
         }
     }
+}
+
+/// #114: Windows Light and Dark draw Segoe UI but lay everything out where Breeze Light does:
+/// every element a screen reader sees, in each page (the Disk page also zoomed in, with its path),
+/// at the default size and the smallest. The one exception is a run of texts on a line: there a
+/// text another follows is as wide as its drawn words, and what follows starts right after them,
+/// as far after as in Breeze.
+#[test]
+fn windows_lines_up_with_breeze() {
+    let (shot, ui) = sample_window();
+    let theme = ui.global::<Theme>();
+    let (mut mount, mut scan) = crate::disk::tests::sample();
+    (mount.used, scan.used) = (552 << 30, 552 << 30);
+    crate::DISK.set(Default::default());
+    crate::DISK.with_borrow_mut(|d| {
+        d.set_drives(vec![mount.clone()]);
+        d.add("/".into(), scan);
+    });
+    crate::setup_pages(&ui, 0, vec![mount], None, |_| {});
+    type Geometry = Vec<(String, [f32; 4])>;
+    let geometry = |ui: &MainWindow| -> Geometry {
+        i_slint_backend_testing::ElementQuery::from_root(ui)
+            .match_predicate(|e| {
+                e.accessible_role()
+                    .is_some_and(|r| r != AccessibleRole::None)
+            })
+            .find_all()
+            .iter()
+            .map(|e| {
+                let (p, s) = (e.absolute_position(), e.size());
+                (
+                    format!("{:?} {:?}", e.accessible_role(), e.accessible_label()),
+                    [p.x, p.y, s.width, s.height],
+                )
+            })
+            .collect()
+    };
+    let (mut leaders, mut followers) = (Vec::new(), Vec::new());
+    for (width, height) in [(1000, 844), (760, 480)] {
+        let at = Shot {
+            width,
+            height,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        at.window.set_size(PhysicalSize::new(width, height));
+        for (page, zoomed) in [(0, false), (1, false), (2, false), (2, true)] {
+            let view = format!(
+                "page {page}{}, {width}×{height}",
+                if zoomed { " zoomed" } else { "" }
+            );
+            let mut seen = Vec::new();
+            for (choice, windows) in [
+                (ThemeChoice::Light, false),
+                (ThemeChoice::Light, true),
+                (ThemeChoice::Dark, true),
+            ] {
+                theme.set_choice(choice);
+                theme.set_windows(windows);
+                ui.set_page(page);
+                if zoomed {
+                    ui.invoke_disk_row(0);
+                }
+                crate::show_disk(&ui);
+                let pixels = at.render();
+                seen.push((geometry(&ui), pixels));
+                if zoomed {
+                    ui.invoke_disk_crumb(0);
+                }
+            }
+            let breeze = &seen[0].0;
+            for (name, (windows, pixels)) in
+                [("Windows Light", &seen[1]), ("Windows Dark", &seen[2])]
+            {
+                let keys = |g: &Geometry| g.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+                assert_eq!(
+                    keys(breeze),
+                    keys(windows),
+                    "{name}, {view}: the same elements"
+                );
+                let same_line =
+                    |a: &[f32; 4], b: &[f32; 4]| a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+                // Leaders: narrower than in Breeze, where they were. Their drawn words end at
+                // their right edge: ink in their last 3 px, none in the 2 px past it.
+                // Leaders: narrower than in Breeze, on the same line. Their drawn words end at
+                // their right edge: ink in their last 3 px, none in the 2 px past it.
+                let narrower =
+                    |b: &[f32; 4], w: &[f32; 4]| w[1] == b[1] && w[3] == b[3] && w[2] < b[2];
+                // Followers: moved left on their line, as far after a leader before them as in
+                // Breeze; a follower can lead the next text (a path's parts).
+                let follows = |b: &[f32; 4], w: &[f32; 4]| {
+                    w[1] == b[1]
+                        && w[3] == b[3]
+                        && w[0] < b[0]
+                        && breeze.iter().zip(windows).any(|((_, lb), (_, lw))| {
+                            narrower(lb, lw)
+                                && same_line(lw, w)
+                                && lw[0] + lw[2] <= w[0]
+                                && w[0] - (lw[0] + lw[2]) == b[0] - (lb[0] + lb[2])
+                        })
+                };
+                let mut moved = Vec::new();
+                for ((key, b), (_, w)) in breeze.iter().zip(windows) {
+                    if b == w {
+                        continue;
+                    }
+                    let follower = follows(b, w);
+                    let leader = narrower(b, w) && (w[0] == b[0] || follower);
+                    if leader {
+                        leaders.push(key.clone());
+                        if follower {
+                            followers.push(key.clone());
+                        }
+                        let (right, y0, y1) = (
+                            (w[0] + w[2]).round() as usize,
+                            w[1].ceil() as usize,
+                            (w[1] + w[3]).floor() as usize,
+                        );
+                        let px = |x: usize, y: usize| pixels[y * width as usize + x];
+                        let ink = (y0..y1)
+                            .any(|y| (right - 3..right).any(|x| px(x, y) != px(right + 1, y)));
+                        let clear = (y0..y1).all(|y| px(right, y) == px(right + 1, y));
+                        assert!(
+                            ink && clear,
+                            "{name}, {view}: {key}'s words end at its edge {right}"
+                        );
+                    } else if follower && (w[2] == b[2] || w[0] + w[2] == b[0] + b[2]) {
+                        // The same size, or an elided one up to the same right edge.
+                        followers.push(key.clone());
+                    } else {
+                        moved.push(format!("{key}: {b:?} -> {w:?}"));
+                    }
+                }
+                assert!(
+                    moved.is_empty(),
+                    "{name}, {view}: moved from Breeze Light:\n{}",
+                    moved.join("\n")
+                );
+            }
+        }
+    }
+    // The rows' names before their details, the Swap title before its ⓘ, the path's parts.
+    for (key, runs) in [
+        ("Some(Text) Some(\"Claude agents\")", &leaders),
+        ("Some(Text) Some(\"17 agents\")", &followers),
+        ("Some(Text) Some(\"Swap\")", &leaders),
+        (
+            "Some(Button) Some(\"Memory pressure and swap\")",
+            &followers,
+        ),
+        ("Some(Text) Some(\"›\")", &leaders),
+        ("Some(Button) Some(\"home\")", &followers),
+    ] {
+        assert!(runs.contains(&key.to_string()), "{key} in a run");
+    }
+    theme.set_windows(false);
 }
 
 /// `scripts/bench processes`: the CPU one refresh costs, reading and showing it, with the app

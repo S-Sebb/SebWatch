@@ -34,7 +34,7 @@ component WindowButton {
     in property <WindowAction> action;
     property <bool> danger: self.action == WindowAction.close;
     property <bool> hovered: touch.has-hover;
-    property <bool> ink-white: self.danger && (self.hovered || touch.pressed);
+    property <bool> on-fill: self.danger && (self.hovered || touch.pressed);
     width: Theme.picnic ? 34px : 24px;
     height: Theme.picnic ? 28px : 24px;
     accessible-role: button;
@@ -64,7 +64,7 @@ component WindowButton {
             viewbox-width: 18;
             viewbox-height: 18;
             commands: root.action == WindowAction.minimize ? "M 4.5 7.5 L 9 12 L 13.5 7.5" : root.action == WindowAction.close ? "M 5 5 L 13 13 M 13 5 L 5 13" : WindowFrame.maximized ? "M 9 4.5 L 13.5 9 L 9 13.5 L 4.5 9 Z" : "M 4.5 11 L 9 6.5 L 13.5 11";
-            stroke: root.ink-white ? #ffffff : Theme.fg;
+            stroke: root.on-fill ? Theme.fill-ink : Theme.fg;
             stroke-width: 1.3px;
         }
     }
@@ -85,7 +85,7 @@ component WindowButton {
         viewbox-width: 7;
         viewbox-height: 7;
         commands: root.action == WindowAction.minimize ? "M 0 5 h 7 v 2 h -7 z" : root.action == WindowAction.close ? "M 0 0 h 2 v 1 h -2 z M 5 0 h 2 v 1 h -2 z M 0 1 h 3 v 1 h -3 z M 4 1 h 3 v 1 h -3 z M 1 2 h 5 v 1 h -5 z M 2 3 h 3 v 1 h -3 z M 1 4 h 5 v 1 h -5 z M 0 5 h 3 v 1 h -3 z M 4 5 h 3 v 1 h -3 z M 0 6 h 2 v 1 h -2 z M 5 6 h 2 v 1 h -2 z" : WindowFrame.maximized ? "M 2 0 h 5 v 1 h -5 z M 2 1 h 1 v 1 h -1 z M 6 1 h 1 v 1 h -1 z M 0 2 h 5 v 2 h -5 z M 6 2 h 1 v 2 h -1 z M 0 4 h 1 v 2 h -1 z M 4 4 h 3 v 1 h -3 z M 4 5 h 1 v 1 h -1 z M 0 6 h 5 v 1 h -5 z" : "M 0 0 h 7 v 2 h -7 z M 0 2 h 1 v 4 h -1 z M 6 2 h 1 v 4 h -1 z M 0 6 h 7 v 1 h -7 z";
-        fill: root.ink-white ? #ffffff : Theme.outline;
+        fill: root.on-fill ? #ffffff : Theme.outline;
     }
     touch := TouchArea {
         clicked => {
@@ -94,14 +94,15 @@ component WindowButton {
     }
 }
 
-// Breeze: 29 px in Breeze's header colour over a 1 px separator, the title centred. SebChat: 44 px
+// Breeze: 29 px in Breeze's header colour over a 1 px separator, the title centred; Windows Light
+// and Dark draw it, separator too, in the window's colour, as Windows 11 apps do. SebChat: 44 px
 // of cream like SebChat's own title bar, over its shaded base and a 3 px brown line. The children
 // (the menu button) go left of minimise; in SebChat they sit in a pixel button's frame.
 export component TitleBar inherits Rectangle {
     in property <string> version;
     property <length> base: Theme.picnic ? 3px : 1px;
     height: (Theme.picnic ? 44px : 29px) + self.base;
-    background: Theme.picnic ? Theme.view : Theme.dark ? #292c30 : #dee0e2;
+    background: Theme.picnic ? Theme.view : Theme.fluent ? Theme.bg : Theme.dark ? #292c30 : #dee0e2;
 
     // Beneath the rest: dragging anywhere else on the bar moves the window. The move starts once
     // the pointer has moved, as with KWin's own frame: started on the press, the compositor would
@@ -215,7 +216,7 @@ export component TitleBar inherits Rectangle {
     Rectangle {
         y: root.height - root.base;
         height: root.base;
-        background: Theme.picnic ? Theme.outline : Theme.line;
+        background: Theme.picnic ? Theme.outline : Theme.fluent ? Theme.bg : Theme.line;
     }
 }
 

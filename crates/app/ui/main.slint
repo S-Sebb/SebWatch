@@ -205,9 +205,65 @@ export struct Row {
     ended: bool,
 }
 
-component Label inherits Text {
-    color: Theme.fg;
-    vertical-alignment: center;
+// One line of text, laid out in the room Breeze's text takes. Windows Light and Dark draw it in
+// Segoe UI but size it as the system's sans at Breeze's 10 pt (small 9 pt), so every element sits
+// where it does in Breeze (#114); elsewhere the two are the same text. A text another follows on
+// its line (a row's name before its detail) is `as-drawn`: as wide as its drawn words, so the
+// follower starts right after them; `slack` is the room that gives back.
+component Label {
+    in property <string> text;
+    in property <string> font-family: Theme.font;
+    in property <length> font-size: Theme.font-size;
+    in property <int> font-weight: Theme.weight;
+    in property <color> color: Theme.fg;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <TextVerticalAlignment> vertical-alignment: center;
+    in property <TextOverflow> overflow: clip;
+    in property <TextWrap> wrap: no-wrap;
+    in property <bool> as-drawn;
+    out property <FontMetrics> font-metrics: probe.font-metrics;
+    out property <length> slack: self.as-drawn ? max(0, probe.preferred-width - shown.preferred-width) : 0;
+    min-width: self.as-drawn ? shown.min-width : probe.min-width;
+    preferred-width: self.as-drawn ? shown.preferred-width : probe.preferred-width;
+    min-height: probe.min-height;
+    preferred-height: probe.preferred-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    accessible-role: AccessibleRole.text;
+    accessible-label: self.text;
+
+    probe := Text {
+        visible: false;
+        accessible-role: none;
+        text: root.text;
+        font-family: Theme.fluent ? "" : root.font-family;
+        font-size: !Theme.fluent ? root.font-size : root.font-size == Theme.small ? 12px : root.font-size == Theme.font-size ? 13.33px : root.font-size;
+        font-weight: root.font-weight;
+        overflow: root.overflow;
+        wrap: root.wrap;
+        // A wrapped text's height at the width it is given.
+        width: root.width;
+    }
+    shown := Text {
+        width: 100%;
+        height: 100%;
+        accessible-role: none;
+        text: root.text;
+        font-family: root.font-family;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        color: root.color;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: root.vertical-alignment;
+        overflow: root.overflow;
+        wrap: root.wrap;
+    }
+    @children
+}
+
+// Text that wraps.
+component Paragraph inherits Label {
+    wrap: word-wrap;
 }
 
 component Muted inherits Label {
@@ -454,7 +510,7 @@ component HoverCard inherits TipCard {
         text: note;
         font-size: Theme.small;
     }
-    if root.tip.text != "": Label {
+    if root.tip.text != "": Paragraph {
         width: root.tip.width;
         text: root.tip.text;
         font-size: Theme.small;
@@ -771,7 +827,7 @@ component SwapExplain {
                                     y: 4px;
                                     height: 9px;
                                     text: "!";
-                                    color: #ffffff;
+                                    color: Theme.fill-ink;
                                     font-size: 9px;
                                     font-weight: Theme.picnic ? Theme.weight : 700;
                                     horizontal-alignment: center;
@@ -913,11 +969,17 @@ component BarView {
         spacing: 5px;
         HorizontalLayout {
             spacing: 8px;
-            title := SectionTitle {
-                text: root.bar.title;
-            }
-            if root.explained: SwapExplain {
-                info: root.info;
+            // The title and its ⓘ in Breeze's room, the ⓘ right after the drawn title.
+            HorizontalLayout {
+                spacing: 8px;
+                padding-right: title.slack;
+                title := SectionTitle {
+                    text: root.bar.title;
+                    as-drawn: root.explained;
+                }
+                if root.explained: SwapExplain {
+                    info: root.info;
+                }
             }
             Muted {
                 horizontal-stretch: 1;
@@ -970,7 +1032,7 @@ component TileFigure inherits VerticalLayout {
     // No value while the GPU sleeps (the unit says so), but the same room for it.
     Label {
         text: root.value;
-        font-family: Theme.picnic ? "Jersey 10" : "";
+        font-family: Theme.title-font;
         font-size: Theme.picnic ? 28px : 22px;
         // Without the font's full leading, leaving the graph more room.
         height: 26px;
@@ -1285,9 +1347,9 @@ component MenuAction inherits Rectangle {
 
 component MenuButton {
     property <[{choice: ThemeChoice, name: string, note: string}]> choices: [
-        { choice: ThemeChoice.system, name: "System", note: "(follows the desktop)" },
-        { choice: ThemeChoice.light, name: "Light", note: "" },
-        { choice: ThemeChoice.dark, name: "Dark", note: "" },
+        { choice: ThemeChoice.system, name: "System", note: Theme.windows ? "(follows Windows)" : "(follows the desktop)" },
+        { choice: ThemeChoice.light, name: Theme.windows ? "Windows Light" : "Light", note: "" },
+        { choice: ThemeChoice.dark, name: Theme.windows ? "Windows Dark" : "Dark", note: "" },
         { choice: ThemeChoice.sebchat, name: "SebChat", note: "" },
     ];
     in property <bool> enabled: true;
@@ -1587,6 +1649,7 @@ component MenuButton {
                                 alignment: start;
                                 Label {
                                     text: c.name;
+                                    as-drawn: c.note != "";
                                 }
                                 Muted {
                                     text: c.note;
@@ -1647,7 +1710,8 @@ component MenuButton {
                             color: Updates.state == UpdateState.failed || Updates.state == UpdateState.check-failed || Updates.state == UpdateState.available ? Theme.fg : Theme.muted;
                         }
                     }
-                    if Updates.detail != "": Muted {
+                    if Updates.detail != "": Paragraph {
+                        color: Theme.muted;
                         text: Updates.detail;
                         font-size: Theme.small;
                         wrap: word-wrap;
@@ -1851,7 +1915,7 @@ component GlyphIcon {
         viewbox-width: 16;
         viewbox-height: 16;
         commands: "M 5.5 5.5 L 10.5 10.5 M 10.5 5.5 L 5.5 10.5";
-        stroke: #ffffff;
+        stroke: Theme.fill-ink;
         stroke-width: 1.6px;
     }
     if root.glyph == Glyph.info: Path {
@@ -1860,7 +1924,7 @@ component GlyphIcon {
         viewbox-width: 16;
         viewbox-height: 16;
         commands: "M 8 7 L 8 12 M 8 4 L 8 5.6";
-        stroke: #ffffff;
+        stroke: Theme.fill-ink;
         stroke-width: 1.6px;
     }
     if root.glyph == Glyph.warn: Path {
@@ -1877,7 +1941,7 @@ component GlyphIcon {
         viewbox-width: 32;
         viewbox-height: 32;
         commands: "M 16 11 L 16 20 M 16 22 L 16 24.4";
-        stroke: #ffffff;
+        stroke: Theme.fill-ink;
         stroke-width: 2.4px;
     }
     if root.glyph == Glyph.pause: Path {
@@ -1968,7 +2032,7 @@ component PushButton {
         Label {
             text: root.text;
             overflow: elide;
-            color: root.danger ? #ffffff : Theme.fg;
+            color: root.danger ? Theme.fill-ink : Theme.fg;
             font-weight: Theme.picnic ? 800 : Theme.weight;
         }
     }
@@ -2020,7 +2084,8 @@ component NoteList inherits VerticalLayout {
     padding-right: 14px;
     padding-bottom: 10px;
     spacing: 5px;
-    if root.lines.length == 0: Muted {
+    if root.lines.length == 0: Paragraph {
+        color: Theme.muted;
         text: root.empty;
         wrap: word-wrap;
     }
@@ -2474,7 +2539,8 @@ component DiskPage {
                 width: parent.width - 24px;
                 height: self.preferred-height;
                 spacing: 8px;
-                Muted {
+                Paragraph {
+                    color: Theme.muted;
                     text: root.disk.progress-text;
                     font-size: Theme.small;
                     horizontal-alignment: center;
@@ -2532,9 +2598,12 @@ component DiskPage {
                         spacing: 4px;
                         if i > 0: Muted {
                             text: "›";
+                            as-drawn: true;
                         }
                         Label {
                             text: c;
+                            // The stretch after the path takes the room this gives back.
+                            as-drawn: true;
                             // The path gives way first: Rescan and the sizes stay whole.
                             overflow: elide;
                             min-width: Math.min(self.preferred-width, 24px);
@@ -2602,6 +2671,7 @@ component DiskPage {
                     }
                     Label {
                         text: r.name;
+                        as-drawn: r.admin;
                         font-size: Theme.small;
                         font-weight: r.hovered ? (Theme.picnic ? 800 : 700) : Theme.weight;
                         horizontal-stretch: r.admin ? 0 : 1;
@@ -2678,14 +2748,15 @@ component DiskPage {
         height: Math.min(self.preferred-height, self.above ? self.hole-top : root.height - self.hole-bottom);
         x: Math.max(0, Math.min(chart.width - self.width, touch.mouse-x + 14px));
         y: self.above ? Math.max(0, Math.min(chart.y + touch.mouse-y - self.height - 12px, self.hole-top - self.height)) : Math.min(root.height - self.height, Math.max(chart.y + touch.mouse-y + 18px, self.hole-bottom));
-        Label {
+        Paragraph {
             text: root.disk.tip-title;
             font-size: Theme.small;
             font-weight: Theme.picnic ? 800 : 700;
             wrap: word-wrap;
             overflow: elide;
         }
-        if root.disk.tip-detail != "": Muted {
+        if root.disk.tip-detail != "": Paragraph {
+            color: Theme.muted;
             text: root.disk.tip-detail;
             font-size: Theme.small;
             wrap: word-wrap;
@@ -2720,7 +2791,7 @@ component Strip inherits Rectangle {
                 glyph: root.glyph;
             }
         }
-        Label {
+        Paragraph {
             min-height: 26px;
             text: root.message;
             wrap: word-wrap;
@@ -3085,6 +3156,7 @@ component RowView inherits Rectangle {
                 alignment: start;
                 Label {
                     text: root.entry.name;
+                    as-drawn: root.entry.detail != "";
                     font-size: root.small;
                     color: root.entry.kind == RowKind.kernel || root.entry.kind == RowKind.more ? root.muted : Theme.fg;
                     font-weight: root.entry.kind == RowKind.group ? (Theme.picnic ? 800 : 700) : Theme.weight;
@@ -3120,7 +3192,7 @@ component RowView inherits Rectangle {
         accessible-role: none;
     }
 
-    tip := Label {
+    tip := Paragraph {
         x: root.pin + 8px + 74px;
         y: root.lines - 2px;
         width: root.visible-width - 8px - 74px - 16px;
@@ -3709,7 +3781,8 @@ component Table {
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
-                Muted {
+                Paragraph {
+                    color: Theme.muted;
                     text: "It needs cgroup v2 memory accounting and the per-app groups a systemd user session creates; this system has neither. The bars above still show the totals.";
                     horizontal-alignment: center;
                     wrap: word-wrap;
@@ -4196,7 +4269,7 @@ export component MainWindow inherits Window {
                                             y: 4px;
                                             height: 12px;
                                             text: "!";
-                                            color: #ffffff;
+                                            color: Theme.fill-ink;
                                             font-size: 11px;
                                             font-weight: Theme.picnic ? Theme.weight : 700;
                                             horizontal-alignment: center;
@@ -4204,7 +4277,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                Label {
+                                Paragraph {
                                     text: root.warning;
                                     wrap: word-wrap;
                                     horizontal-stretch: 1;
@@ -4457,12 +4530,12 @@ export component MainWindow inherits Window {
                     }
                     VerticalLayout {
                         spacing: 4px;
-                        title := Label {
+                        title := Paragraph {
                             text: (root.asking == root.asking-kill ? "Kill " : "End ") + root.end-full + "?";
                             font-weight: Theme.picnic ? 800 : 700;
                             wrap: word-wrap;
                         }
-                        Label {
+                        Paragraph {
                             text: root.asking == root.asking-kill ? "It stops at once. Unsaved work is lost." : "It is part of the desktop: ending it can close your session or leave the screen blank.";
                             wrap: word-wrap;
                         }
