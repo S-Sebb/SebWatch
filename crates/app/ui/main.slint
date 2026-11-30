@@ -2269,13 +2269,14 @@ component DiskPage {
     callback rescan();
     callback scan-as-admin();
     callback cancel();
-    // Breeze's size in every theme, not the page's height: the page is never shorter, and
-    // SebChat's title bar leaves its page less room in the same window. Smaller only where the
-    // width runs out, which is the same in both. The column keeps a fixed minimum, the room
+    // Breeze's size in every theme: SebChat's title bar leaves its page less room in the same
+    // window. Smaller where the width runs out, which is the same in both, or where the page is
+    // shorter: a short SebChat window takes its title bar's room back from the page (#134). The
+    // column keeps a fixed minimum, the room
     // the drive's rows need ("Other used space" with Scan as admin, its size and share), so the
     // chart doesn't change size on a zoom or with the theme's font.
     property <length> column: 352px;
-    property <length> size: Math.max(120px, Math.min(270px, root.width - Math.max(root.column, side.min-width) - 18px));
+    property <length> size: Math.max(120px, Math.min(270px, root.height, root.width - Math.max(root.column, side.min-width) - 18px));
     // The list row under the pointer that says what it holds, and its top: none once the rows
     // change under a still pointer, as on a zoom.
     property <int> tip-row: -1;
