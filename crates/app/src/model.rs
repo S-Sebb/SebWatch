@@ -178,6 +178,9 @@ pub struct Part {
     pub name: String,
     /// The PID, for a process.
     pub detail: String,
+    /// A process's start, in the platform's units ([`sebwatch_core::model::ProcessRow::start`]);
+    /// 0 for a group.
+    pub start: u64,
     /// A process's details line: its user when not this one, its start and its command line.
     /// Empty for a group.
     pub about: String,
@@ -661,7 +664,7 @@ impl View {
 
     fn node(&mut self, key: RowId, parent: Option<RowId>, name: &str, endable: Endable) {
         let full = match &endable {
-            Endable::Process(pid) => format!("{name} ({pid})"),
+            Endable::Process { pid, .. } => format!("{name} ({pid})"),
             _ => name.into(),
         };
         self.tree.push(Node {
@@ -999,7 +1002,10 @@ impl View {
                 }
                 Some(_) => Endable::Nothing("Nothing to end: no process runs in it.".into()),
                 None => match part.detail.parse() {
-                    Ok(pid) => Endable::Process(pid),
+                    Ok(pid) => Endable::Process {
+                        pid,
+                        start: part.start,
+                    },
                     Err(_) => Endable::Nothing("Nothing to end: it has exited.".into()),
                 },
             };
@@ -2334,6 +2340,7 @@ mod tests {
             group: Some(key.clone()),
             name: key.name().into(),
             detail: String::new(),
+            start: 0,
             about: String::new(),
             ram: Some(1),
             swap: Some(0),
@@ -2401,7 +2408,10 @@ mod tests {
             (netsimd.name.as_str(), netsimd.full.as_str()),
             ("netsimd", "netsimd (4130291)")
         );
-        assert_eq!(netsimd.endable, Endable::Process(4130291));
+        assert!(matches!(
+            netsimd.endable,
+            Endable::Process { pid: 4130291, .. }
+        ));
         // The leftover row has nothing to end.
         view.pick(6);
         assert!(matches!(
@@ -2628,6 +2638,7 @@ mod tests {
                 group: None,
                 name: "zen".into(),
                 detail: "100".into(),
+                start: 0,
                 about: String::new(),
                 ram: Some(1),
                 swap: Some(0),
@@ -2702,6 +2713,7 @@ mod tests {
                 group: Some("app-guide35.scope".into()),
                 name: "app-guide35.scope".into(),
                 detail: String::new(),
+                start: 0,
                 about: String::new(),
                 ram: Some(1),
                 swap: Some(1),

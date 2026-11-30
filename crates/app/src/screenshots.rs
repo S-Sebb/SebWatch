@@ -1128,6 +1128,7 @@ fn bar_section_hover_and_click() {
                 group: None,
                 name: "node".into(),
                 detail: pid.to_string(),
+                start: 0,
                 about: format!("started 09:12 · node worker.js --id {pid}"),
                 ram: Some(1 << 20),
                 swap: Some(0),

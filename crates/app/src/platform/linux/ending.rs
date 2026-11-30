@@ -49,7 +49,7 @@ impl System {
     pub fn plan(&self, what: &Endable) -> Result<Plan, String> {
         match what {
             Endable::Nothing(why) => Err(why.clone()),
-            Endable::Process(pid) => {
+            Endable::Process { pid, .. } => {
                 let owner = self.owner(*pid).ok_or("Nothing to end: it has exited.")?;
                 if owner != self.uid {
                     return Err(refusal(owner));
@@ -337,7 +337,9 @@ mod tests {
                 desktop: true
             }
         );
-        let plan = system.plan(&Endable::Process(11)).unwrap();
+        let plan = system
+            .plan(&Endable::Process { pid: 11, start: 0 })
+            .unwrap();
         assert_eq!(
             plan,
             Plan {
@@ -359,7 +361,12 @@ mod tests {
                 .unwrap()
                 .desktop
         );
-        assert!(system.plan(&Endable::Process(30)).unwrap().desktop);
+        assert!(
+            system
+                .plan(&Endable::Process { pid: 30, start: 0 })
+                .unwrap()
+                .desktop
+        );
         clean(system);
     }
 
@@ -377,9 +384,9 @@ mod tests {
             refused(Endable::Groups(vec!["system.slice/sshd.service".into()])),
             owned
         );
-        assert_eq!(refused(Endable::Process(40)), owned);
+        assert_eq!(refused(Endable::Process { pid: 40, start: 0 }), owned);
         assert_eq!(
-            refused(Endable::Process(41)),
+            refused(Endable::Process { pid: 41, start: 0 }),
             "Nothing to end: it has exited."
         );
         assert_eq!(
@@ -476,7 +483,12 @@ mod tests {
 
         // One process: SIGTERM, then SIGKILL for one that ignores it.
         let child = Command::new("sleep").arg("600").spawn().unwrap();
-        let plan = system.plan(&Endable::Process(child.id())).unwrap();
+        let plan = system
+            .plan(&Endable::Process {
+                pid: child.id(),
+                start: 0,
+            })
+            .unwrap();
         assert_eq!(plan.targets, vec![Target::Process(child.id())]);
         system.end(&plan).unwrap();
         assert!(gone(child, &system, &plan), "the process survived End");
@@ -484,7 +496,12 @@ mod tests {
             .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
             .spawn()
             .unwrap();
-        let plan = system.plan(&Endable::Process(child.id())).unwrap();
+        let plan = system
+            .plan(&Endable::Process {
+                pid: child.id(),
+                start: 0,
+            })
+            .unwrap();
         std::thread::sleep(Duration::from_millis(200));
         system.end(&plan).unwrap();
         std::thread::sleep(Duration::from_millis(500));

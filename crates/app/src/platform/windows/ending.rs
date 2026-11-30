@@ -1,7 +1,7 @@
 //! End and Kill on Windows, which has neither SIGTERM nor a group to kill at once. End posts
-//! `WM_CLOSE` to the windows of the app's processes (what `taskkill` without `/F` does) or stops
+//! `WM_CLOSE` to the windows of the app's processes (what `taskkill` without `/F` does) and stops
 //! its services; Kill terminates its processes, newest first so children go before the parents
-//! that would start them again, and keeps going while new children appear. Only the user's own
+//! that would start them again, then the children they start while it works. Only the user's own
 //! processes, as on Linux, even where SebWatch runs elevated.
 
 use std::cell::RefCell;
@@ -11,11 +11,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 
 use sebwatch_core::host::Host;
-use sebwatch_core::model::GroupKey;
 use sebwatch_core::windows::Windows;
 use sebwatch_core::windows::apps;
 use sebwatch_core::windows::ntprocess::{self, NtProcess};
-use windows_sys::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+    ERROR_SERVICE_NOT_ACTIVE, FILETIME, HANDLE, HWND, LPARAM, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::{
     GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
@@ -30,7 +32,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
 };
 use windows_sys::core::BOOL;
 
@@ -40,36 +42,46 @@ const SYSTEM_PROCESS: &str = "System process";
 const OTHER_USER: &str = "Another user's";
 const NEEDS_ADMIN: &str = "Needs admin";
 const NO_WINDOW: &str = "No window";
+// Shared with Linux, so both say the same.
+const EXITED: &str = "Nothing to end: it has exited.";
+const EMPTY: &str = "Nothing to end: no process runs in it.";
 
-/// Windows can't run without them: ending one stops the PC with a blue screen.
-const CRITICAL: [&str; 6] = [
+/// Refused: Windows can't run without them (ending one stops the PC with a blue screen), or,
+/// for the window manager, restarts it at once under an account of its own.
+const CRITICAL: [&str; 7] = [
     "csrss.exe",
     "wininit.exe",
     "winlogon.exe",
     "smss.exe",
     "lsass.exe",
     "services.exe",
+    "dwm.exe",
 ];
 
 /// The desktop's own processes: End asks first.
-const DESKTOP: [&str; 4] = [
-    "explorer.exe",
-    "dwm.exe",
-    "sihost.exe",
-    "shellexperiencehost.exe",
-];
+const DESKTOP: [&str; 3] = ["explorer.exe", "sihost.exe", "shellexperiencehost.exe"];
+
+/// The window a Store app's frame is, in ApplicationFrameHost; the app's own window is its child.
+const FRAME: &str = "ApplicationFrameWindow";
 
 /// How long Kill keeps looking for children started while it works.
 const KILL_CHASE: Duration = Duration::from_millis(1500);
 
 pub struct Plan {
-    /// Whose new processes Kill ends too; none for a single process.
-    groups: Vec<GroupKey>,
-    /// The services End stops.
+    /// An app's: Kill ends the children its processes start meanwhile too.
+    chase: bool,
+    /// Every process running when the plan was made: the chase leaves them, so Explorer's or a
+    /// terminal's earlier children, apps of their own, stay.
+    existed: HashSet<(u32, u64)>,
+    /// The services End stops; for a service row, every service its processes run.
     services: Vec<String>,
     /// Newest first. Held open, so a PID reused meanwhile is never touched.
     processes: Vec<Process>,
-    /// Part of the desktop (Explorer, the window manager): End asks first.
+    /// What Kill terminated beyond `processes`, held until they have gone.
+    chased: RefCell<Vec<Process>>,
+    /// Why Kill can't where End can: a service's process is the system's.
+    kill_refused: Option<&'static str>,
+    /// Part of the desktop (Explorer, the shell host): End asks first.
     pub desktop: bool,
 }
 
@@ -77,6 +89,13 @@ struct Process {
     pid: u32,
     create_time: u64,
     handle: OwnedHandle,
+}
+
+impl Process {
+    fn running(&self) -> bool {
+        // SAFETY: a handle opened with SYNCHRONIZE; a 0 ms wait only checks.
+        unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
 }
 
 /// This PC: its process table grouped as the reader groups it, read again when it is older
@@ -100,24 +119,27 @@ impl System {
 
     /// What End and Kill would act on, or why there is nothing to.
     pub fn plan(&self, what: &Endable) -> Result<Plan, String> {
-        let groups = match what {
-            Endable::Nothing(why) => return Err(why.clone()),
-            Endable::Process(_) => Vec::new(),
-            Endable::Groups(groups) => groups.clone(),
-        };
+        if let Endable::Nothing(why) = what {
+            return Err(why.clone());
+        }
         self.refresh();
         let host = self.host.borrow();
         let table = host.table();
         let session = own_session(table);
-        let mut members: Vec<&NtProcess> = match what {
-            Endable::Process(pid) => {
-                let p = table.iter().find(|p| p.pid == *pid);
-                vec![p.ok_or("Nothing to end: it has exited.")?]
+        let (mut members, groups): (Vec<&NtProcess>, &[_]) = match what {
+            Endable::Process { pid, start } => {
+                // Gone, or its PID now another process's.
+                let p = table
+                    .iter()
+                    .find(|p| p.pid == *pid && p.create_time == *start);
+                (vec![p.ok_or(EXITED)?], &[])
             }
-            _ => {
+            Endable::Groups(groups) => {
                 let pids: HashSet<u32> = groups.iter().flat_map(|g| host.pids(g)).collect();
-                table.iter().filter(|p| pids.contains(&p.pid)).collect()
+                let members = table.iter().filter(|p| pids.contains(&p.pid)).collect();
+                (members, groups)
             }
+            Endable::Nothing(_) => unreachable!(),
         };
         if members.iter().any(|p| critical(p)) {
             return Err(SYSTEM_PROCESS.into());
@@ -137,7 +159,10 @@ impl System {
             }
         }
         let mut services = Vec::new();
-        if groups.iter().any(|g| g.name().starts_with("svc:")) {
+        let service_row = groups
+            .iter()
+            .any(|g| g.as_os_str().to_string_lossy().starts_with("svc:"));
+        if service_row {
             let running = apps::services();
             for p in &members {
                 for service in running.get(&p.pid).into_iter().flatten() {
@@ -151,48 +176,51 @@ impl System {
         if processes.is_empty() && services.is_empty() {
             return Err(match (refusal, what) {
                 (Some(why), _) => why.into(),
-                (None, Endable::Process(_)) => "Nothing to end: it has exited.".into(),
-                (None, _) => "Nothing to end: no process runs in it.".into(),
+                (None, Endable::Process { .. }) => EXITED.into(),
+                _ => EMPTY.into(),
             });
         }
         Ok(Plan {
-            groups,
+            chase: !groups.is_empty(),
+            existed: table.iter().map(|p| (p.pid, p.create_time)).collect(),
+            kill_refused: processes.is_empty().then_some(OTHER_USER),
             services,
             processes,
+            chased: RefCell::new(Vec::new()),
             desktop: members
                 .iter()
                 .any(|p| DESKTOP.contains(&lower(&p.name).as_str())),
         })
     }
 
-    /// Asks it to stop: its services stopped, its windows closed.
+    /// Asks it to stop: its services stopped, its windows closed. "No window" when neither
+    /// was asked.
     pub fn end(&self, plan: &Plan) -> Result<(), String> {
+        let mut failed = None;
+        let mut asked = false;
         for name in &plan.services {
-            let service = service_handle(name, SERVICE_STOP).ok_or(NEEDS_ADMIN)?;
-            let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-            // SAFETY: an open service handle and a status to fill.
-            if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
-                return Err(reason(&io::Error::last_os_error()));
+            match stop_service(name) {
+                Ok(()) => asked = true,
+                Err(why) => failed = Some(why),
             }
         }
         let pids: HashSet<u32> = plan.processes.iter().map(|p| p.pid).collect();
-        let windows = windows_of(&pids);
-        for &window in &windows {
-            // SAFETY: a window handle from EnumWindows; a window gone since is an error, no harm.
-            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+        for window in windows_of(&pids) {
+            // SAFETY: a window handle from the enumeration; one gone since fails, no harm.
+            asked |= unsafe { PostMessageW(window, WM_CLOSE, 0, 0) } != 0;
         }
-        if windows.is_empty() && plan.services.is_empty() {
-            return Err(NO_WINDOW.into());
+        match (failed, asked) {
+            (Some(why), _) => Err(why),
+            (None, true) => Ok(()),
+            (None, false) => Err(NO_WINDOW.into()),
         }
-        Ok(())
     }
 
-    /// Stops it at once: every process terminated, then for an app the children started
+    /// Stops it at once: every process terminated, then for an app the children they start
     /// meanwhile, for up to [`KILL_CHASE`].
     pub fn kill(&self, plan: &Plan) -> Result<(), String> {
-        // Only services, whose processes are the system's.
-        if plan.processes.is_empty() {
-            return Err(OTHER_USER.into());
+        if let Some(why) = plan.kill_refused {
+            return Err(why.into());
         }
         let mut failed = None;
         for p in &plan.processes {
@@ -200,7 +228,7 @@ impl System {
                 failed = Some(why);
             }
         }
-        if !plan.groups.is_empty() {
+        if plan.chase {
             let mut seen = plan
                 .processes
                 .iter()
@@ -209,14 +237,25 @@ impl System {
             let deadline = Instant::now() + KILL_CHASE;
             while Instant::now() < deadline {
                 let Ok(table) = ntprocess::read() else { break };
-                let new = children(&table, &mut seen);
+                let mut new = children(&table, &mut seen, &plan.existed);
                 if new.is_empty() {
                     break;
                 }
-                for p in new {
-                    if let Ok(handle) = self.open(p, own_session(&table)) {
-                        let _ = terminate(&handle);
+                new.sort_by_key(|p| std::cmp::Reverse(p.create_time));
+                let session = own_session(&table);
+                // Not ours to end, as at the plan: left running, as on Linux.
+                for p in new.into_iter().filter(|p| !critical(p)) {
+                    let Ok(handle) = self.open(p, session) else {
+                        continue;
+                    };
+                    if let Err(why) = terminate(&handle) {
+                        failed = Some(why);
                     }
+                    plan.chased.borrow_mut().push(Process {
+                        pid: p.pid,
+                        create_time: p.create_time,
+                        handle,
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -227,20 +266,14 @@ impl System {
         }
     }
 
-    /// Whether any of it still runs.
+    /// Whether any of it still runs. A service row has ended when its services have stopped,
+    /// even where the process they ran in hosts others and lives on.
     pub fn alive(&self, plan: &Plan) -> bool {
-        // SAFETY: handles the plan holds open; a 0 ms wait only checks.
-        let running =
-            |p: &Process| unsafe { WaitForSingleObject(p.handle.as_raw_handle(), 0) } == WAIT_TIMEOUT;
-        plan.processes.iter().any(running)
-            || plan.services.iter().any(|name| {
-                service_handle(name, SERVICE_QUERY_STATUS).is_some_and(|service| {
-                    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-                    // SAFETY: an open service handle and a status to fill.
-                    let ok = unsafe { QueryServiceStatus(service.0, &mut status) } != 0;
-                    ok && status.dwCurrentState != SERVICE_STOPPED
-                })
-            })
+        if !plan.services.is_empty() {
+            return plan.services.iter().any(|name| service_running(name));
+        }
+        plan.processes.iter().any(Process::running)
+            || plan.chased.borrow().iter().any(Process::running)
     }
 
     /// Reads the table again unless the last read is from this reading.
@@ -272,7 +305,7 @@ impl System {
         let handle = open(p.pid, access).ok_or(NEEDS_ADMIN)?;
         // The PID may have been reused since the table was read.
         if created(&handle) != Some(p.create_time) {
-            return Err("Nothing to end: it has exited.");
+            return Err(EXITED);
         }
         Ok(handle)
     }
@@ -283,14 +316,19 @@ fn own_session(table: &[NtProcess]) -> Option<u32> {
     table.iter().find(|p| p.pid == me).map(|p| p.session)
 }
 
-/// The idle process, System and the processes Windows can't run without.
+/// The idle process, System and the processes Windows can't do without.
 fn critical(p: &NtProcess) -> bool {
     p.pid <= 4 || CRITICAL.contains(&lower(&p.name).as_str())
 }
 
-/// Processes in `table` started by one in `seen` (PID and start), added to `seen`: the children
-/// of a killed process, and theirs. A parent's PID reused by another process doesn't count.
-fn children<'a>(table: &'a [NtProcess], seen: &mut HashMap<u32, u64>) -> Vec<&'a NtProcess> {
+/// Processes in `table` started by one in `seen` (PID and start) and not in `existed`, added to
+/// `seen`: the children a killed process started since the plan, and theirs. A parent's PID
+/// reused by another process doesn't count.
+fn children<'a>(
+    table: &'a [NtProcess],
+    seen: &mut HashMap<u32, u64>,
+    existed: &HashSet<(u32, u64)>,
+) -> Vec<&'a NtProcess> {
     let mut new = Vec::new();
     loop {
         let parent_is_seen = |p: &NtProcess| {
@@ -304,7 +342,12 @@ fn children<'a>(table: &'a [NtProcess], seen: &mut HashMap<u32, u64>) -> Vec<&'a
         };
         let found: Vec<&NtProcess> = table
             .iter()
-            .filter(|p| seen.get(&p.pid) != Some(&p.create_time) && parent_is_seen(p))
+            .filter(|p| {
+                let key = (p.pid, p.create_time);
+                seen.get(&p.pid) != Some(&p.create_time)
+                    && !existed.contains(&key)
+                    && parent_is_seen(p)
+            })
             .collect();
         if found.is_empty() {
             return new;
@@ -367,8 +410,9 @@ fn token_user(process: HANDLE) -> Option<Vec<u8>> {
     }
 }
 
-/// The top-level windows of `pids`, but the input method's, which every windowed process has
-/// and which aren't the app's.
+/// The windows End closes for `pids`: their top-level windows but the input method's, which
+/// every windowed process has and which aren't the app's, and the frame ApplicationFrameHost
+/// draws around a Store app, whose own window is the frame's child.
 fn windows_of(pids: &HashSet<u32>) -> Vec<HWND> {
     struct Search<'a> {
         pids: &'a HashSet<u32>,
@@ -377,17 +421,14 @@ fn windows_of(pids: &HashSet<u32>) -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
         // SAFETY: the search passed below, alive for the whole enumeration.
         let search = unsafe { &mut *(search as *mut Search) };
-        let mut pid = 0;
-        // SAFETY: a window handle from EnumWindows.
-        unsafe { GetWindowThreadProcessId(window, &mut pid) };
-        if search.pids.contains(&pid) {
-            let mut class = [0u16; 32];
-            // SAFETY: the buffer holds the length given.
-            let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
-            let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
-            if class != "IME" && class != "MSCTFIME UI" {
-                search.found.push(window);
-            }
+        let class = class_name(window);
+        let ours = if search.pids.contains(&pid_of(window)) {
+            class != "IME" && class != "MSCTFIME UI"
+        } else {
+            class == FRAME && frames(window, search.pids)
+        };
+        if ours {
+            search.found.push(window);
         }
         1
     }
@@ -398,6 +439,38 @@ fn windows_of(pids: &HashSet<u32>) -> Vec<HWND> {
     // SAFETY: the callback only reads windows and writes to `search`, which outlives the call.
     unsafe { EnumWindows(Some(each), &mut search as *mut Search as LPARAM) };
     search.found
+}
+
+/// Whether a child window of `frame` belongs to one of `pids`.
+fn frames(frame: HWND, pids: &HashSet<u32>) -> bool {
+    struct Search<'a> {
+        pids: &'a HashSet<u32>,
+        found: bool,
+    }
+    unsafe extern "system" fn each(child: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: the search passed below, alive for the whole enumeration.
+        let search = unsafe { &mut *(search as *mut Search) };
+        search.found = search.pids.contains(&pid_of(child));
+        BOOL::from(!search.found)
+    }
+    let mut search = Search { pids, found: false };
+    // SAFETY: as in `windows_of`.
+    unsafe { EnumChildWindows(frame, Some(each), &mut search as *mut Search as LPARAM) };
+    search.found
+}
+
+fn pid_of(window: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: a window handle from an enumeration.
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    pid
+}
+
+fn class_name(window: HWND) -> String {
+    let mut class = [0u16; 64];
+    // SAFETY: the buffer holds the length given.
+    let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
+    String::from_utf16_lossy(&class[..len.max(0) as usize])
 }
 
 fn terminate(process: &OwnedHandle) -> Result<(), String> {
@@ -438,11 +511,42 @@ fn service_handle(name: &str, access: u32) -> Option<Service> {
     (!service.is_null()).then_some(Service(service))
 }
 
-/// An error in plain words: "Access is denied", without "(os error 5)".
+/// Asks the service to stop; one stopped already is fine.
+fn stop_service(name: &str) -> Result<(), String> {
+    let service = service_handle(name, SERVICE_STOP).ok_or(NEEDS_ADMIN)?;
+    // SAFETY: plain data, filled by the call.
+    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: an open service handle and a status to fill.
+    if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() == Some(ERROR_SERVICE_NOT_ACTIVE as i32) {
+        true => Ok(()),
+        false => Err(reason(&error)),
+    }
+}
+
+/// Whether the service hasn't stopped yet; false where its state can't be read.
+fn service_running(name: &str) -> bool {
+    service_handle(name, SERVICE_QUERY_STATUS).is_some_and(|service| {
+        // SAFETY: plain data, filled by the call.
+        let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        // SAFETY: an open service handle and a status to fill.
+        let ok = unsafe { QueryServiceStatus(service.0, &mut status) } != 0;
+        ok && status.dwCurrentState != SERVICE_STOPPED
+    })
+}
+
+/// A failure in a few words.
 fn reason(error: &io::Error) -> String {
-    let text = error.to_string();
-    let text = text.find(" (os error").map_or(&*text, |end| &text[..end]);
-    text.trim_end_matches(['.', ' ', '\r', '\n']).into()
+    let code = error.raw_os_error().unwrap_or_default() as u32;
+    match code {
+        ERROR_ACCESS_DENIED => "Access denied".into(),
+        ERROR_DEPENDENT_SERVICES_RUNNING => "Other services need it".into(),
+        ERROR_SERVICE_CANNOT_ACCEPT_CTRL => "Busy".into(),
+        _ => format!("Error {code}"),
+    }
 }
 
 #[cfg(test)]
@@ -503,14 +607,17 @@ mod tests {
             pid
         }
 
-        /// Its processes still running.
-        fn running(&self) -> Vec<u32> {
-            let table = ntprocess::read().unwrap();
-            table
+        /// Its processes still running, by PID and start, oldest first. Not the console hosts
+        /// Windows gives each, which are in the app's group too.
+        fn running(&self) -> Vec<(u32, u64)> {
+            let mut running: Vec<_> = ntprocess::read()
+                .unwrap()
                 .iter()
                 .filter(|p| p.name.eq_ignore_ascii_case(&self.name))
-                .map(|p| p.pid)
-                .collect()
+                .map(|p| (p.pid, p.create_time))
+                .collect();
+            running.sort_by_key(|&(_, start)| start);
+            running
         }
     }
 
@@ -527,20 +634,32 @@ mod tests {
     }
 
     impl Drop for Throwaway {
+        /// Terminates what is left, again while it keeps starting more, then deletes the copy.
         fn drop(&mut self) {
-            for pid in self.running() {
-                if let Some(handle) = open(pid, PROCESS_TERMINATE) {
-                    let _ = terminate(&handle);
-                }
-            }
             let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = self.running();
+                if left.is_empty() || Instant::now() > deadline {
+                    break;
+                }
+                for (pid, start) in left {
+                    let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+                    if let Some(handle) = open(pid, access)
+                        && created(&handle) == Some(start)
+                    {
+                        let _ = terminate(&handle);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
             while std::fs::remove_file(&self.path).is_err() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
     }
 
-    /// The group of the throwaway's app once it has `count` processes, checked to be its own.
+    /// The group of the throwaway's app once `count` of its processes are in it, checked to be
+    /// its own.
     fn group(system: &System, app: &Throwaway, pid: u32, count: usize) -> GroupKey {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -553,7 +672,9 @@ mod tests {
                     key.starts_with("exe:") && key.ends_with(&app.name),
                     "{key} isn't the throwaway's own"
                 );
-                if host.pids(group).len() >= count {
+                let members = host.pids(group);
+                let ours = app.running();
+                if ours.iter().filter(|(p, _)| members.contains(p)).count() >= count {
                     return group.clone();
                 }
             }
@@ -575,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn kill_finds_children_and_theirs_but_not_a_reused_pids() {
+    fn kill_finds_new_children_and_theirs_only() {
         let process = |pid, parent, create_time| NtProcess {
             pid,
             parent,
@@ -591,15 +712,33 @@ mod tests {
             other_bytes: 0,
         };
         let table = [
-            process(11, 10, 101), // the killed app's child
+            process(11, 10, 101), // the killed app's new child
             process(12, 11, 102), // and its child
+            process(13, 10, 90),  // a child it had started before Kill: an app of its own
+            process(14, 13, 103), // and that app's new child
             process(20, 99, 50),  // unrelated
             process(30, 0, 200),  // PID 30 reused after the killed one went
             process(31, 30, 201), // a child of the new 30
         ];
+        let existed = HashSet::from([(10, 100), (13, 90), (20, 50), (30, 150)]);
         let mut seen = HashMap::from([(10, 100), (30, 150)]);
-        let pids: Vec<u32> = children(&table, &mut seen).iter().map(|p| p.pid).collect();
+        let pids: Vec<u32> = children(&table, &mut seen, &existed)
+            .iter()
+            .map(|p| p.pid)
+            .collect();
         assert_eq!(pids, [11, 12]);
+    }
+
+    #[test]
+    fn failures_read_in_a_few_words() {
+        let error = |code: u32| reason(&io::Error::from_raw_os_error(code as i32));
+        assert_eq!(error(ERROR_ACCESS_DENIED), "Access denied");
+        assert_eq!(
+            error(ERROR_DEPENDENT_SERVICES_RUNNING),
+            "Other services need it"
+        );
+        assert_eq!(error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL), "Busy");
+        assert_eq!(error(87), "Error 87");
     }
 
     #[test]
@@ -608,34 +747,45 @@ mod tests {
         let refused = |what| system.plan(&what).err();
         let table = ntprocess::read().unwrap();
         let named = |name: &str| table.iter().find(|p| p.name.eq_ignore_ascii_case(name));
+        let process = |p: &NtProcess| Endable::Process {
+            pid: p.pid,
+            start: p.create_time,
+        };
+        let system_pid = table.iter().find(|p| p.pid == 4).unwrap();
         assert_eq!(
-            refused(Endable::Process(4)).as_deref(),
+            refused(process(system_pid)).as_deref(),
             Some(SYSTEM_PROCESS)
         );
-        let csrss = named("csrss.exe").unwrap().pid;
-        assert_eq!(
-            refused(Endable::Process(csrss)).as_deref(),
-            Some(SYSTEM_PROCESS)
-        );
+        for critical in ["csrss.exe", "dwm.exe"] {
+            if let Some(p) = named(critical) {
+                assert_eq!(refused(process(p)).as_deref(), Some(SYSTEM_PROCESS));
+            }
+        }
         let service = table
             .iter()
             .find(|p| p.session == 0 && p.name.eq_ignore_ascii_case("svchost.exe"))
             .unwrap();
-        assert_eq!(
-            refused(Endable::Process(service.pid)).as_deref(),
-            Some(OTHER_USER)
-        );
-        assert_eq!(
-            refused(Endable::Process(0xFFFF_FFFC)).as_deref(),
-            Some("Nothing to end: it has exited.")
-        );
+        assert_eq!(refused(process(service)).as_deref(), Some(OTHER_USER));
+        let gone = Endable::Process {
+            pid: 0xFFFF_FFFC,
+            start: 0,
+        };
+        assert_eq!(refused(gone).as_deref(), Some(EXITED));
+        // A row from an earlier reading whose PID now names another process.
+        let me = table.iter().find(|p| p.pid == std::process::id()).unwrap();
+        let reused = Endable::Process {
+            pid: me.pid,
+            start: me.create_time - 1,
+        };
+        assert_eq!(refused(reused).as_deref(), Some(EXITED));
+        assert!(system.plan(&process(me)).is_ok());
         assert_eq!(
             refused(Endable::Nothing("why".into())).as_deref(),
             Some("why")
         );
         // Planned only: asks first, and is never ended here.
         if let Some(explorer) = named("explorer.exe")
-            && let Ok(plan) = system.plan(&Endable::Process(explorer.pid))
+            && let Ok(plan) = system.plan(&process(explorer))
         {
             assert!(plan.desktop);
         }
@@ -647,16 +797,30 @@ mod tests {
         let app = Throwaway::new("one");
         // A windowed app and its windowless child, which goes when the app does.
         let pid = app.launch("window");
-        let group = group(&system, &app, pid, 2);
-        let child = system.host.borrow().pids(&group)[1];
+        group(&system, &app, pid, 2);
+        let running = app.running();
+        let [(app_pid, app_start), (child, child_start)] = running[..] else {
+            panic!("{running:?}");
+        };
+        assert_eq!(app_pid, pid);
 
-        let plan = system.plan(&Endable::Process(child)).unwrap();
+        let plan = system
+            .plan(&Endable::Process {
+                pid: child,
+                start: child_start,
+            })
+            .unwrap();
         assert!(!plan.desktop);
         assert_eq!(system.end(&plan).unwrap_err(), NO_WINDOW);
         system.kill(&plan).unwrap();
         assert!(gone(&system, &plan), "the child survived Kill");
 
-        let plan = system.plan(&Endable::Process(pid)).unwrap();
+        let plan = system
+            .plan(&Endable::Process {
+                pid,
+                start: app_start,
+            })
+            .unwrap();
         system.end(&plan).unwrap();
         assert!(gone(&system, &plan), "the app survived End");
     }
@@ -668,11 +832,12 @@ mod tests {
         let pid = app.launch("window");
         let group = group(&system, &app, pid, 2);
         let plan = system.plan(&Endable::Groups(vec![group])).unwrap();
-        assert_eq!(plan.processes.len(), 2);
-        assert_eq!(plan.processes[1].pid, pid, "newest first");
+        let planned: Vec<u32> = plan.processes.iter().map(|p| p.pid).collect();
+        assert!(app.running().iter().all(|(p, _)| planned.contains(p)));
+        assert_eq!(planned.last(), Some(&pid), "newest first");
         system.end(&plan).unwrap();
         assert!(gone(&system, &plan), "the app survived End");
-        assert_eq!(app.running(), Vec::<u32>::new());
+        assert_eq!(app.running(), []);
     }
 
     #[test]
@@ -683,11 +848,14 @@ mod tests {
         let group = group(&system, &app, pid, 3);
         let plan = system.plan(&Endable::Groups(vec![group])).unwrap();
         assert_eq!(system.end(&plan).unwrap_err(), NO_WINDOW);
+        // Children it starts after the plan, which only the chase finds.
+        std::thread::sleep(Duration::from_millis(200));
         system.kill(&plan).unwrap();
+        assert!(!plan.chased.borrow().is_empty(), "the chase found none");
         assert!(gone(&system, &plan), "the app survived Kill");
         // Children started while Kill worked went too: nothing of the throwaway runs.
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(app.running(), Vec::<u32>::new());
+        assert_eq!(app.running(), []);
     }
 
     /// The throwaway processes the tests above start, by role; nothing in a normal run.
