@@ -979,7 +979,7 @@ enum VersionAction { update, notes, check, auto }
 // arrows move, Enter or Space picks and Escape closes.
 // The update's mark: on the menu button, and on the buttons that install it.
 component UpdateDot inherits Rectangle {
-    width: Theme.picnic ? 7px : 8px;
+    width: 8px;
     height: self.width;
     border-radius: Theme.picnic ? 0 : self.width / 2;
     background: Theme.accent;
@@ -1014,7 +1014,7 @@ component MenuAction inherits Rectangle {
     in property <bool> primary;
     in property <bool> focused;
     callback clicked();
-    height: Theme.picnic ? 26px : 24px;
+    height: 24px;
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
@@ -1343,7 +1343,7 @@ component MenuButton {
                     Rectangle {
                         x: 6px;
                         width: parent.width - 12px;
-                        height: Theme.picnic ? 2px : 1px;
+                        height: 1px;
                         background: Theme.line;
                     }
                 }
@@ -1386,10 +1386,10 @@ component MenuButton {
                         wrap: word-wrap;
                     }
                     if root.updating && Updates.progress >= 0: Rectangle {
-                        height: Theme.picnic ? 10px : 8px;
+                        height: 8px;
                         Rectangle {
                             y: parent.height - self.height;
-                            height: Theme.picnic ? 6px : 4px;
+                            height: 4px;
                             border-radius: Theme.picnic ? 0 : 2px;
                             background: Theme.track;
                             clip: true;
