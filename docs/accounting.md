@@ -275,12 +275,18 @@ Folders under 1 MB are kept only in their parent's size, so a scan of a system d
 thousand folders in memory instead of every one. The scan runs on its own thread when the page
 shows a drive without a scan or with one over a day old, and on Rescan; its progress (files and
 bytes so far, against the drive's used space) updates the page four times a second. Scans
-asked for while another drive's runs wait, one per drive, until they run or their drive goes:
-the drive shown first, then Rescans and scans as admin in the order asked; one that waited
-only because its drive showed is dropped once another drive shows. A scan that ends cancelled
-or failed isn't tried again until asked; a failure shows on its drive until its next scan. Each
-scan is saved, readable by this user only (0600), with the drive's used and total space and its
-filesystem's id (`f_fsid`, from its UUID and on btrfs its subvolume) in
+asked for while another drive's runs wait, one per drive, until they run, are cancelled (the
+waiting drive shows "Waiting for <drive> to finish" and Cancel) or their drive goes: the drive
+shown first, then Rescans and scans as admin in the order asked; one that waited only because
+its drive showed is dropped once another drive shows. A drive whose last scan was cancelled or
+failed isn't scanned again until Rescan, however often it shows; each drive's failure shows on
+it until its next scan. The scan opens the mount point itself without following a link, and
+takes the used and total space and the filesystem's id (`f_fsid`, from its UUID and on btrfs
+its subvolume) from that open handle; a scan whose id isn't the one mounted when it was asked
+for, or isn't the one mounted when it ends, fails ("Another drive was mounted here"), and a
+drive's chart shows only a scan of the filesystem mounted there now. Each scan is saved,
+readable by this user only (a fresh 0600 file in a 0700 folder, both set even when they were
+there before) in
 `$XDG_CACHE_HOME/sebwatch/disk/<mount point, / as %2F>` (a line per folder, `<depth> <size>
 <name>`), and loaded at start only for the filesystem with that id, so another drive mounted at
 the same path starts unscanned.

@@ -2546,6 +2546,8 @@ component DiskPage {
             wrap: word-wrap;
             overflow: elide;
             vertical-alignment: top;
+            // Wrapped text asks for all its lines; it may have fewer.
+            min-height: 0;
             vertical-stretch: 1;
         }
     }

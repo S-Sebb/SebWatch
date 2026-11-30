@@ -103,12 +103,12 @@ fn space_of(fd: i32) -> Option<Space> {
 }
 
 fn of(st: &libc::statvfs) -> Space {
-    let block = st.f_frsize as u64;
-    let total = st.f_blocks as u64 * block;
+    let block = st.f_frsize;
+    let total = st.f_blocks * block;
     Space {
-        used: total - st.f_bfree as u64 * block,
+        used: total - st.f_bfree * block,
         total,
-        id: st.f_fsid as u64,
+        id: st.f_fsid,
     }
 }
 
