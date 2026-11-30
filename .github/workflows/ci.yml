@@ -32,7 +32,14 @@ jobs:
     steps:
       # The files as on Linux: tests compare texts with Unix line endings.
       - run: git config --global core.autocrlf false
+      # Without the cgroup fixtures: systemd's escaped names hold a backslash Windows can't
+      # create, and only Linux's memory test reads them.
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/crates/core/tests/fixtures/memory/
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
