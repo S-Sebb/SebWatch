@@ -116,7 +116,8 @@ pub fn dos_path(nt: &str, devices: &[(String, String)]) -> String {
 
 fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
 }
 
 #[cfg(windows)]
@@ -269,7 +270,10 @@ mod tests {
         assert!(wininit.create_time <= services.create_time);
         let hosts: Vec<_> = table.iter().filter(|p| p.name == "svchost.exe").collect();
         assert!(hosts.len() > 10);
-        assert!(hosts.iter().all(|h| h.parent == services.pid && h.session == 0));
+        // Every service host is the service manager's; most run in session 0, per-user ones
+        // in the user's.
+        assert!(hosts.iter().all(|h| h.parent == services.pid));
+        assert!(hosts.iter().filter(|h| h.session == 0).count() > 10);
 
         // Sizes: private within the whole working set, in bytes not pages.
         for p in &table[1..] {
@@ -304,6 +308,9 @@ mod tests {
             r"\Device\HarddiskVolume12\x.exe"
         );
         assert_eq!(dos(r"\device\harddiskvolume1\a.exe"), r"D:\a.exe");
-        assert_eq!(dos(r"\Device\Mup\server\share\a.exe"), r"\\server\share\a.exe");
+        assert_eq!(
+            dos(r"\Device\Mup\server\share\a.exe"),
+            r"\\server\share\a.exe"
+        );
     }
 }

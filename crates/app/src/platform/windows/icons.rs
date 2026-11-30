@@ -20,7 +20,7 @@ pub fn find(icon: &str, px: u32, _scale: f32) -> Option<Image> {
         return crate::icons::load(path, px);
     }
     let (width, height, rgba) = naming::exe_icon(icon, px)?;
-    Some(Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-        &rgba, width, height,
-    )))
+    Some(Image::from_rgba8(
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, width, height),
+    ))
 }

@@ -51,6 +51,38 @@ parent's group, so a build an agent starts is charged to that agent.
   the generic `application-x-executable`, which the window draws as its own gear icon
   (`crates/app/icons/generic-app.svg`). Results are cached per leaf name.
 
+## Apps on Windows (`crates/core/src/windows/`)
+
+Windows has no cgroups, so apps are built from the process table. `ntprocess.rs` reads every
+process of every session in one `NtQuerySystemInformation(SystemProcessInformation)` call, with
+no handle or privilege (about 0.5–5 ms for 100–220 processes), and parses the x64
+`SYSTEM_PROCESS_INFORMATION` buffer from bytes, so a table recorded on `windows-latest`
+(`tests/fixtures/windows/process-table.bin`, made by the `windows_apps` example with
+`--record`) tests it on Linux. Image paths come from class 88 (`SystemProcessIdInformation`),
+which answers for processes a plain user can't open, as NT paths (`\Device\HarddiskVolume3\…`)
+mapped to drive letters through `QueryDosDeviceW`; they and the Store package are read once per
+process, cached by PID and `CreateTime`.
+
+`apps.rs` gives each process a group key, the first rule that matches:
+
+1. it runs services (`EnumServicesStatusExW`): `svc:<service name>`, the first by name;
+2. it belongs to a Store package (`GetPackageFamilyName`): `pkg:<package family>`;
+3. its parent's group, so a browser's renderers join the browser and a build started in an
+   app's terminal counts under that app. A parent created after the child is another process
+   under a reused PID and doesn't count;
+4. where the parent is a shell (`explorer`, `svchost`, `services`, `wininit`, `winlogon`,
+   `userinit`, `smss`), has exited or is the kernel: `exe:<lowercased image path>`, which merges
+   every such process of one program (two Chrome windows, Chrome's re-parented children).
+
+The idle process, System and what System starts that isn't a program (Registry, Memory
+Compression, Secure System) belong to no app. Names and icons (`naming.rs`): a service by its
+display name, with "+N services" for the others its process runs, and the generic icon; a Store
+app by its manifest's `DisplayName` (`ms-resource:` strings through `SHLoadIndirectString`),
+else the package's identity name, with its `Logo` at the largest scale; a program by its version
+info's `FileDescription`, else `ProductName`, else the file name without `.exe`, with the icon
+in its file, extracted at the row's size (`SHDefExtractIconW`) by the app's
+`platform/windows/icons.rs`. Names are cached per group.
+
 ## Memory per app (`memory.stat`, bytes)
 
 | Column | Source |

@@ -10,7 +10,11 @@ fn main() -> std::io::Result<()> {
     use sebwatch_core::windows::ntprocess;
 
     let args: Vec<String> = std::env::args().collect();
-    if let Some(file) = args.iter().position(|a| a == "--record").map(|i| &args[i + 1]) {
+    if let Some(file) = args
+        .iter()
+        .position(|a| a == "--record")
+        .map(|i| &args[i + 1])
+    {
         // The buffer's address first: its names point into it.
         let (buf, base) = ntprocess::read_raw()?;
         std::fs::write(file, [&base.to_le_bytes()[..], &buf].concat())?;

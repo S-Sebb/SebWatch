@@ -6,7 +6,6 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-
 use crate::disk::{Folder, Mount, Progress, Space};
 use crate::host::Host;
 use crate::model::{
@@ -105,12 +104,16 @@ impl Windows {
         };
         if let Some(service) = key.strip_prefix("svc:") {
             // The process that runs it, and every service there.
-            let running = members
-                .iter()
-                .find_map(|p| self.services.get(&p.pid).filter(|s| s.iter().any(|s| s.name == service)));
+            let running = members.iter().find_map(|p| {
+                self.services
+                    .get(&p.pid)
+                    .filter(|s| s.iter().any(|s| s.name == service))
+            });
             let name = running
                 .and_then(|s| s.iter().find(|s| s.name == service))
-                .map_or(service.to_string(), |s| s.display_name.clone());
+                .map_or(service.to_string(), |s| {
+                    naming::service_name(&s.name, &s.display_name)
+                });
             let detail = running.and_then(|s| naming::more_services(s.len()));
             return app(name, SERVICE_ICON.into(), detail);
         }
@@ -131,7 +134,11 @@ impl Windows {
             .first()
             .and_then(|p| known(p)?.path.clone())
             .unwrap_or_else(|| key.trim_start_matches("exe:").to_string());
-        let icon = if path.contains('\\') { path.clone() } else { SERVICE_ICON.into() };
+        let icon = if path.contains('\\') {
+            path.clone()
+        } else {
+            SERVICE_ICON.into()
+        };
         app(naming::exe_name(&path), icon, None)
     }
 }

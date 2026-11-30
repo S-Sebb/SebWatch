@@ -16,8 +16,8 @@ Android emulators never appear.
 - **One platform seam** (#64, #112): `sebwatch-core` keeps what every platform shares in
   `model.rs` (apps keyed by an opaque `GroupKey`; on Linux the cgroup path) and `accounting.rs`
   (rates, drill-down), and reads the system only through the `Host` trait (`host.rs`). Each
-  platform implements it once, `linux::Linux` and `windows::Windows` (#113: a stub reading
-  nothing yet), and `host::Native` names this build's, so the app calls it without `dyn` or
+  platform implements it once, `linux::Linux` and `windows::Windows` (apps from the process table
+  since #115, other readings still to come), and `host::Native` names this build's, so the app calls it without `dyn` or
   `cfg`. `Labels` (row names) and `Capabilities` (figures the platform has) are plain data the
   window reads instead of asking which OS it runs on. Ending apps, one instance and the global
   shortcut, the light/dark preference, file locations, icon lookup, the local time and the

@@ -14,4 +14,3 @@ pub mod ntprocess;
 mod host;
 #[cfg(windows)]
 pub use host::Windows;
-

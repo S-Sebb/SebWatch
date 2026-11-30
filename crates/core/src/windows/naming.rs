@@ -15,6 +15,17 @@ pub fn more_services(count: usize) -> Option<String> {
     }
 }
 
+/// A service's display name, without the per-user instance's suffix the system adds to both its
+/// names (`Clipboard User Service_d322a` for `cbdhsvc_d322a`).
+pub fn service_name(name: &str, display_name: &str) -> String {
+    let suffix = name.rfind('_').map(|i| &name[i..]);
+    match suffix.and_then(|s| display_name.strip_suffix(s)) {
+        Some(display) if !display.is_empty() => display.into(),
+        _ if display_name.is_empty() => name.into(),
+        _ => display_name.into(),
+    }
+}
+
 /// A program's name from its version info's `FileDescription` and `ProductName`, else its file
 /// name without the extension.
 pub fn program_name(path: &str, description: Option<&str>, product: Option<&str>) -> String {
@@ -139,7 +150,11 @@ mod native {
     pub fn exe_name(path: &str) -> String {
         let info = version_info(path);
         let get = |key| info.as_deref().and_then(|i| version_string(i, key));
-        program_name(path, get("FileDescription").as_deref(), get("ProductName").as_deref())
+        program_name(
+            path,
+            get("FileDescription").as_deref(),
+            get("ProductName").as_deref(),
+        )
     }
 
     fn version_info(path: &str) -> Option<Vec<u8>> {
@@ -160,7 +175,8 @@ mod native {
             let sub = wide(sub);
             let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
             // SAFETY: `info` is a version info block; the pointer returned points into it.
-            let ok = unsafe { VerQueryValueW(info.as_ptr().cast(), sub.as_ptr(), &mut ptr, &mut len) };
+            let ok =
+                unsafe { VerQueryValueW(info.as_ptr().cast(), sub.as_ptr(), &mut ptr, &mut len) };
             (ok != 0 && !ptr.is_null() && len > 0).then_some((ptr.cast_const(), len))
         };
         let mut languages = vec![(0x0409u16, 0x04b0u16)];
@@ -223,7 +239,9 @@ mod native {
         // SAFETY: `buf` holds `len` units.
         let err = unsafe { GetPackagePathByFullName(name.as_ptr(), &mut len, buf.as_mut_ptr()) };
         (err == 0).then(|| {
-            PathBuf::from(String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]))
+            PathBuf::from(String::from_utf16_lossy(
+                &buf[..(len as usize).saturating_sub(1)],
+            ))
         })
     }
 
@@ -232,7 +250,12 @@ mod native {
         let mut buf = vec![0u16; 512];
         // SAFETY: `source` ends in NUL; `buf` holds the count given.
         let hr = unsafe {
-            SHLoadIndirectString(source.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, std::ptr::null_mut())
+            SHLoadIndirectString(
+                source.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                std::ptr::null_mut(),
+            )
         };
         let text = buf.split(|&c| c == 0).next().unwrap_or_default();
         (hr >= 0 && !text.is_empty()).then(|| String::from_utf16_lossy(text))
@@ -258,7 +281,8 @@ mod native {
         let mut icon: HICON = std::ptr::null_mut();
         // SAFETY: `name` ends in NUL; one icon is written to `icon`. The size's low word asks
         // for the large icon at `px`.
-        let hr = unsafe { SHDefExtractIconW(name.as_ptr(), 0, 0, &mut icon, std::ptr::null_mut(), px) };
+        let hr =
+            unsafe { SHDefExtractIconW(name.as_ptr(), 0, 0, &mut icon, std::ptr::null_mut(), px) };
         if hr != 0 || icon.is_null() {
             return None;
         }
@@ -296,7 +320,9 @@ mod native {
     }
 
     /// A bitmap's pixels as top-down 32-bit BGRA.
-    fn bitmap_bgra(bitmap: windows_sys::Win32::Graphics::Gdi::HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+    fn bitmap_bgra(
+        bitmap: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    ) -> Option<(u32, u32, Vec<u8>)> {
         if bitmap.is_null() {
             return None;
         }
@@ -322,7 +348,15 @@ mod native {
         // SAFETY: the screen DC is released below; `pixels` holds `h` rows of `w` 32-bit pixels.
         let dc = unsafe { GetDC(std::ptr::null_mut()) };
         let lines = unsafe {
-            GetDIBits(dc, bitmap, 0, h, pixels.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS)
+            GetDIBits(
+                dc,
+                bitmap,
+                0,
+                h,
+                pixels.as_mut_ptr().cast(),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
         };
         unsafe { ReleaseDC(std::ptr::null_mut(), dc) };
         (lines == h as i32).then_some((w, h, pixels))
@@ -336,10 +370,19 @@ mod tests {
     #[test]
     fn names_programs_and_services() {
         let code = r"C:\Users\Seb\AppData\Local\Programs\Microsoft VS Code\Code.exe";
-        assert_eq!(program_name(code, Some("Visual Studio Code"), None), "Visual Studio Code");
+        assert_eq!(
+            program_name(code, Some("Visual Studio Code"), None),
+            "Visual Studio Code"
+        );
         assert_eq!(program_name(code, Some(" "), Some("VS Code")), "VS Code");
         assert_eq!(program_name(r"C:\WSL\vmmemWSL", None, None), "vmmemWSL");
         assert_eq!(program_name("notepad.exe", None, None), "notepad");
+        assert_eq!(
+            service_name("cbdhsvc_d322a", "Clipboard User Service_d322a"),
+            "Clipboard User Service"
+        );
+        assert_eq!(service_name("wuauserv", "Windows Update"), "Windows Update");
+        assert_eq!(service_name("Foo_Bar", ""), "Foo_Bar");
         assert_eq!(more_services(1), None);
         assert_eq!(more_services(3).as_deref(), Some("+2 services"));
     }
@@ -363,7 +406,9 @@ mod tests {
         let full = "MSTeams_25290.205.4069.4894_x64__8wekyb3d8bbwe";
         assert_eq!(
             resource_source("ms-resource:AppName", full, "MSTeams").as_deref(),
-            Some("@{MSTeams_25290.205.4069.4894_x64__8wekyb3d8bbwe?ms-resource://MSTeams/resources/AppName}")
+            Some(
+                "@{MSTeams_25290.205.4069.4894_x64__8wekyb3d8bbwe?ms-resource://MSTeams/resources/AppName}"
+            )
         );
         assert_eq!(
             resource_source("ms-resource:/Strings/Title", full, "MSTeams").unwrap(),
@@ -381,8 +426,17 @@ mod tests {
             "StoreLogoWide.scale-400.png",
             "Square44x44Logo.png",
         ];
-        assert_eq!(pick_logo("StoreLogo.png", files), Some("StoreLogo.scale-200.png"));
-        assert_eq!(pick_logo("storelogo.png", ["StoreLogo.png", "StoreLogo.scale-400.png"]), Some("StoreLogo.png"));
+        assert_eq!(
+            pick_logo("StoreLogo.png", files),
+            Some("StoreLogo.scale-200.png")
+        );
+        assert_eq!(
+            pick_logo(
+                "storelogo.png",
+                ["StoreLogo.png", "StoreLogo.scale-400.png"]
+            ),
+            Some("StoreLogo.png")
+        );
         assert_eq!(pick_logo("Other.png", files), None);
     }
 }

@@ -130,7 +130,11 @@ mod native {
         let mut by_pid: HashMap<u32, Vec<Service>> = HashMap::new();
         // SAFETY: the local service manager, for listing only; closed below.
         let scm = unsafe {
-            OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ENUMERATE_SERVICE)
+            OpenSCManagerW(
+                std::ptr::null(),
+                std::ptr::null(),
+                SC_MANAGER_ENUMERATE_SERVICE,
+            )
         };
         if scm.is_null() {
             return by_pid;
@@ -274,8 +278,14 @@ mod tests {
                 ..Extra::default()
             },
         );
-        extra.insert(1000, path(r"C:\Users\Seb\AppData\Local\Programs\Code\Code.exe"));
-        extra.insert(1001, path(r"C:\Users\Seb\AppData\Local\Programs\Code\Code.exe"));
+        extra.insert(
+            1000,
+            path(r"C:\Users\Seb\AppData\Local\Programs\Code\Code.exe"),
+        );
+        extra.insert(
+            1001,
+            path(r"C:\Users\Seb\AppData\Local\Programs\Code\Code.exe"),
+        );
         extra.insert(2000, path(r"C:\Program Files\Google\Chrome\chrome.exe"));
         extra.insert(2002, path(r"C:\Program Files\Google\Chrome\chrome.exe"));
         extra.insert(4444, path(r"C:\Program Files\Google\Chrome\chrome.exe"));
@@ -313,10 +323,7 @@ mod tests {
 
     #[test]
     fn a_parent_loop_ends() {
-        let table = [
-            process(10, 11, "a.exe", 5),
-            process(11, 10, "b.exe", 5),
-        ];
+        let table = [process(10, 11, "a.exe", 5), process(11, 10, "b.exe", 5)];
         let groups = group(&table, &HashMap::new());
         assert_eq!(groups.len(), 2);
     }
