@@ -2090,7 +2090,10 @@ mod tests {
         s.closed.swap = 0;
         let info = View::default().update(s).swap_info;
         assert_eq!(slint::Model::row_count(&info.top), 0);
-        assert_eq!(&popup_lines(&info)[1..], ["Swap: 0 of 32.0 GB"]);
+        assert_eq!(
+            &popup_lines(&info)[1..],
+            [format!("{}: 0 of 32.0 GB", LABELS.swap)]
+        );
     }
 
     #[test]
