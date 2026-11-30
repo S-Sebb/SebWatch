@@ -51,6 +51,46 @@ parent's group, so a build an agent starts is charged to that agent.
   the generic `application-x-executable`, which the window draws as its own gear icon
   (`crates/app/icons/generic-app.svg`). Results are cached per leaf name.
 
+## Apps on Windows (`crates/core/src/windows/`)
+
+Windows has no cgroups, so apps are built from the process table. `ntprocess.rs` reads every
+process of every session in one `NtQuerySystemInformation(SystemProcessInformation)` call, with
+no handle or privilege (about 0.5–5 ms for 100–220 processes), and parses the x64
+`SYSTEM_PROCESS_INFORMATION` buffer from bytes, so a table recorded on `windows-latest`
+(`tests/fixtures/windows/process-table.bin`, made by the `windows_apps` example with
+`--record`) tests it on Linux. Image paths come from class 88 (`SystemProcessIdInformation`),
+which answers for processes a plain user can't open, as NT paths (`\Device\HarddiskVolume3\…`)
+mapped to drive letters through `QueryDosDeviceW`; they and the Store package are read once per
+process, cached by PID and `CreateTime`.
+
+`apps.rs` gives each process a group key, the first rule that matches:
+
+1. it runs services (`EnumServicesStatusExW`): `svc:<service name>`, the first by name;
+2. it belongs to a Store package (`GetPackageFamilyName`): `pkg:<package family>`;
+3. its parent's group, so a browser's renderers join the browser and a build started in an
+   app's terminal counts under that app. A parent created after the child is another process
+   under a reused PID and doesn't count;
+4. where the parent is a shell (`explorer`, `svchost`, `services`, `wininit`, `winlogon`,
+   `userinit`, `smss`), has exited or is the kernel, or where the parent is a command shell
+   (`cmd`, `powershell`, `pwsh`, `bash`, a console host or Windows Terminal) and the process is
+   a windowed program (the GUI subsystem in its PE header: Chrome or Notepad started from cmd,
+   but not a compiler or the shell's own console window): `exe:<lowercased image path>`, or
+   `exe:<process name>` where its path can't be read. That merges every such process of one
+   program (two Chrome windows, Chrome's re-parented children).
+
+The idle process, System, Registry, Memory Compression and Secure System belong to no app; WSL's
+and Hyper-V's `vmmem`, which System starts too, are apps. Names and icons (`naming.rs`): a
+service by its display name, with "+N services" for the others its process runs, and the generic
+icon; a Store app by its manifest's `DisplayName` (`ms-resource:` strings through
+`SHLoadIndirectString`: a bare key in the package's `resources`, a path such as
+`Start/PkgDisplayName` as its own map), else the package's identity name, with its `Logo`: the
+manifest's file where it exists, else its variant of the largest scale, leaving out
+high-contrast ones; a program by its version info's `FileDescription`, else `ProductName`, else
+the file name without `.exe`, with the icon in its file, extracted at the row's size
+(`SHDefExtractIconW`) by the app's `platform/windows/icons.rs`. Programs' and packages' names
+are cached per group once read from their file or package; services' are worked out each time,
+as their "+N services" changes.
+
 ## Memory per app (`memory.stat`, bytes)
 
 | Column | Source |
