@@ -179,11 +179,12 @@ fn screenshots() {
     }))
     .unwrap();
 
-    // The mockup's window sizes; since #98 they hold the title bar and the shadow too.
+    // The same room for the window's contents in each theme; the sizes hold the
+    // title bar, outline and SebChat's shadow (#98, #128).
     for (choice, name, height) in [
         (ThemeChoice::Light, "light", 844),
         (ThemeChoice::Dark, "dark", 844),
-        (ThemeChoice::Sebchat, "sebchat", 1024),
+        (ThemeChoice::Sebchat, "sebchat", 874),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -233,11 +234,7 @@ fn screenshots() {
             .rev()
             .find(|&i| i as u32 % shot.width < 60 && same(first[i], android))
             .expect("the app's swatch");
-        let row = if choice == ThemeChoice::Sebchat {
-            31.0
-        } else {
-            28.0
-        };
+        let row = 28.0;
         shot.pointer(4.0, 4.0, false);
         shot.pointer(
             300.0,
@@ -547,7 +544,7 @@ fn screenshots() {
     for (choice, name, height) in [
         (ThemeChoice::Light, "light", 844),
         (ThemeChoice::Dark, "dark", 844),
-        (ThemeChoice::Sebchat, "sebchat", 1024),
+        (ThemeChoice::Sebchat, "sebchat", 874),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -673,7 +670,7 @@ fn screenshots() {
     for (choice, name, height) in [
         (ThemeChoice::Light, "light", 844),
         (ThemeChoice::Dark, "dark", 844),
-        (ThemeChoice::Sebchat, "sebchat", 1024),
+        (ThemeChoice::Sebchat, "sebchat", 874),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());

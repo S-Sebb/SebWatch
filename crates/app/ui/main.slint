@@ -165,9 +165,9 @@ component TipCard {
             drop-shadow-offset-x: Theme.picnic ? 3px : 0;
             drop-shadow-color: Theme.picnic ? #5B331C30 : #00000040;
             VerticalLayout {
-                padding-left: Theme.picnic ? 10px : 9px;
+                padding-left: 9px;
                 padding-right: self.padding-left;
-                padding-top: Theme.picnic ? 8px : 6px;
+                padding-top: 6px;
                 padding-bottom: self.padding-top;
                 spacing: 2px;
                 @children
@@ -747,9 +747,9 @@ component TileFigure inherits VerticalLayout {
     Label {
         text: root.value;
         font-family: Theme.picnic ? "Jersey 10" : "";
-        font-size: Theme.picnic ? 32px : 22px;
+        font-size: Theme.picnic ? 28px : 22px;
         // Without the font's full leading, leaving the graph more room.
-        height: Theme.picnic ? 30px : 26px;
+        height: 26px;
     }
     HorizontalLayout {
         spacing: 5px;
@@ -776,7 +776,7 @@ component TileView inherits Card {
     in property <bool> focused;
     // The NVIDIA GPU's colour beside the Intel or AMD one's accent.
     property <color> second: Theme.picnic ? #8a63d2 : Theme.muted;
-    inset: Theme.picnic ? 12px : 0;
+    inset: Theme.picnic ? 3px : 0;
     // The graph runs to the frame's corners.
     clip-content: true;
     // AT-SPI (AccessKit 0.24) passes on no text values, so the values start the description.
@@ -788,12 +788,12 @@ component TileView inherits Card {
     vertical-stretch: 1;
     Rectangle {
         VerticalLayout {
-            padding-top: Theme.picnic ? 0 : 7px;
+            padding-top: Theme.picnic ? 4px : 7px;
             // Breeze keeps a near-zero line clear of the tile's border.
             padding-bottom: Theme.picnic ? 0 : 3px;
             spacing: 2px;
             VerticalLayout {
-                padding-left: Theme.picnic ? 0 : 10px;
+                padding-left: Theme.picnic ? 7px : 10px;
                 padding-right: self.padding-left;
                 vertical-stretch: 0;
                 Muted {
@@ -1180,7 +1180,7 @@ component MenuButton {
     // Three lines; square pixels in SebChat.
     for i in 3: Rectangle {
         x: (root.width - self.width) / 2;
-        y: (root.height - 12px) / 2 + i * (Theme.picnic ? 5px : 5px) ;
+        y: (root.height - 12px) / 2 + i * 5px;
         width: 16px;
         height: Theme.picnic ? 3px : 1.5px;
         background: Theme.fg;
@@ -1215,7 +1215,7 @@ component MenuButton {
 
     menu := PopupWindow {
         x: root.width - 230px;
-        // Below the button's frame and shadow in SebChat (3 px each).
+        // 2 px below the button, past its frame and shadow in SebChat (3 px each).
         y: root.height + (Theme.picnic ? 8px : 2px);
         width: 230px;
         // Checking and updating keep it open, to show how they went.
@@ -1272,7 +1272,7 @@ component MenuButton {
             drop-shadow-offset-x: Theme.picnic ? 3px : 0;
             drop-shadow-color: Theme.picnic ? #5B331C30 : #00000040;
             VerticalLayout {
-                padding: Theme.picnic ? 7px : 4px;
+                padding: 4px;
                 spacing: 0;
                 HorizontalLayout {
                     padding-left: 10px;
@@ -1573,7 +1573,7 @@ component PushButton {
     callback clicked();
     // Focus frames only after a key, as in KDE apps.
     property <bool> keyboard;
-    height: Theme.picnic ? 30px : 28px;
+    height: 28px;
     // As wide as its label; narrower only to fit, never wider.
     horizontal-stretch: 0;
     accessible-role: button;
@@ -1992,7 +1992,7 @@ component HeaderCell inherits Rectangle {
             width: 1px;
             y: 1px;
             height: parent.height - 2px;
-            visible: !Theme.picnic && !root.name;
+            visible: !root.name;
             background: Theme.line;
         }
         HorizontalLayout {
@@ -2004,9 +2004,7 @@ component HeaderCell inherits Rectangle {
             alignment: root.name ? start : end;
             Label {
                 text: root.title;
-                font-size: Theme.picnic ? Theme.small : Theme.font-size;
-                font-weight: Theme.picnic ? 800 : 400;
-                color: Theme.picnic ? Theme.muted : Theme.fg;
+                color: Theme.fg;
             }
             // Down: largest first.
             if root.sorted: VerticalLayout {
@@ -2016,7 +2014,7 @@ component HeaderCell inherits Rectangle {
                     height: 10px;
                     open: true;
                     up: root.ascending;
-                    color: Theme.picnic ? Theme.muted : Theme.fg;
+                    color: Theme.fg;
                 }
             }
         }
@@ -2064,7 +2062,7 @@ component RowView inherits Rectangle {
     property <color> muted: self.selected ? Theme.selected-muted : Theme.muted;
     // The focused remainder row holds its explanation as a second line, below the figures.
     property <bool> show-tip: self.focused && self.entry.tip != "";
-    property <length> line: Theme.picnic ? 31px : 28px;
+    property <length> line: 28px;
     // What the details line under a process's name adds: the table's `about-extra`.
     in property <length> about-extra;
     property <length> lines: self.entry.about == "" ? self.line : self.line + self.about-extra;
@@ -2075,7 +2073,7 @@ component RowView inherits Rectangle {
     property <length> name-width: self.width - Columns.total - 8px;
     height: self.show-tip ? self.lines + tip.preferred-height + 6px : self.lines;
     opacity: self.entry.ended ? 0.55 : 1;
-    background: self.selected ? Theme.selection : Math.mod(self.index, 2) == 1 && !Theme.picnic ? Theme.alt : transparent;
+    background: self.selected ? Theme.selection : Math.mod(self.index, 2) == 1 ? Theme.alt : transparent;
     accessible-role: list-item;
     accessible-label: self.entry.detail == "" ? self.entry.name : self.entry.name + " " + self.entry.detail;
     // AT-SPI (AccessKit 0.24) passes on neither text values nor the expanded state, so the
@@ -2228,11 +2226,6 @@ component RowView inherits Rectangle {
         }
     }
 
-    if Theme.picnic: Rectangle {
-        y: parent.height - 1px;
-        height: 1px;
-        background: Theme.line;
-    }
 
     // Spans the whole visible row, under the values too.
     Muted {
@@ -2330,7 +2323,7 @@ component RowView inherits Rectangle {
 component SearchField inherits Rectangle {
     in-out property <string> text;
     callback edited(string);
-    height: Theme.picnic ? 30px : 28px;
+    height: 28px;
     background: Theme.view;
     border-width: Theme.picnic ? 2px : 1px;
     border-radius: Theme.picnic ? 0 : 3px;
@@ -2431,7 +2424,7 @@ component NameEdge {
     width: 0;
     Rectangle {
         x: -self.width;
-        width: Theme.picnic ? 2px : 1px;
+        width: 1px;
         background: Theme.line;
     }
     if root.scrolled && Theme.picnic: Rectangle {
@@ -2499,7 +2492,7 @@ component Table {
         title: self.column == 0 ? "Name" : Columns.titles[self.column - 1],
         about: self.column == 0 ? Columns.name-about : Columns.abouts[self.column - 1],
     };
-    property <length> row-height: Theme.picnic ? 31px : 28px;
+    property <length> row-height: 28px;
     // What a process's details line adds to its row (`RowView.lines`).
     property <length> about-extra: 16px;
 
@@ -2598,7 +2591,6 @@ component Table {
         field.clear();
     }
 
-    property <[string]> sort-names: ["RAM in use", "swapped out", "file cache", "CPU", "disk", Columns.igpu + " GPU", Columns.igpu == "" ? "GPU" : "NVIDIA GPU", "VRAM"];
     // The name column keeps 220 px; a narrower window scrolls the table sideways.
     property <length> content-width: max(self.width, 220px + Columns.total + 16px);
     // The name column, with the rows' left padding. It stays put while the values scroll under it.
@@ -2607,16 +2599,13 @@ component Table {
     property <bool> scrolled: view.content-x < 0;
 
     VerticalLayout {
-        // The search line above the table, as in KDE System Monitor; SebChat titles it "Apps".
+        // The search line above the table, as in KDE System Monitor.
         HorizontalLayout {
-            padding-top: Theme.picnic ? 0 : 10px;
-            padding-left: Theme.picnic ? 14px : 12px;
+            padding-top: 10px;
+            padding-left: 12px;
             padding-right: self.padding-left;
-            padding-bottom: Theme.picnic ? 8px : 10px;
+            padding-bottom: 10px;
             spacing: 12px;
-            if Theme.picnic: SectionTitle {
-                text: "Apps";
-            }
             field := SearchField {
                 width: 300px;
                 text <=> root.search;
@@ -2669,12 +2658,6 @@ component Table {
             Rectangle {
                 horizontal-stretch: 1;
             }
-            if Theme.picnic: Muted {
-                text: "sorted by " + root.sort-names[root.sort-column];
-                font-size: Theme.small;
-                font-weight: 800;
-                horizontal-alignment: right;
-            }
             PushButton {
                 min-width: self.preferred-width;
                 glyph: root.paused ? Glyph.play : Glyph.pause;
@@ -2688,9 +2671,9 @@ component Table {
             }
         }
         if root.paused || root.strip != "": VerticalLayout {
-            padding-left: Theme.picnic ? 14px : 12px;
+            padding-left: 12px;
             padding-right: self.padding-left;
-            padding-bottom: Theme.picnic ? 8px : 10px;
+            padding-bottom: 10px;
             spacing: 6px;
             if root.paused: Strip {
                 glyph: Glyph.info;
@@ -2716,10 +2699,10 @@ component Table {
                 }
             }
         }
-        // The header: Breeze's column dividers, or SebChat's small muted labels over a thick line.
+        // The header: column dividers between lines above and below.
         // One Tab stop: Left and Right move between the columns, Enter or Space sorts.
         header := FocusScope {
-            height: Theme.picnic ? 31px : 29px;
+            height: 29px;
             focus-on-click: false;
             accessible-role: list;
             accessible-label: "Columns";
@@ -2756,21 +2739,20 @@ component Table {
                 Rectangle {
                     y: 0;
                     height: 1px;
-                    visible: !Theme.picnic;
                     background: Theme.line;
                 }
                 Rectangle {
                     y: parent.height - self.height;
-                    height: Theme.picnic ? 3px : 1px;
+                    height: 1px;
                     background: Theme.line;
                 }
                 // Gives the pinned column an opaque fill in the SebChat theme once the figures
                 // scroll, as its rows have (the clip below already hides the figures).
                 if root.scrolled: Rectangle {
                     x: 0;
-                    y: Theme.picnic ? 0 : 1px;
+                    y: 1px;
                     width: root.name-width;
-                    height: parent.height - self.y - (Theme.picnic ? 3px : 1px);
+                    height: parent.height - 2px;
                     background: Theme.view;
                 }
                 HeaderCell {
@@ -2981,7 +2963,7 @@ component Table {
                     accept
                 }
                 VerticalLayout {
-                    padding: Theme.picnic ? 6px : 4px;
+                    padding: 4px;
                     if root.can-end: MenuItem {
                         glyph: Glyph.end;
                         text: "End " + root.end-name;
@@ -3145,9 +3127,9 @@ export component MainWindow inherits Window {
     // A window wide enough for the tiles two by two beside one-line legends.
     property <bool> wide: body.visible-width >= 1400px;
     // Every card's outer margin is 16 px; the gap between cards is the tiles' gap.
-    property <length> gap: Theme.picnic ? 14px : 8px;
+    property <length> gap: 8px;
     property <length> tiles-width: self.wide ? 2 * 180px + self.gap : 180px;
-    property <length> bars-inset: Theme.picnic ? 14px : 12px;
+    property <length> bars-inset: 12px;
     min-height: 480px + WindowFrame.drop;
     default-font-family: Theme.font;
     default-font-size: Theme.font-size;
@@ -3276,7 +3258,7 @@ export component MainWindow inherits Window {
                                 }
                             }
                             Rectangle {
-                                min-height: Theme.picnic ? 18px : 14px;
+                                min-height: 14px;
                                 vertical-stretch: 1;
                             }
                             BarView {
@@ -3288,7 +3270,7 @@ export component MainWindow inherits Window {
                                 info: root.swap-info;
                             }
                             if root.has-vram: Rectangle {
-                                min-height: Theme.picnic ? 18px : 14px;
+                                min-height: 14px;
                                 vertical-stretch: 1;
                             }
                             if root.has-vram: BarView {
@@ -3315,10 +3297,8 @@ export component MainWindow inherits Window {
                     clip-content: true;
                     vertical-stretch: 1;
                     VerticalLayout {
-                        padding-top: Theme.picnic ? 12px : 0;
-                        padding-bottom: Theme.picnic ? 6px : 0;
-                        padding-left: Theme.picnic ? 3px : 0;
-                        padding-right: Theme.picnic ? 3px : 0;
+                        // Inside SebChat's 3 px frame; Breeze's 1 px one is drawn over the edge.
+                        padding: Theme.picnic ? 3px : 0;
                         table := Table {
                             rows: root.rows;
                             row-at(y, row-height, about-extra) => {

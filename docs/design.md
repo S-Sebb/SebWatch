@@ -14,7 +14,9 @@ Android emulators never appear.
   (`sebwatch-core`, all reading and accounting, no UI dependencies, tested headless) and
   `crates/app` (the `sebwatch` binary and its `ui/*.slint`).
 - **Three themes** drawn in Slint: Breeze Light and Breeze Dark, which reproduce the look of
-  the KDE apps beside it (colors, spacing, controls), and one close to SebChat's theme. The
+  the KDE apps beside it (colors, spacing, controls), and one close to SebChat's theme. SebChat
+  changes only colours, fonts and frames: every element has Breeze's component, shape, size and
+  layout (#128), except the title bar (below). The
   default follows the system's light/dark. Slint does not pick up the desktop's style by
   itself, so the Breeze look is ours to draw and keep close.
 - Charts are custom-painted (a few bars), not a charting library.
@@ -42,11 +44,10 @@ From the top:
    and VRAM; with an Intel or AMD GPU beside the NVIDIA one, GPU is two columns, "Intel" (or
    "AMD") and "NVIDIA" (#10). Sorted by RAM, largest first, by default; clicking a numeric column's header sorts
    by it (the thin chevron marks it, down for largest first) and clicking again reverses. The
-   order is remembered in the settings file; SebChat's "Apps" title row says "sorted by …".
+   order is remembered in the settings file.
    Ties keep RAM's order. Expanding an app shows its processes and child groups.
    An app has one colour in every bar and on its row (seven series colours).
-   A search field above the table (magnifier, "Ctrl+F" hint; in SebChat in the "Apps" title
-   row) filters it by part of an app's name or group name, or a whole PID. Ctrl+F focuses it,
+   A search field above the table (magnifier, "Ctrl+F" hint) filters it by part of an app's name or group name, or a whole PID. Ctrl+F focuses it,
    Escape or its clear button empties it. While it filters, every app found shows (none folded
    into "N more apps") and a chip reads "Filtered: N of M apps · the bars show the whole system";
    the bars and tiles don't change. "Left by closed apps" stays only when the search finds it
@@ -62,8 +63,7 @@ From the top:
 **Cards** (#66). The window is a set of matching cards, drawn like the tiles (Breeze: the view
 colour in a 1 px frame with rounded corners; SebChat: the notched pixel frame): the tiles, one
 card for the bars and one Apps card holding the search line and the table, clipped to its
-corners. Every card keeps a 16 px margin to the window's edge and the tiles' gap (Breeze 8 px,
-SebChat 14 px) to its neighbours, and the bars card and the Apps card line up on both sides.
+corners. Every card keeps a 16 px margin to the window's edge and the tiles' 8 px gap to its neighbours, and the bars card and the Apps card line up on both sides.
 
 **Title bar** (#98). SebWatch draws its own frame, so the window looks of a piece: Breeze Light and
 Dark get a 29 px bar in Breeze's header colour over its separator line, the icon at the left,
