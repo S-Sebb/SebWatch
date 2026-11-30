@@ -4015,13 +4015,21 @@ export component MainWindow inherits Window {
     // A page that scrolls starts its cards lower in SebChat than in Breeze, 9 px (7 px maximised):
     // its outline and 44 px title bar take more than the 10 px less padding gives back. Then the
     // top card is that much shorter, from the tiles' graphs and the bars' pages (their gaps and
-    // 270 px floor; the GPU page's gap closes and its bars take 28 px, room for Nunito's taller
-    // legend lines), so the Apps card's search line sits where Breeze's does (#134). Set on
-    // changes, not bound: the page's height decides it and it decides the page's height.
+    // 270 px floor), so the Apps card's search line sits where Breeze's does (#134). Should the
+    // GPU page still make the card too tall for the window (Nunito's legends can wrap onto one more
+    // line than Breeze's), it gives up the rest: its gap first, then its bars, down to 28 px
+    // (`gpu-cut`). Set on changes, not bound: the page's height decides them and they decide the
+    // page's height.
     property <length> short-by: Theme.picnic ? body.inner-y + title-bar.height - 40px - (WindowFrame.maximized ? 0 : 1px) : 0;
     property <length> squeeze;
+    property <length> gpu-cut;
+    property <int> gpu-bars: (root.has-vram ? 1 : 0) + (root.has-igpu ? 1 : 0);
+    property <length> gpu-gap: root.has-vram && root.has-igpu ? 18px - root.squeeze : 0;
     function fit() {
-        root.squeeze = page.visible-height < content.min-height + root.squeeze ? root.short-by : 0;
+        root.squeeze = page.visible-height < content.min-height + root.squeeze + root.gpu-cut ? root.short-by : 0;
+        root.gpu-cut = 0;
+        // What the window still lacks, as far as the GPU page is what makes the card that tall.
+        root.gpu-cut = root.squeeze > 0 ? max(0, min(content.min-height - page.visible-height, gpu-page.min-height - max(ram-page.min-height, 270px - root.squeeze), root.gpu-gap + root.gpu-bars * 6px)) : 0;
     }
     changed short-by => {
         root.fit();
@@ -4234,18 +4242,18 @@ export component MainWindow inherits Window {
                                         accessible-label: "GPU";
                                         if root.has-vram: BarView {
                                             bar: root.vram;
-                                            bar-height: root.squeeze > 0 ? 28px : 34px;
+                                            bar-height: 34px - max(0, root.gpu-cut - root.gpu-gap) / root.gpu-bars;
                                             picked(key) => {
                                                 root.pick-section(key);
                                             }
                                         }
                                         if root.has-vram && root.has-igpu: Rectangle {
-                                            min-height: root.squeeze > 0 ? 0 : 18px;
+                                            min-height: root.gpu-gap - min(root.gpu-cut, root.gpu-gap);
                                             vertical-stretch: 1;
                                         }
                                         if root.has-igpu: BarView {
                                             bar: root.igpu-memory;
-                                            bar-height: root.squeeze > 0 ? 28px : 34px;
+                                            bar-height: 34px - max(0, root.gpu-cut - root.gpu-gap) / root.gpu-bars;
                                             picked(key) => {
                                                 root.pick-section(key);
                                             }
