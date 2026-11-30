@@ -63,8 +63,20 @@ From the top:
 colour in a 1 px frame with rounded corners; SebChat: the notched pixel frame): the tiles, one
 card for the bars and one Apps card holding the search line and the table, clipped to its
 corners. Every card keeps a 16 px margin to the window's edge and the tiles' gap (Breeze 8 px,
-SebChat 14 px) to its neighbours, and the bars card and the Apps card line up on both sides. The
-menu button sits in the bars card's top-right corner, after Memory's total.
+SebChat 14 px) to its neighbours, and the bars card and the Apps card line up on both sides.
+
+**Title bar** (#98). SebWatch draws its own frame, so the window looks of a piece: Breeze Light
+and Dark get a 29 px bar in Breeze's header colour over its separator line, the icon at the
+left, "SebWatch <version>" centred and KWin Breeze's round buttons (red under the pointer for
+close), and a 1 px outline; SebChat gets a 44 px cream bar like SebChat's own (the name in
+Jersey 10, notched pixel buttons, a brown base line) and a 3 px brown outline. The menu button
+sits in the bar, left of minimise. Every theme casts SebChat's hard drop shadow, 9 px right of
+and below the window. The bar behaves as KWin's: dragging it moves the window, a double click
+maximises or restores, a right click opens KWin's window menu (Wayland and Windows; winit has
+none on X11), and the edges and corners resize, the right and bottom ones from the shadow so
+they don't cover the scroll bar. Maximised, by any means, the window drops its shadow, outline
+and edges. Without KWin's decoration the window has no KWin shading or button layout of the
+user's choosing. `scripts/test-frame` checks it on a kde-emu Plasma desktop, on Wayland and X11.
 
 **Selecting, pausing, End and Kill** (#42, #63). A click selects a row (the theme's selection
 colour); only its arrow, or Right and Left, Enter and Space, expands it. The selection follows
@@ -84,7 +96,7 @@ reason. Pause, at the right of the search line, freezes the whole window: SebWat
 until Resume, a strip says "Paused at HH:MM:SS", and End and Kill still work, an ended row
 greyed with "ended" until Resume. What End and Kill do is in `docs/accounting.md`.
 
-**Small windows** (#36). The window is at least 760 × 480 and remembers its size in the
+**Small windows** (#36). The window is at least 760 × 480 (its shadow not counted) and remembers its size in the
 settings file (not when maximised or full screen). A narrow window keeps the name column at
 220 px and in view, while the value columns, header and rows together, scroll sideways under it
 (a shadow on its edge while scrolled; the scrollbar runs under the values only). A short one keeps about 8
@@ -107,7 +119,8 @@ search narrows them. A focused row with a tooltip (an app's "Not attributed to p
 grows to show it as a second line. The menu opens with Enter, Space or Down; its items take the
 arrows, Enter and Escape. The focused item has Breeze's 1 px accent frame inside it (2 px and
 square in SebChat), shown after a key, not after a click. Rows, bar segments, tiles, column
-headers, the menu button and the menu's items have accessible roles and names; because AT-SPI
+headers, the menu button, the title bar's Minimise, Maximise (Restore) and Close buttons (not Tab
+stops, as a system frame's aren't) and the menu's items have accessible roles and names; because AT-SPI
 through AccessKit 0.24 carries no text values or expanded state, the values, a tooltip and
 "expanded" or "collapsed" are in the description.
 `scripts/a11y` checks the AT-SPI tree on a headless KWin.

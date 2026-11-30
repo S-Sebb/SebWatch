@@ -10,7 +10,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use slint::platform::Key;
-use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::software_renderer::{
+    MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel};
 
@@ -49,11 +51,22 @@ impl Shot {
     fn render(&self) -> Vec<Rgb8Pixel> {
         self.wait(Duration::from_millis(50));
         self.window.request_redraw();
-        let mut pixels = vec![Rgb8Pixel::default(); (self.width * self.height) as usize];
+        let mut pixels =
+            vec![PremultipliedRgbaColor::default(); (self.width * self.height) as usize];
         self.window.draw_if_needed(|renderer| {
             renderer.render(&mut pixels, self.width as usize);
         });
-        pixels
+        // On a plain desktop: the window's shadow is see-through.
+        let over = |c: u8, a: u8, desktop: u16| c + ((desktop * (255 - a as u16)) / 255) as u8;
+        (pixels.iter())
+            .map(|p| {
+                Rgb8Pixel::new(
+                    over(p.red, p.alpha, 0xc8),
+                    over(p.green, p.alpha, 0xcc),
+                    over(p.blue, p.alpha, 0xd0),
+                )
+            })
+            .collect()
     }
 
     fn pointer(&self, x: f32, y: f32, click: bool) {
@@ -165,7 +178,7 @@ fn screenshots() {
     }))
     .unwrap();
 
-    // The mockup's window sizes, without its title bar.
+    // The mockup's window sizes; since #98 they hold the title bar and the shadow too.
     for (choice, name, height) in [
         (ThemeChoice::Light, "light", 844),
         (ThemeChoice::Dark, "dark", 844),

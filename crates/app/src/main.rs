@@ -2,6 +2,7 @@ mod art;
 mod clock;
 mod desktop;
 mod ending;
+mod frame;
 mod history;
 mod icons;
 mod kde;
@@ -403,6 +404,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let window = MainWindow::new()?;
+    frame::decorate(&window);
     if let Some((width, height)) = settings::size() {
         window
             .window()

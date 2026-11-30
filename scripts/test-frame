@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# The window's own frame (#98) on a real Plasma desktop: a kde-emu session on yanglab16 (headless,
+# one of its own per run, so no device lock), driven with xdotool and read from screenshots. On
+# Wayland, then on X11 (XWayland): no KWin frame on top of SebWatch's; a double click on the title
+# bar maximises (no shadow margin) and restores; dragging the bar moves the window; dragging the
+# right edge resizes it, and the right and bottom edges stop at the minimum size (#36); the
+# Minimise button minimises and a second start raises the window. On Wayland also: a right click
+# opens KWin's window menu, and Maximize there maximises the window without its margin.
+# Expects the session's light Breeze look. One line per check; screenshots in target/logs/frame/.
+# Usage: scripts/test-frame
+import os, shutil, subprocess, sys, time
+
+repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(repo)
+logs = os.path.join(repo, "target", "logs", "frame")
+os.makedirs(logs, exist_ok=True)
+
+for tool in ("cargo", "kde-emu"):
+    if not shutil.which(tool):
+        sys.exit(f"MISSING: {tool} not found (kde-emu: yanglab16, from a project under ~/t3-apps)")
+try:
+    from PIL import Image
+except ImportError:
+    sys.exit("MISSING: python3 PIL")
+with open(f"{logs}/build.log", "w") as log:
+    if subprocess.run(["cargo", "build", "-p", "sebwatch"], stdout=log, stderr=log, timeout=900).returncode:
+        sys.exit(f"FAIL build (see {logs}/build.log)")
+target = os.environ.get("CARGO_TARGET_DIR", os.path.join(repo, "target"))
+app = os.path.join(logs, "sebwatch")
+shutil.copy(os.path.join(target, "debug", "sebwatch"), app)
+
+started = subprocess.run(["kde-emu", "start"], capture_output=True, text=True, timeout=120)
+if started.returncode:
+    sys.exit(f"FAIL kde-emu start: {started.stderr.strip()}")
+session = started.stdout.strip()
+
+OUTLINE = (205, 208, 211)  # Breeze Light's frame colour: the window's 1 px outline
+BG = (239, 240, 241)  # the window colour
+status = 0
+
+
+def emu(*args, timeout=60):
+    return subprocess.run(["kde-emu", session, *args], capture_output=True, text=True, timeout=timeout)
+
+
+def xdo(*args):
+    emu("run", "xdotool", *map(str, args))
+    time.sleep(1.5)
+
+
+def shot(name):
+    path = f"{logs}/{name}.png"
+    emu("shot", path)
+    return Image.open(path).convert("RGB")
+
+
+def window(img):
+    """The window's outline: left, top, right, bottom, or None when it isn't on screen."""
+    w, h = img.size
+    for y in range(40, h - 60, 20):
+        xs = [x for x in range(w) if img.getpixel((x, y)) == OUTLINE]
+        if len(xs) >= 2 and img.getpixel((xs[0] + 1, y)) == BG:
+            left, right = xs[0], xs[-1]
+            col = [img.getpixel((left + 3, y)) for y in range(h)]
+            ys = [y for y in range(h) if col[y] == OUTLINE]
+            return left, ys[0], right, ys[-1]
+    return None
+
+
+def maximised(img):
+    w, h = img.size
+    return img.getpixel((3, h // 2)) == BG and img.getpixel((w - 3, h // 2)) == BG
+
+
+def check(name, ok, why):
+    global status
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f": {why}"))
+    status |= not ok
+
+
+def run(mode):
+    env = "" if mode == "wayland" else "env -u WAYLAND_DISPLAY "
+    emu("run", "-d", "sh", "-c", f"{env}{app} >{logs}/app-{mode}.log 2>&1")
+    time.sleep(8)
+    img = shot(f"{mode}-start")
+    at = window(img)
+    if at is None:
+        check(f"{mode}: window shown", False, f"no window (see {logs}/{mode}-start.png)")
+        return
+    left, top, right, bottom = at
+    title = top + 15
+    # KWin's own frame would put a second title bar above SebWatch's outline.
+    above = [img.getpixel((left + 50, y)) for y in range(max(0, top - 30), top)]
+    check(f"{mode}: no KWin frame", BG not in above and (222, 224, 226) not in above, f"above the outline: {above[-3:]}")
+
+    xdo("mousemove", left + 300, title, "sleep", 0.3, "click", "--repeat", 2, "--delay", 80, 1)
+    check(f"{mode}: double click maximises without the margin", maximised(shot(f"{mode}-max")), "not full screen")
+    xdo("mousemove", left + 300, 10, "sleep", 0.3, "click", "--repeat", 2, "--delay", 80, 1)
+    back = window(shot(f"{mode}-restored"))
+    check(f"{mode}: double click restores", back == at, f"{back}, was {at}")
+
+    # The move starts once the pointer has moved, here at +10, +10: the window then follows it.
+    xdo("mousemove", left + 300, title, "sleep", 0.3, "mousedown", 1, "sleep", 0.2, "mousemove", left + 310, title + 10,
+        "sleep", 0.2, "mousemove", left + 200, title + 60, "sleep", 0.3, "mouseup", 1)
+    moved = window(shot(f"{mode}-moved"))
+    check(f"{mode}: dragging the title bar moves the window", moved and (moved[0] - left, moved[1] - top) == (-110, 50),
+          f"{moved}, was {at}")
+    if not moved:
+        return
+    left, top, right, bottom = moved
+    y = (top + bottom) // 2
+    xdo("mousemove", right + 5, y, "sleep", 0.4, "mousedown", 1, "sleep", 0.2, "mousemove", right + 30, y,
+        "sleep", 0.2, "mousemove", right + 150, y, "sleep", 0.3, "mouseup", 1)
+    wider = window(shot(f"{mode}-wider"))
+    check(f"{mode}: the right edge resizes", wider and wider[2] - right == 145, f"{wider}, was {moved}")
+    right = wider[2] if wider else right
+    xdo("mousemove", right + 100, y, "sleep", 0.2, "mousemove", right + 5, y, "sleep", 0.4, "mousedown", 1,
+        "sleep", 0.2, "mousemove", right - 50, y, "sleep", 0.2, "mousemove", left + 100, y, "sleep", 0.3, "mouseup", 1)
+    narrow = window(shot(f"{mode}-narrow"))
+    check(f"{mode}: no narrower than 760 px", narrow and narrow[2] - narrow[0] + 1 == 760, f"{narrow}")
+    x = left + 300
+    xdo("mousemove", x, bottom + 5, "sleep", 0.4, "mousedown", 1, "sleep", 0.2, "mousemove", x, bottom - 50,
+        "sleep", 0.2, "mousemove", x, top + 50, "sleep", 0.3, "mouseup", 1)
+    short = window(shot(f"{mode}-short"))
+    check(f"{mode}: no shorter than 480 px", short and short[3] - short[1] + 1 == 480, f"{short}")
+    left, top, right, bottom = short or narrow
+    title = top + 15
+
+    if mode == "wayland":
+        before = shot(f"{mode}-before-menu").getpixel((left + 400, title + 60))
+        xdo("mousemove", left + 300, title, "sleep", 0.3, "click", 3)
+        menu = shot(f"{mode}-menu").getpixel((left + 400, title + 60))
+        check(f"{mode}: right click opens KWin's window menu", menu != before, f"pixel {menu}, was {before}")
+        # Its first item, Maximize; a click in the instant the pointer enters the menu is lost.
+        xdo("mousemove", left + 380, title + 18, "sleep", 0.5, "mousemove", left + 390, title + 18, "sleep", 0.5, "click", 1)
+        check(f"{mode}: Maximize in KWin's menu drops the margin", maximised(shot(f"{mode}-kwin-max")), "not full screen")
+        xdo("mousemove", 600, 10, "sleep", 0.3, "click", "--repeat", 2, "--delay", 80, 1)
+        left, top, right, bottom = window(shot(f"{mode}-restored-again")) or (left, top, right, bottom)
+        title = top + 15
+
+    # The buttons from the right: Close, Maximise, Minimise, 24 px apart.
+    xdo("mousemove", right - 64, title, "sleep", 0.4, "click", 1)
+    check(f"{mode}: Minimise minimises", window(shot(f"{mode}-minimised")) is None, "still shown")
+    emu("run", "timeout", "30", app, timeout=60)
+    time.sleep(1.5)
+    check(f"{mode}: a second start raises the window", window(shot(f"{mode}-raised")) is not None, "not shown")
+    emu("run", "sh", "-c", "kill $(pgrep -x sebwatch)")
+    time.sleep(1)
+
+
+try:
+    for mode in ("wayland", "x11"):
+        run(mode)
+finally:
+    emu("stop")
+sys.exit(status)
