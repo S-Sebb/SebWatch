@@ -1501,8 +1501,9 @@ component RowView inherits Rectangle {
     // The focused remainder row holds its explanation as a second line, below the figures.
     property <bool> show-tip: self.focused && self.entry.tip != "";
     property <length> line: Theme.picnic ? 31px : 28px;
-    // The details line under a process's name adds the table's `about-extra`.
-    property <length> lines: self.entry.about == "" ? self.line : self.line + 16px;
+    // What the details line under a process's name adds: the table's `about-extra`.
+    in property <length> about-extra;
+    property <length> lines: self.entry.about == "" ? self.line : self.line + self.about-extra;
     // Where the list shows the row: from `pin` (its sideways scroll), `visible-width` wide.
     in property <length> pin;
     in property <length> visible-width;
@@ -1889,8 +1890,8 @@ component Table {
     in property <[Row]> rows;
     // The row at `y` in the list, from the top of its first row, with rows `row-height` high
     // plus `about-extra` with a details line: what the list draws first when scrolled to `y`.
-    // `count` is the rows' number, so a new list asks again.
-    pure callback row-at(y: length, row-height: length, count: int) -> int;
+    // It reads the rows tracked, so a refill asks again.
+    pure callback row-at(y: length, row-height: length, about-extra: length) -> int;
     // Memory can't be split by app here: a message instead of the rows.
     in property <bool> unsplit;
     // The selected row, -1 for none.
@@ -1968,7 +1969,7 @@ component Table {
     property <length> tall-extra;
     // The rows made: from one above the first in sight (the tall row's extra counted as if above
     // it), as many as fill the view and a few more.
-    property <int> first: max(0, root.row-at(-view.content-y - root.tall-extra, root.row-height, root.rows.length) - 1);
+    property <int> first: max(0, root.row-at(-view.content-y - root.tall-extra, root.row-height, root.about-extra) - 1);
     property <int> shown: max(0, min(root.rows.length - root.first, ceil((view.visible-height + root.tall-extra) / root.row-height) + 3));
     pure function row-y(i: int) -> length {
         i * root.row-height + root.rows[i].taller-before * root.about-extra + (root.tall >= 0 && root.tall < i ? root.tall-extra : 0)
@@ -2353,6 +2354,7 @@ component Table {
                     width: root.content-width;
                     pin: -view.content-x;
                     visible-width: view.visible-width;
+                    about-extra: root.about-extra;
                     entry: root.rows[self.i];
                     index: self.i;
                     selected: self.i == root.current;
@@ -2512,7 +2514,7 @@ export component MainWindow inherits Window {
     // fold (#88). Gives the row to scroll to, -1 for none.
     callback bar-picked(string) -> int;
     // See `Table.row-at`.
-    pure callback row-at(y: length, row-height: length, count: int) -> int;
+    pure callback row-at(y: length, row-height: length, about-extra: length) -> int;
     callback deselect();
     // A click on a column's header, 0 for RAM in use.
     callback sort-clicked(int);
@@ -2750,8 +2752,8 @@ export component MainWindow inherits Window {
                         padding-right: Theme.picnic ? 3px : 0;
                         table := Table {
                             rows: root.rows;
-                            row-at(y, row-height, count) => {
-                                root.row-at(y, row-height, count)
+                            row-at(y, row-height, about-extra) => {
+                                root.row-at(y, row-height, about-extra)
                             }
                             unsplit: root.unsplit;
                             current: root.current;

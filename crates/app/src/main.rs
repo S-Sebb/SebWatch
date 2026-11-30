@@ -161,15 +161,15 @@ fn watch(window: &MainWindow) {
     VIEW.with_borrow_mut(|view| show(window, view.render()));
 }
 
-/// The last row whose top is at or above `y`, rows `row_height` high plus `ABOUT_EXTRA` with a
-/// details line, as the table lays them out (`Table.row-y`).
-fn row_at(rows: &ModelRc<Row>, y: f32, row_height: f32) -> i32 {
-    /// `Table.about-extra`.
-    const ABOUT_EXTRA: f32 = 16.0;
+/// The last row whose top is at or above `y`, rows `row_height` high plus `about_extra` with a
+/// details line, as the table lays them out (`Table.row-y`). Reads the rows tracked, so the
+/// binding that asks is evaluated again when a refill moves them.
+fn row_at(rows: &ModelRc<Row>, y: f32, row_height: f32, about_extra: f32) -> i32 {
     let top = |i: usize| {
-        let row = rows.row_data(i).unwrap();
-        i as f32 * row_height + row.taller_before as f32 * ABOUT_EXTRA
+        let row = rows.row_data_tracked(i).unwrap();
+        i as f32 * row_height + row.taller_before as f32 * about_extra
     };
+    rows.model_tracker().track_row_count_changes();
     // The first row whose top is below `y`, by halving: the tops only grow.
     let (mut low, mut high) = (0, rows.row_count());
     while low < high {
@@ -315,7 +315,9 @@ fn setup(
     });
     window.on_row_at({
         let weak = window.as_weak();
-        move |y, row_height, _| row_at(&weak.unwrap().get_rows(), y, row_height)
+        move |y, row_height, about_extra| {
+            row_at(&weak.unwrap().get_rows(), y, row_height, about_extra)
+        }
     });
     window.on_bar_picked({
         let act = act.clone();

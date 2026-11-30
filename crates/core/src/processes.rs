@@ -27,7 +27,7 @@ pub struct Process {
     pub swap: Option<u64>,
     /// Why `smaps_rollup` couldn't be read: `PermissionDenied` for another user's process.
     pub unreadable: Option<io::ErrorKind>,
-    /// Its command line, `cmdline`'s NUL-separated arguments, empty ones left out. None for a
+    /// Its command line, `cmdline`'s NUL-separated arguments, empty ones left out. Empty for a
     /// kernel thread or a zombie.
     pub args: Vec<String>,
     /// The real user ID, from `status`; `None` if that couldn't be read.
@@ -44,9 +44,10 @@ pub struct Process {
 pub type Sample = BTreeMap<PathBuf, Vec<Process>>;
 
 /// Reads every process in `groups` (relative to `cgroup_root`) from `proc_root`. A group or
-/// process that is gone mid-read is left out. A process already in `prev` (the same PID and
-/// start) keeps its user and command line from there, and its name while `comm` is unchanged:
-/// reading `cmdline` and `status` again would add a fifth to each refresh (#71).
+/// process that is gone mid-read is left out. A process already in `prev` (the same PID, start
+/// and `comm`) keeps its name, user and command line from there: reading `cmdline` and `status`
+/// again would add a fifth to each refresh (#71). A changed `comm` (an `exec`, which keeps the
+/// PID and start) reads them afresh.
 pub fn read_sample(
     cgroup_root: &Path,
     proc_root: &Path,
@@ -102,15 +103,8 @@ fn read_process(dir: &Path, pid: u32, known: &HashMap<(u32, u64), &Process>) -> 
         Err(e) => (None, None, Some(e.kind())),
     };
     let (name, args, uid) = match known.get(&(pid, start_time)) {
-        Some(p) => (
-            match p.comm == comm {
-                true => p.name.clone(),
-                false => full_name(dir, comm),
-            },
-            p.args.clone(),
-            p.uid,
-        ),
-        None => {
+        Some(p) if p.comm == comm => (p.name.clone(), p.args.clone(), p.uid),
+        _ => {
             let cmdline = fs::read(dir.join("cmdline")).ok();
             let uid = fs::read_to_string(dir.join("status"))
                 .ok()
@@ -557,5 +551,15 @@ mod tests {
         fx.process(1, "python3", 0, 99_999, Some((1, 0, 0)));
         let reused = fx.sample_after(std::slice::from_ref(&group), &sample);
         assert_eq!(reused[&group][0].args, ["python3", "-c", "pass"]);
+        // An exec keeps the PID and start but changes `comm`: read afresh, user too.
+        fx.process(1, "bash", 0, 12_345, Some((1, 0, 0)));
+        fs::write(fx.path(1, "cmdline"), "bash\0run.sh\0").unwrap();
+        let bash = fx.sample_after(std::slice::from_ref(&group), &sample);
+        fx.process(1, "python3", 0, 12_345, Some((1, 0, 0)));
+        fs::write(fx.path(1, "cmdline"), "python3\0train.py\0").unwrap();
+        fs::write(fx.path(1, "status"), "Uid:\t1001\t1001\t1001\t1001\n").unwrap();
+        let exec = &fx.sample_after(std::slice::from_ref(&group), &bash)[&group][0];
+        assert_eq!((exec.name.as_str(), exec.uid), ("python3", Some(1001)));
+        assert_eq!(exec.args, ["python3", "train.py"]);
     }
 }
