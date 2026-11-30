@@ -386,7 +386,7 @@ its PID. Only the user's own processes; SebWatch has no root.
   it has some, is its own segment in the swap bar too.
 - **Swap bar**: the five biggest apps by swap, Other apps, and free swap (`SwapTotal` minus every
   app's swap).
-- **Memory pressure and swap** (popup of the ⓘ button after the Swap title):
+- **Memory pressure and swap** (popup of the ⓘ button after the Swap title, on Linux):
   - Pressure: `some avg10` of `/proc/pressure/memory`, the share of the last 10 s some task
     waited for memory ("Some · 3% waiting"). High from 10%, Some from 1%, else None; High also
     shows the "Memory pressure high" chip. Left out when the kernel doesn't track pressure (no
@@ -397,6 +397,13 @@ its PID. Only the user's own processes; SebWatch has no root.
     when `/sys/module/zswap/parameters/enabled` is `Y` or it holds pages; left out when it is
     off or nothing is in swap.
   - On disk: the used swap less `Zswapped`. Left out while nothing is in swap.
+  - Most in swap: the three apps with the most `memory.swap.current`, in their bar colours
+    (Closed apps left out: there's nothing to close), each with its RAM in use and its swap:
+    what closing it would free. Not its file cache, which the kernel drops anyway when it
+    needs the RAM.
+
+  The lines above "Most in swap" are a list of key and value rows (`InfoRow`), so another
+  platform can give its own.
 - **VRAM bar** (NVIDIA only, from NVML, `nvidia.rs`): the five biggest apps by VRAM (each app's
   processes summed over its groups), Other apps, Driver and other (used VRAM minus every app's:
   the driver, contexts and processes NVML doesn't list) and Free (total minus used). Apps without

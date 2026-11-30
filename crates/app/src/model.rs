@@ -10,7 +10,10 @@ use slint::{ModelRc, SharedString, VecModel};
 use crate::ending::Endable;
 use crate::history::{History, Measure};
 use crate::icons::Icons;
-use crate::{Bar, Row, RowKind, Segment, SegmentKind, SegmentPart, SwapInfo, TableKey, Tile};
+use crate::{
+    Bar, InfoRow, Row, RowKind, Segment, SegmentKind, SegmentPart, SwapHolder, SwapInfo, TableKey,
+    Tile,
+};
 use sebwatch_core::host::{Host, Native};
 use sebwatch_core::model::{GroupKey, Labels, Zswap};
 
@@ -1433,24 +1436,39 @@ fn swap_label(app: &App) -> String {
     }
 }
 
-/// The Swap title's popup, "Memory pressure and swap"; `most` is the swap bar's apps, most swap
-/// first. Wording approved in the mockup of #11.
+/// The Swap title's popup, "Memory pressure and swap": pressure, swap and where it is, then the
+/// apps with the most swap (`most`, most first) with the RAM and swap closing each would free.
 fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
     let used = swap_used(s);
-    let (level, waited) = match s.pressure {
-        None => ("", String::new()),
-        Some(p) => match pressure(p) {
-            Pressure::High => ("High", format!("· {p:.0}% waiting")),
-            Pressure::Some => ("Some", format!("· {p:.0}% waiting")),
-            Pressure::None => ("None", format!("· {p:.0}% waiting")),
-        },
+    let row = |key: &str, strong: &str, value: String| InfoRow {
+        key: key.into(),
+        strong: strong.into(),
+        value: value.into(),
     };
-    let zswap = match &s.zswap {
-        _ if used == 0 => String::new(),
-        Some(z) => format!("{} in {} of RAM", bytes(z.stored), bytes(z.pool)),
-        None => String::new(),
-    };
-    let top: Vec<Segment> = most
+    let mut rows = Vec::new();
+    if let Some(p) = s.pressure {
+        let level = match pressure(p) {
+            Pressure::High => "High",
+            Pressure::Some => "Some",
+            Pressure::None => "None",
+        };
+        rows.push(row("Pressure", level, format!("· {p:.0}% waiting")));
+    }
+    rows.push(row(
+        "Swap",
+        "",
+        format!("{} of {}", bytes(used), bytes(s.swap_total)),
+    ));
+    if used > 0 {
+        let stored = s.zswap.as_ref().map_or(0, |z| z.stored);
+        if let Some(z) = &s.zswap {
+            let zswap = format!("{} in {} of RAM", bytes(z.stored), bytes(z.pool));
+            rows.push(row("zswap", "", zswap));
+        }
+        rows.push(row("On disk", "", bytes(used.saturating_sub(stored))));
+    }
+    // RAM in use and swap, not file cache: the kernel frees that anyway when it needs to.
+    let top: Vec<SwapHolder> = most
         .iter()
         .take(MOST_IN_SWAP)
         .map(|app| {
@@ -1458,29 +1476,19 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
                 Some(&c) => (SegmentKind::App, c as i32),
                 None => (SegmentKind::Other, 0),
             };
-            Segment {
+            SwapHolder {
                 kind,
                 series: colour,
                 name: swap_label(app).into(),
-                size: bytes(app.swap).into(),
-                ..Default::default()
+                ram: bytes(app.ram).into(),
+                swap: bytes(app.swap).into(),
             }
         })
         .collect();
-    let on_disk = used.saturating_sub(s.zswap.as_ref().map_or(0, |z| z.stored));
     SwapInfo {
         high: s.pressure.is_some_and(|p| pressure(p) == Pressure::High),
-        level: level.into(),
-        pressure: waited.into(),
-        swap: format!("{} of {}", bytes(used), bytes(s.swap_total)).into(),
-        zswap: zswap.into(),
+        rows: ModelRc::from(Rc::new(VecModel::from(rows))),
         top: ModelRc::from(Rc::new(VecModel::from(top))),
-        on_disk: if used == 0 {
-            String::new()
-        } else {
-            bytes(on_disk)
-        }
-        .into(),
     }
 }
 
@@ -1986,50 +1994,52 @@ mod tests {
         s.pressure = Some(18.0);
         let info = View::default().update(s).swap_info;
         assert!(info.high);
-        assert_eq!(
-            (info.level.as_str(), info.pressure.as_str()),
-            ("High", "· 18% waiting")
-        );
+        assert_eq!(popup_lines(&info)[0], "Pressure: High · 18% waiting");
+    }
+
+    fn popup_lines(info: &SwapInfo) -> Vec<String> {
+        slint::Model::iter(&info.rows)
+            .map(|r| match r.strong.as_str() {
+                "" => format!("{}: {}", r.key, r.value),
+                strong => format!("{}: {strong} {}", r.key, r.value),
+            })
+            .collect()
     }
 
     #[test]
-    fn swap_popup_names_the_apps_with_most_swap_and_where_swap_is() {
-        // Claude agents has the most RAM, the emulator the most swap.
+    fn swap_popup_says_where_swap_is_and_what_closing_its_holders_frees() {
+        // 15.6 GB in swap: 6.1 GB of it in zswap, the rest on disk.
         let info = View::default().update(crate::sample::snapshot()).swap_info;
         assert!(!info.high);
+        assert_eq!(
+            popup_lines(&info),
+            [
+                "Pressure: None · 0% waiting",
+                "Swap: 15.6 GB of 32.0 GB",
+                "zswap: 6.1 GB in 1.9 GB of RAM",
+                "On disk: 9.5 GB"
+            ]
+        );
+        // Claude agents has the most RAM, the emulator the most swap. Each with its RAM in use
+        // (zswap share included) and swap; the emulator's 26 MB of file cache left out.
         let top: Vec<_> = slint::Model::iter(&info.top)
-            .map(|s| format!("{} {}", s.name, s.size))
+            .map(|s| format!("{} {} {}", s.name, s.ram, s.swap))
             .collect();
         assert_eq!(
             top,
             [
-                "Android emulator · guide35 2.9 GB",
-                "Claude agents 1.8 GB",
-                "Steam 1.6 GB"
+                "Android emulator · guide35 2.6 GB 2.9 GB",
+                "Claude agents 3.2 GB 1.8 GB",
+                "Steam 432 MB 1.6 GB"
             ]
-        );
-        // 15.6 GB in swap: 6.1 GB of it in zswap, the rest on disk.
-        assert_eq!(
-            (
-                info.swap.as_str(),
-                info.zswap.as_str(),
-                info.on_disk.as_str()
-            ),
-            ("15.6 GB of 32.0 GB", "6.1 GB in 1.9 GB of RAM", "9.5 GB")
         );
         // Nothing in swap: no apps, no zswap, nothing on disk.
         let mut s = crate::sample::snapshot();
         s.apps.iter_mut().for_each(|a| a.swap = 0);
         s.closed.swap = 0;
         let info = View::default().update(s).swap_info;
-        assert_eq!(
-            (
-                slint::Model::row_count(&info.top),
-                info.zswap.as_str(),
-                info.on_disk.as_str()
-            ),
-            (0, "", "")
-        );
+        assert_eq!(slint::Model::row_count(&info.top), 0);
+        assert_eq!(&popup_lines(&info)[1..], ["Swap: 0 of 32.0 GB"]);
     }
 
     #[test]

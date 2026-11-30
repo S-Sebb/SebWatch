@@ -109,19 +109,29 @@ export struct DiskView {
     rows: [DiskRow],
 }
 
-// The Swap title's popup, "Memory pressure and swap". Empty lines are left out.
+// A line of the Swap title's popup: "Pressure", in bold "Some", then "· 3% waiting".
+export struct InfoRow {
+    key: string,
+    strong: string,
+    value: string,
+}
+
+// One of the apps with the most swap, and what closing it would free.
+export struct SwapHolder {
+    kind: SegmentKind,
+    series: int,
+    name: string,
+    ram: string,
+    swap: string,
+}
+
+// The Swap title's popup, "Memory pressure and swap": the platform's own lines, then the apps
+// with the most swap.
 export struct SwapInfo {
     // Pressure is high: the warning chip shows.
     high: bool,
-    // "High", "Some" or "None"; empty where the kernel doesn't track pressure.
-    level: string,
-    // "· 3% waiting": of the last 10 s.
-    pressure: string,
-    swap: string,
-    zswap: string,
-    on-disk: string,
-    // The apps with the most swap, as the swap bar's segments (name and size).
-    top: [Segment],
+    rows: [InfoRow],
+    top: [SwapHolder],
 }
 
 export struct Tile {
@@ -784,7 +794,7 @@ component SwapExplain {
         x: min(-root.x, WindowFrame.seen-width - 8px - self.width - root.absolute-position.x);
         y: root.height + 8px;
         // The same width in every theme (#134).
-        width: 300px;
+        width: 340px;
         close-policy: close-on-click-outside;
         TipCard {
             width: 100%;
@@ -817,44 +827,49 @@ component SwapExplain {
                     Rectangle {
                         height: 2px;
                     }
-                    if root.info.level != "": InfoLine {
-                        key: "Pressure";
-                        text: root.info.level + " " + root.info.pressure;
-                        StyledText {
-                            text: @markdown("**\{root.info.level}** \{root.info.pressure}");
-                            default-color: Theme.fg;
+                    for r in root.info.rows: InfoLine {
+                        key: r.key;
+                        text: r.strong == "" ? r.value : r.strong + " " + r.value;
+                        HorizontalLayout {
+                            spacing: 4px;
                             horizontal-stretch: 1;
+                            if r.strong != "": Label {
+                                text: r.strong;
+                                font-weight: Theme.picnic ? 800 : 700;
+                            }
+                            Label {
+                                text: r.value;
+                                horizontal-stretch: 1;
+                            }
                         }
                     }
-                    InfoLine {
-                        key: "Swap";
-                        text: root.info.swap;
-                        Label {
-                            text: root.info.swap;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
+                    // What closing each would free: its RAM and its swap.
+                    if root.info.top.length > 0: GridLayout {
+                        spacing-horizontal: 10px;
+                        spacing-vertical: 3px;
+                        Row {
+                            Muted {
+                                text: "Most in swap";
+                                font-size: Theme.small;
+                                horizontal-stretch: 1;
+                            }
+                            Muted {
+                                text: "RAM";
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                            }
+                            Muted {
+                                text: "Swap";
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                            }
                         }
-                    }
-                    if root.info.zswap != "": InfoLine {
-                        key: "zswap";
-                        text: root.info.zswap;
-                        Label {
-                            text: root.info.zswap;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
-                        }
-                    }
-                    if false: InfoLine {
-                        key: "Most in swap";
-                        text: "";
-                        VerticalLayout {
-                            spacing: 2px;
-                            horizontal-stretch: 1;
-                            for s in root.info.top: HorizontalLayout {
+                        for s in root.info.top: Row {
+                            HorizontalLayout {
                                 spacing: 5px;
                                 accessible-role: list-item;
                                 accessible-label: s.name;
-                                accessible-description: s.size;
+                                accessible-description: "RAM " + s.ram + ", swap " + s.swap;
                                 VerticalLayout {
                                     alignment: center;
                                     Swatch {
@@ -863,19 +878,20 @@ component SwapExplain {
                                     }
                                 }
                                 Label {
-                                    text: s.name + " " + s.size;
+                                    text: s.name;
+                                    overflow: elide;
+                                    min-width: 40px;
                                     horizontal-stretch: 1;
                                 }
                             }
-                        }
-                    }
-                    if root.info.on-disk != "": InfoLine {
-                        key: "On disk";
-                        text: root.info.on-disk;
-                        Label {
-                            text: root.info.on-disk;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
+                            Label {
+                                text: s.ram;
+                                horizontal-alignment: right;
+                            }
+                            Label {
+                                text: s.swap;
+                                horizontal-alignment: right;
+                            }
                         }
                     }
                 }
