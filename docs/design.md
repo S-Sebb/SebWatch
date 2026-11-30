@@ -47,8 +47,8 @@ From the top:
    order is remembered in the settings file.
    Ties keep RAM's order. Expanding an app shows its processes and child groups.
    An app has one colour in every bar and on its row (seven series colours).
-   A search field above the table (magnifier, "Ctrl+F" hint) filters it by part of an app's name or group name, or a whole PID. Ctrl+F focuses it,
-   Escape or its clear button empties it. While it filters, every app found shows (none folded
+   A search field above the table (magnifier, "Ctrl+F" hint) filters it by part of an app's
+   name or group name, or a whole PID. Ctrl+F focuses it, Escape or its clear button empties it. While it filters, every app found shows (none folded
    into "N more apps") and a chip reads "Filtered: N of M apps · the bars show the whole system";
    the bars and tiles don't change. "Left by closed apps" stays only when the search finds it
    or one of the apps it lists.
@@ -63,7 +63,8 @@ From the top:
 **Cards** (#66). The window is a set of matching cards, drawn like the tiles (Breeze: the view
 colour in a 1 px frame with rounded corners; SebChat: the notched pixel frame): the tiles, one
 card for the bars and one Apps card holding the search line and the table, clipped to its
-corners. Every card keeps a 16 px margin to the window's edge and the tiles' 8 px gap to its neighbours, and the bars card and the Apps card line up on both sides.
+corners. Every card keeps a 16 px margin to the window's edge and the tiles' 8 px gap to its
+neighbours, and the bars card and the Apps card line up on both sides.
 
 **Title bar** (#98). SebWatch draws its own frame, so the window looks of a piece: Breeze Light and
 Dark get a 29 px bar in Breeze's header colour over its separator line, the icon at the left,

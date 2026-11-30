@@ -789,8 +789,9 @@ component TileView inherits Card {
     Rectangle {
         VerticalLayout {
             padding-top: Theme.picnic ? 4px : 7px;
-            // Breeze keeps a near-zero line clear of the tile's border.
-            padding-bottom: Theme.picnic ? 0 : 3px;
+            // Keeps a near-zero line 3 px clear of the tile's border (SebChat's lowlight band
+            // lies inside the inset).
+            padding-bottom: Theme.picnic ? 6px : 3px;
             spacing: 2px;
             VerticalLayout {
                 padding-left: Theme.picnic ? 7px : 10px;
@@ -2004,7 +2005,6 @@ component HeaderCell inherits Rectangle {
             alignment: root.name ? start : end;
             Label {
                 text: root.title;
-                color: Theme.fg;
             }
             // Down: largest first.
             if root.sorted: VerticalLayout {
@@ -2179,6 +2179,8 @@ component RowView inherits Rectangle {
         HorizontalLayout {
             spacing: 6px;
             padding-left: 8px + (root.top ? 0 : 74px + (root.entry.depth - 1) * 16px);
+            // Elides the name short of the name column's edge while the values scroll under it.
+            padding-right: 8px;
             if root.top: VerticalLayout {
                 alignment: center;
                 Chevron {
@@ -2225,7 +2227,6 @@ component RowView inherits Rectangle {
             }
         }
     }
-
 
     // Spans the whole visible row, under the values too.
     Muted {
@@ -2427,15 +2428,10 @@ component NameEdge {
         width: 1px;
         background: Theme.line;
     }
-    if root.scrolled && Theme.picnic: Rectangle {
-        x: 0;
-        width: 3px;
-        background: #E9C9A5;
-    }
-    if root.scrolled && !Theme.picnic: Rectangle {
+    if root.scrolled: Rectangle {
         x: 0;
         width: 7px;
-        background: @linear-gradient(90deg, (Theme.dark ? #00000088 : #00000038) 0%, transparent 100%);
+        background: @linear-gradient(90deg, (Theme.picnic ? #5B331C40 : Theme.dark ? #00000088 : #00000038) 0%, transparent 100%);
     }
 }
 

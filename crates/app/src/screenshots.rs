@@ -179,12 +179,12 @@ fn screenshots() {
     }))
     .unwrap();
 
-    // The same room for the window's contents in each theme; the sizes hold the
-    // title bar, outline and SebChat's shadow (#98, #128).
-    for (choice, name, height) in [
-        (ThemeChoice::Light, "light", 844),
-        (ThemeChoice::Dark, "dark", 844),
-        (ThemeChoice::Sebchat, "sebchat", 874),
+    // The same room for the window's contents in each theme; the sizes hold the title bar,
+    // outline and SebChat's shadow (#98, #128).
+    for (choice, name, width, height) in [
+        (ThemeChoice::Light, "light", 1000, 844),
+        (ThemeChoice::Dark, "dark", 1000, 844),
+        (ThemeChoice::Sebchat, "sebchat", 1013, 874),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -206,7 +206,7 @@ fn screenshots() {
         let shot = Shot {
             window: window.clone(),
             now: now.clone(),
-            width: 1000,
+            width,
             height,
         };
         window.set_size(PhysicalSize::new(shot.width, shot.height));
@@ -411,7 +411,7 @@ fn screenshots() {
             .expect("KWin's swatch");
         // The Intel column's middle: right of it NVIDIA (62 px), VRAM (60 px) and the margins.
         shot.pointer(
-            1000.0 - 8.0 - 60.0 - 62.0 - 26.0 - 22.0,
+            shot.width as f32 - 8.0 - 60.0 - 62.0 - 26.0 - 22.0,
             (swatch as u32 / shot.width) as f32,
             false,
         );
@@ -541,10 +541,10 @@ fn screenshots() {
     // header, table): the swap popup, the tiles and the header with their tooltips open at once,
     // the Android emulator's row, its leftover row with the tooltip, the search field, then the
     // menu.
-    for (choice, name, height) in [
-        (ThemeChoice::Light, "light", 844),
-        (ThemeChoice::Dark, "dark", 844),
-        (ThemeChoice::Sebchat, "sebchat", 874),
+    for (choice, name, width, height) in [
+        (ThemeChoice::Light, "light", 1000, 844),
+        (ThemeChoice::Dark, "dark", 1000, 844),
+        (ThemeChoice::Sebchat, "sebchat", 1013, 874),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -562,7 +562,7 @@ fn screenshots() {
         let shot = Shot {
             window: window.clone(),
             now: now.clone(),
-            width: 1000,
+            width,
             height,
         };
         window.set_size(PhysicalSize::new(shot.width, shot.height));
@@ -611,11 +611,12 @@ fn screenshots() {
         );
         // #56: in the narrowest window, End scrolls VRAM in from the right; Home, then Right,
         // brings RAM in use back out from under the fixed name column.
-        window.set_size(PhysicalSize::new(760, height));
+        // The narrowest window: 760 px as seen, more with SebChat's outline and shadow.
+        window.set_size(PhysicalSize::new(width - 240, height));
         let narrow = Shot {
             window: window.clone(),
             now: now.clone(),
-            width: 760,
+            width: width - 240,
             height,
         };
         narrow.tap(Key::End);
@@ -667,10 +668,10 @@ fn screenshots() {
     // #42 and #63: the qemu process selected, with End and Kill beside the search field; its
     // menu from the menu key; Kill asked from Shift+Delete; End's strip 5 s on; the app selected
     // in a narrow window; then paused, with netsimd ended. Nothing is ended or killed.
-    for (choice, name, height) in [
-        (ThemeChoice::Light, "light", 844),
-        (ThemeChoice::Dark, "dark", 844),
-        (ThemeChoice::Sebchat, "sebchat", 874),
+    for (choice, name, width, height) in [
+        (ThemeChoice::Light, "light", 1000, 844),
+        (ThemeChoice::Dark, "dark", 1000, 844),
+        (ThemeChoice::Sebchat, "sebchat", 1013, 874),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -688,7 +689,7 @@ fn screenshots() {
         let shot = Shot {
             window: window.clone(),
             now: now.clone(),
-            width: 1000,
+            width,
             height,
         };
         window.set_size(PhysicalSize::new(shot.width, shot.height));
@@ -736,11 +737,11 @@ fn screenshots() {
             &dir.join(format!("still-running-{name}.png")),
         );
 
-        window.set_size(PhysicalSize::new(760, shot.height));
+        window.set_size(PhysicalSize::new(width - 240, shot.height));
         let narrow = Shot {
             window: window.clone(),
             now: now.clone(),
-            width: 760,
+            width: width - 240,
             height: shot.height,
         };
         narrow.save(
