@@ -44,7 +44,6 @@
 - **End a stuck app.** Select a row and End it, or Kill it if it won't go. Pause freezes the
   window while you look. Only your own apps, never anyone else's.
 - **On Win+Esc.** On KDE Plasma it takes over Win+Esc from System Monitor.
-- **No daemon, no root.** Everything comes from files a normal user can read.
 - **At home on KDE Plasma.** Breeze Light and Breeze Dark follow the desktop's light or dark, or
   pick the SebChat theme from the menu.
 

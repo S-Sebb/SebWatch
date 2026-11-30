@@ -50,3 +50,5 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   bar (mockup approved, #87). Seb, 2026-11-25.
 - **Clicking a bar section:** an app's section selects and scrolls to its row; Other apps
   expands the fold; other sections do nothing (mockup approved, #88). Seb, 2026-11-25.
+- **A daemon or root helper is allowed** where a feature needs one (such as per-app network
+  traffic, #70); there is no "no daemon, no root" rule. Seb, 2026-11-30.

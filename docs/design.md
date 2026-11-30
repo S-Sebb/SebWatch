@@ -25,8 +25,6 @@ Android emulators never appear.
   uninstall (`sebwatch --bind-win-esc`, `--unbind-win-esc`). One SebWatch at a time: it owns
   the D-Bus name `io.github.S_Sebb.SebWatch`, and a second start raises the first one's window
   through a KWin script (Wayland lets no app raise another's window) and exits.
-- No daemon, no root. Everything comes from files a normal user can read
-  (`/sys/fs/cgroup`, `/proc`, `/sys/class/drm`).
 
 ## Main window
 
