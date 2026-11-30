@@ -420,6 +420,7 @@ impl Reader {
             ram: entry.ram,
             shmem: entry.exited.iter().map(|e| e.shmem).sum(),
             kernel: entry.exited.iter().map(|e| e.kernel).sum(),
+            zswap: entry.exited.iter().map(|e| e.zswap).sum(),
             swap: entry.swap,
             file_cache: entry.file_cache,
             exited,

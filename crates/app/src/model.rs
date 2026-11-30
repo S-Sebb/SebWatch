@@ -11,7 +11,7 @@ use slint::{ModelRc, SharedString, VecModel};
 use crate::ending::Endable;
 use crate::history::{History, Measure};
 use crate::icons::Icons;
-use crate::{Bar, Row, RowKind, Segment, SegmentKind, SwapInfo, TableKey, Tile};
+use crate::{Bar, Row, RowKind, Segment, SegmentKind, SegmentPart, SwapInfo, TableKey, Tile};
 use sebwatch_core::memory::Zswap;
 
 /// Apps each bar names; the rest are its "Other apps".
@@ -130,13 +130,15 @@ pub struct Unreadable {
 /// "Left by closed apps": its own segment and the table's last row, outside the apps.
 #[derive(Default)]
 pub struct Closed {
-    /// What the kernel can't free on its own: `shmem`, `kernel` and memory of running
-    /// programs still charged to these groups.
+    /// What the kernel can't free on its own: `shmem`, `kernel`, `zswap` and the memory of
+    /// running programs still charged to these groups.
     pub ram: u64,
     /// Files in RAM-backed folders and shared memory.
     pub shmem: u64,
     /// Kernel memory that can't be reclaimed.
     pub kernel: u64,
+    /// Compressed in zswap.
+    pub zswap: u64,
     pub swap: u64,
     pub file_cache: u64,
     /// Biggest RAM first.
@@ -390,24 +392,30 @@ fn apps(n: usize) -> String {
     format!("{n} app{}", if n == 1 { "" } else { "s" })
 }
 
-/// The closed apps' segment in a bar, when they hold some of it, with its tooltip's lines.
+/// The closed apps' segment in a bar, when they hold some of it; `note` adds a tooltip line.
 fn closed_segment(
     closed: &Closed,
     size: u64,
     total: u64,
     place: &str,
-    notes: Vec<String>,
+    note: Option<&str>,
 ) -> Option<Segment> {
-    (size > 0).then(|| Segment {
-        tip: format!(
-            "{} {place}, {:.0}% of {}, still charged to {} that have exited",
-            bytes(size),
-            share(size, total) * 100.0,
-            bytes(total),
+    (size > 0).then(|| {
+        let mut notes = vec![format!(
+            "still charged to {} that have exited",
             apps(closed.exited.len())
-        )
-        .into(),
-        ..segment(SegmentKind::Closed, CLOSED_APPS, size, total, &notes)
+        )];
+        notes.extend(note.map(String::from));
+        Segment {
+            tip: format!(
+                "{} {place}, {:.0}% of {}",
+                bytes(size),
+                share(size, total) * 100.0,
+                bytes(total)
+            )
+            .into(),
+            ..segment(SegmentKind::Closed, CLOSED_APPS, size, total, &notes)
+        }
     })
 }
 
@@ -1114,6 +1122,8 @@ fn segment(kind: SegmentKind, name: &str, size: u64, total: u64, notes: &[String
         )
         .into(),
         notes: strings(notes),
+        parts: Default::default(),
+        after: Default::default(),
         description: "".into(),
         key: "".into(),
     }
@@ -1123,6 +1133,12 @@ fn segment(kind: SegmentKind, name: &str, size: u64, total: u64, notes: &[String
 fn describe(segment: &Segment) -> SharedString {
     let mut text = segment.tip.to_string();
     for note in slint::Model::iter(&segment.notes) {
+        text = format!("{text}; {note}");
+    }
+    for p in slint::Model::iter(&segment.parts) {
+        text = format!("{text}; {}: {}, {}", p.label, p.size, p.hint);
+    }
+    for note in slint::Model::iter(&segment.after) {
         text = format!("{text}; {note}");
     }
     text.into()
@@ -1202,25 +1218,50 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         .collect();
     segments.extend(others(&s.apps, named, |a| a.ram, total));
     let c = &s.closed;
-    let mut notes = vec!["Doesn't free itself when memory runs low.".to_string()];
-    let in_use = c.ram.saturating_sub(c.shmem + c.kernel);
-    for (part, size) in [
-        ("Files in RAM-backed folders", c.shmem),
-        ("Kernel memory", c.kernel),
-        ("In use by running programs", in_use),
-    ] {
-        if size > 0 {
-            notes.push(format!("{part}: {}", bytes(size)));
-        }
-    }
+    let in_use = c.ram.saturating_sub(c.shmem + c.kernel + c.zswap);
+    let parts = [
+        (
+            "Files in RAM-backed folders",
+            c.shmem,
+            "freed by deleting them",
+        ),
+        ("Kernel memory", c.kernel, "freed by the kernel in time"),
+        (
+            "Compressed in zswap",
+            c.zswap,
+            "freed with the pages it holds",
+        ),
+        (
+            "In use by running programs",
+            in_use,
+            "freed when they close",
+        ),
+    ];
     // Its cache stays in File cache, as every app's does.
-    if c.file_cache > 0 {
-        notes.push(format!(
+    let after = (c.file_cache > 0).then(|| {
+        format!(
             "Their {} of file cache is in File cache.",
             bytes(c.file_cache)
-        ));
-    }
-    segments.extend(closed_segment(c, c.ram, total, "in RAM", notes));
+        )
+    });
+    let note = "Doesn't free itself when memory runs low.";
+    segments.extend(
+        closed_segment(c, c.ram, total, "in RAM", Some(note)).map(|segment| Segment {
+            parts: ModelRc::from(Rc::new(VecModel::from(
+                parts
+                    .iter()
+                    .filter(|(_, size, _)| *size > 0)
+                    .map(|&(label, size, hint)| SegmentPart {
+                        label: label.into(),
+                        size: bytes(size).into(),
+                        hint: hint.into(),
+                    })
+                    .collect::<Vec<_>>(),
+            ))),
+            after: strings(&Vec::from_iter(after)),
+            ..segment
+        }),
+    );
     let mut cache_notes = vec!["freed when apps need the room".to_string()];
     if s.kernel_caches > 0 {
         cache_notes.push(format!(
@@ -1265,7 +1306,8 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     ]);
     if s.unsplit.is_some() {
         // No apps: memory in use leads, where they would be.
-        let used = segments.remove(segments.len() - 3);
+        let kernel = segments.iter().position(|s| s.kind == SegmentKind::Kernel);
+        let used = segments.remove(kernel.expect("added above"));
         segments.insert(0, used);
     }
     stack(&mut segments);
@@ -1292,7 +1334,7 @@ fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         s.closed.swap,
         total,
         "in swap",
-        Vec::new(),
+        None,
     ));
     segments.push(segment(
         SegmentKind::Free,
@@ -1921,7 +1963,7 @@ mod tests {
         // Its RAM in use (zswap share included) and swap; its 26 MB of file cache left out.
         assert_eq!(
             info.closing,
-            "Closing Android emulator · guide35 would free 2.7 GB of RAM and 2.9 GB of swap."
+            "Closing Android emulator · guide35 would free 2.6 GB of RAM and 2.9 GB of swap."
         );
         assert_eq!(
             info.zswap,
@@ -2243,7 +2285,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_apps_come_last_hatched_and_list_what_they_hold() {
+    fn closed_apps_come_last_and_list_what_they_hold() {
         // Sorted by swap, where it would otherwise sit among the apps.
         let mut view = View {
             sort: Sort::default().click(Column::Swap),
@@ -2282,31 +2324,31 @@ mod tests {
                 closed.size.as_str(),
                 closed.tip.as_str()
             ),
+            (CLOSED_APPS, "276 MB", "276 MB in RAM, 2% of 15.3 GB")
+        );
+        // Each part with what frees it; zswap, holding none, left out.
+        assert_eq!(
+            closed.description,
+            "276 MB in RAM, 2% of 15.3 GB; still charged to 3 apps that have exited; \
+             Doesn't free itself when memory runs low.; \
+             Files in RAM-backed folders: 96 MB, freed by deleting them; \
+             Kernel memory: 168 MB, freed by the kernel in time; \
+             In use by running programs: 12 MB, freed when they close; \
+             Their 534 MB of file cache is in File cache."
+        );
+        // The apps' and closed apps' kernel caches moved into File cache; Kernel is as it was.
+        let sizes = |i: usize| {
             (
-                CLOSED_APPS,
-                "276 MB",
-                "276 MB in RAM, 2% of 15.3 GB, still charged to 3 apps that have exited"
+                memory[i].size.to_string(),
+                slint::Model::row_count(&memory[i].notes),
             )
-        );
-        let notes: Vec<_> = slint::Model::iter(&closed.notes).collect();
+        };
+        let (cache, kernel) = (memory.len() - 2, memory.len() - 3);
+        assert_eq!(sizes(cache), ("2.5 GB".to_string(), 2));
+        assert_eq!(sizes(kernel).0, "640 MB");
         assert_eq!(
-            notes,
-            [
-                "Doesn't free itself when memory runs low.",
-                "Files in RAM-backed folders: 96 MB",
-                "Kernel memory: 168 MB",
-                "In use by running programs: 12 MB",
-                "Their 534 MB of file cache is in File cache."
-            ]
-        );
-        let cache = &memory[memory.len() - 2];
-        let notes: Vec<_> = slint::Model::iter(&cache.notes).collect();
-        assert_eq!(
-            notes,
-            [
-                "freed when apps need the room",
-                "includes 380 MB of kernel caches of file names and details"
-            ]
+            slint::Model::row_data(&memory[cache].notes, 1).unwrap(),
+            "includes 380 MB of kernel caches of file names and details"
         );
 
         view.toggle(CLOSED);

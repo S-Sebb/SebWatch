@@ -30,9 +30,10 @@ Android emulators never appear.
 
 From the top:
 
-1. **RAM bar** that sums to total RAM: the top apps in fixed colors, then other apps, zswap
-   pool, file cache (hatched: freed on demand), kernel and drivers, free. Hovering a segment
-   names it.
+1. **RAM bar** that sums to total RAM, read as used, then freed by the kernel on its own, then
+   free (#100): the top apps in fixed colors, then other apps, left by closed apps (solid: it
+   doesn't free itself), zswap pool, kernel and drivers, file cache (hatched: freed on demand),
+   free. Hovering a segment names it.
 2. **Swap bar**: how much of each app sits in swap, naming the five biggest by swap.
 3. **VRAM bar** (NVIDIA only): each app's VRAM, naming the five biggest by VRAM, driver and
    other, free. Empty with "GPU asleep"

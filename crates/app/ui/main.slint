@@ -3,6 +3,14 @@ import { Theme, ThemeChoice, Art, SegmentKind, SegmentFill, Swatch, Dashed, Card
 
 export { Theme, ThemeChoice, Art, SegmentKind }
 
+// One line of a bar section's tooltip that breaks it down: "Kernel memory", "168 MB", and
+// what frees it.
+export struct SegmentPart {
+    label: string,
+    size: string,
+    hint: string,
+}
+
 // One part of the RAM or swap bar.
 export struct Segment {
     kind: SegmentKind,
@@ -18,9 +26,12 @@ export struct Segment {
     // The size, e.g. "2.7 GB": in the legend, and also in the segment when labelled.
     size: string,
     labelled: bool,
-    // The tooltip's first line, then its muted lines.
+    // The tooltip's first line, then its muted lines, the parts it breaks down into and the
+    // muted lines after them.
     tip: string,
     notes: [string],
+    parts: [SegmentPart],
+    after: [string],
     // The tooltip in one line, for screen readers.
     description: string,
     // A click's target: the app's row key, the "N more apps" fold's for Other apps, empty for
@@ -340,6 +351,29 @@ component SegmentBar {
                             font-size: Theme.small;
                         }
                         for note in s.notes: Muted {
+                            text: note;
+                            font-size: Theme.small;
+                        }
+                        if s.parts.length > 0: GridLayout {
+                            spacing-horizontal: 10px;
+                            spacing-vertical: 2px;
+                            for p in s.parts: Row {
+                                Label {
+                                    text: p.label;
+                                    font-size: Theme.small;
+                                }
+                                Label {
+                                    text: p.size;
+                                    font-size: Theme.small;
+                                    horizontal-alignment: right;
+                                }
+                                Muted {
+                                    text: p.hint;
+                                    font-size: Theme.small;
+                                }
+                            }
+                        }
+                        for note in s.after: Muted {
                             text: note;
                             font-size: Theme.small;
                         }

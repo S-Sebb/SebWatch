@@ -294,10 +294,20 @@ pub fn snapshot() -> Snapshot {
             0,
         ),
     ];
+    // Kernel caches of file names and details: 244 MB of the apps', each by its share of RAM,
+    // and 136 MB of the closed apps', count as file cache (#100).
+    let (apps_caches, closed_caches) = (b(244.0, M), b(136.0, M));
+    let before: u64 = apps.iter().map(|a| a.ram).sum();
+    for app in &mut apps {
+        let caches = (apps_caches as f64 * app.ram as f64 / before as f64) as u64;
+        app.ram -= caches;
+        app.file_cache += caches;
+    }
     apps.sort_by_key(|a| std::cmp::Reverse(a.ram));
 
     let ram_total = b(15.3, G);
-    let (zswap_pool, file_cache, free) = (b(50.0, M), b(2.1, G), b(868.0, M));
+    let (zswap_pool, free) = (b(50.0, M), b(868.0, M));
+    let file_cache = b(2.1, G) + apps_caches + closed_caches;
     let apps_ram: u64 = apps.iter().map(|a| a.ram).sum();
     let closed = closed();
     Snapshot {
@@ -306,7 +316,7 @@ pub fn snapshot() -> Snapshot {
         swap_total: b(32.0, G),
         zswap_pool,
         file_cache,
-        kernel_caches: b(380.0, M),
+        kernel_caches: apps_caches + closed_caches,
         // The remainder, as in docs/accounting.md.
         kernel: ram_total - apps_ram - closed.ram - zswap_pool - file_cache - free,
         free,
@@ -352,6 +362,7 @@ fn closed() -> Closed {
         ram: exited.iter().map(|e| e.ram).sum(),
         shmem: b(96.0, M),
         kernel: b(168.0, M),
+        zswap: 0,
         swap: exited.iter().map(|e| e.swap).sum(),
         file_cache: exited.iter().map(|e| e.file_cache).sum(),
         exited,

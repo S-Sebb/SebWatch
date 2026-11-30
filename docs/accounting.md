@@ -25,11 +25,11 @@ parent's group, so a build an agent starts is charged to that agent.
   only ones in the nearest enclosing group that has any (a Steam slice with an exited helper
   scope: Steam), otherwise to one entry, **Left by closed apps** (`memory::CLOSED_APPS`), with
   no groups of processes; its `exited` lists each group it holds with that group's own share
-  (they sum to the entry), and of each share's RAM in use its `shmem` and its unreclaimable
-  kernel memory. A group without processes holds no `anon` of its own, but a process that
-  moved to another group leaves the memory it had allocated charged here (651 MB of 1.9 GB on
-  yanglab16, 2026-11-30): that is RAM in use minus the two. The window names them as it names apps (`naming.rs`), merging
-  groups of one name.
+  (they sum to the entry), and of each share's RAM in use its `shmem`, its unreclaimable
+  kernel memory and its `zswap`. A group without processes holds no `anon` of its own, but a
+  process that moved to another group leaves the memory it had allocated charged here: that
+  is RAM in use minus the other three. The window names them as it names apps (`naming.rs`),
+  merging groups of one name.
 - **Grouping**: several groups can belong to one app (each Claude agent gets its own scope,
   T3 Code has an AppImage service and a scope). Group them by `naming::clean_name`: strip the
   `.scope/.service/.slice` suffix, the template instance (`@autostart`, `@<id>`), the `app-`,
@@ -57,11 +57,13 @@ parent's group, so a build an agent starts is charged to that agent.
 |---|---|
 | RAM in use | `anon + shmem + (kernel - slab_reclaimable) + zswap` (the zswap share is the compressed copy that lives in RAM) |
 | File cache | `file - shmem + slab_reclaimable`: page cache and the kernel's caches of file names and details (dentries, inodes), both freed on demand, shown apart |
+| Swapped out | `memory.swap.current` |
 
 `slab_reclaimable` is part of `kernel` (capped at it, as the two are counted apart). The kernel
 drops it under pressure like page cache, and closing the app doesn't free it either, so it is
-file cache for every app, not only closed ones.
-| Swapped out | `memory.swap.current` |
+file cache for every app, not only closed ones. Linux 5.15's `memory.stat` has no `kernel`
+total: RAM in use then has no kernel memory (it stays in Kernel, drivers and unattributed), and
+`slab_reclaimable` still counts as file cache, uncapped.
 
 ## Drill-down: processes inside an app
 
@@ -219,7 +221,9 @@ its PID. Only the user's own processes; SebWatch has no root.
 - **Left by closed apps** is not an app: it is never among a bar's named apps or Other apps,
   and its row is the table's last, whatever the sort. Its popup says it doesn't free itself
   when memory runs low and splits it into files in RAM-backed folders (`shmem`), kernel memory
-  (unreclaimable) and in use by running programs (the rest), each left out at zero; its file
+  (unreclaimable), compressed in zswap and in use by running programs (the rest), as a grid
+  of sizes, each with what frees it ("freed by deleting them", "freed by the kernel in time",
+  "freed with the pages it holds", "freed when they close") and left out at zero; its file
   cache counts in File cache, which the popup's last line says. Expanded, it lists the exited
   groups it holds, each with its RAM, swap and file cache. Its swap, when
   it has some, is its own segment in the swap bar too.

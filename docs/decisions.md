@@ -56,8 +56,9 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   then what the kernel frees on its own, then free: File cache sits last before Free, and
   whatever the kernel frees on its own counts as file cache. Memory exited apps leave that it
   can't free is "Left by closed apps", solid, with no "cache" in its name; its popup says it
-  doesn't free itself and gives the sizes of its three parts (files in RAM-backed folders,
-  kernel memory, in use by running programs), with no list of folders or apps. Seb, 2026-11-30.
+  doesn't free itself and gives the size of each part (files in RAM-backed folders, kernel
+  memory, in use by running programs; zswap when it holds some) with a few words on what frees
+  it, with no list of folders or apps. Seb, 2026-11-30.
 - **Running apps' reclaimable kernel caches are file cache too (#100):** `slab_reclaimable`
   moves from every app's RAM in use to its file cache, not only closed apps': the kernel drops
   it under pressure, and closing the app doesn't free it, the same as page cache.

@@ -23,7 +23,9 @@ pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 pub const PROC_ROOT: &str = "/proc";
 /// The entry for memory still charged to groups whose processes all exited, outside any
 /// running app's unit or slice. It has no groups. Its RAM in use is what the kernel can't free
-/// on its own: files in RAM-backed folders and kernel memory; its file cache is in File cache.
+/// on its own: files in RAM-backed folders, kernel memory, their pages compressed in zswap, and
+/// the memory of programs that moved out of these groups, still charged to them; its file
+/// cache is in File cache.
 pub const CLOSED_APPS: &str = "Left by closed apps";
 
 /// One refresh of the memory accounting.
@@ -76,6 +78,8 @@ pub struct Exited {
     pub shmem: u64,
     /// The part of `ram` in kernel memory the kernel can't reclaim.
     pub kernel: u64,
+    /// The part of `ram` compressed in zswap.
+    pub zswap: u64,
     pub file_cache: u64,
     pub swap: u64,
 }
@@ -203,6 +207,7 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
                 ram: own.ram(),
                 shmem: own.shmem,
                 kernel: own.kernel_unreclaimable(),
+                zswap: own.zswap,
                 file_cache: own.file_cache(),
                 swap: own.swap,
             });
@@ -340,6 +345,8 @@ struct Charge {
     anon: u64,
     file: u64,
     kernel: u64,
+    /// `memory.stat` has `kernel` (Linux 5.18 on; 5.15 lists only some of its parts).
+    has_kernel: bool,
     /// Part of `kernel`: dentry and inode caches, which the kernel drops under pressure.
     slab_reclaimable: u64,
     shmem: u64,
@@ -350,12 +357,12 @@ struct Charge {
 impl Charge {
     fn read(dir: &Path) -> Option<Charge> {
         let stat = fs::read_to_string(dir.join("memory.stat")).ok()?;
-        let get = |key: &str| {
+        let field = |key: &str| {
             stat.lines()
                 .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0)
         };
+        let get = |key: &str| field(key).unwrap_or(0);
         // Absent when the kernel has no swap accounting: nothing of the group is in swap then.
         let swap = fs::read_to_string(dir.join("memory.swap.current"))
             .ok()
@@ -365,6 +372,7 @@ impl Charge {
             anon: get("anon"),
             file: get("file"),
             kernel: get("kernel"),
+            has_kernel: field("kernel").is_some(),
             slab_reclaimable: get("slab_reclaimable"),
             shmem: get("shmem"),
             zswap: get("zswap"),
@@ -383,19 +391,26 @@ impl Charge {
         self.file.saturating_sub(self.shmem) + self.kernel_cache()
     }
 
-    /// Reclaimable slab, which `kernel` includes.
+    /// Reclaimable slab, which `kernel` includes (capped at it, as they are counted apart).
     fn kernel_cache(&self) -> u64 {
-        self.slab_reclaimable.min(self.kernel)
+        if self.has_kernel {
+            self.slab_reclaimable.min(self.kernel)
+        } else {
+            self.slab_reclaimable
+        }
     }
 
+    /// Without a `kernel` total, no kernel memory is charged to the group (it stays in Kernel,
+    /// drivers and unattributed).
     fn kernel_unreclaimable(&self) -> u64 {
-        self.kernel - self.kernel_cache()
+        self.kernel.saturating_sub(self.kernel_cache())
     }
 
     fn add(&mut self, o: &Charge) {
         self.anon += o.anon;
         self.file += o.file;
         self.kernel += o.kernel;
+        self.has_kernel |= o.has_kernel;
         self.slab_reclaimable += o.slab_reclaimable;
         self.shmem += o.shmem;
         self.zswap += o.zswap;
@@ -408,6 +423,7 @@ impl Charge {
             anon: self.anon.saturating_sub(o.anon),
             file: self.file.saturating_sub(o.file),
             kernel: self.kernel.saturating_sub(o.kernel),
+            has_kernel: self.has_kernel,
             slab_reclaimable: self.slab_reclaimable.saturating_sub(o.slab_reclaimable),
             shmem: self.shmem.saturating_sub(o.shmem),
             zswap: self.zswap.saturating_sub(o.zswap),

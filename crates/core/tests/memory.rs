@@ -34,7 +34,7 @@ fn fixture_sums_exactly_to_mem_total() {
         .iter()
         .map(|e| {
             let g = e.group.to_str().unwrap();
-            (g, e.ram, e.shmem, e.kernel, e.file_cache, e.swap)
+            (g, [e.ram, e.shmem, e.kernel, e.zswap, e.file_cache, e.swap])
         })
         .collect();
     // The exited scope's kernel 500 is 300 reclaimable slab, which the kernel frees on its own:
@@ -46,14 +46,10 @@ fn fixture_sums_exactly_to_mem_total() {
         [
             (
                 "user.slice/app.slice/app-gone-55.scope",
-                400,
-                200,
-                200,
-                700,
-                0
+                [400, 200, 200, 0, 700, 0]
             ),
-            ("user.slice", 0, 0, 0, 100, 0),
-            ("user.slice/app.slice", 0, 0, 0, 3_000, 0),
+            ("user.slice", [0, 0, 0, 0, 100, 0]),
+            ("user.slice/app.slice", [0, 0, 0, 0, 3_000, 0]),
         ]
     );
     assert!(m.apps[..4].iter().all(|a| a.exited.is_empty()));
@@ -88,6 +84,36 @@ fn fixture_sums_exactly_to_mem_total() {
     // A kernel without pressure tracking or zswap.
     assert_eq!(pressure(&fixtures), None);
     assert_eq!(zswap(&fixtures, &fixtures), None);
+}
+
+#[test]
+fn reclaimable_slab_is_file_cache_without_a_kernel_total() {
+    // Linux 5.15's memory.stat lists slab_reclaimable but no kernel total.
+    let root = std::env::temp_dir().join(format!("sebwatch-515-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let scope = root.join("cgroup/user.slice/app-old-1.scope");
+    std::fs::create_dir_all(&scope).unwrap();
+    std::fs::create_dir_all(root.join("proc")).unwrap();
+    std::fs::write(root.join("cgroup/cgroup.procs"), "").unwrap();
+    std::fs::write(root.join("cgroup/user.slice/cgroup.procs"), "").unwrap();
+    std::fs::write(scope.join("cgroup.procs"), "42\n").unwrap();
+    std::fs::write(
+        scope.join("memory.stat"),
+        "anon 4096\nfile 8192\nkernel_stack 1024\nslab_reclaimable 2048\nslab_unreclaimable 512\nshmem 1024\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("proc/meminfo"),
+        "MemTotal: 100 kB\nMemFree: 10 kB\nMemAvailable: 50 kB\n",
+    )
+    .unwrap();
+    let m = read(&root.join("cgroup"), &root.join("proc")).unwrap();
+    // RAM in use as before (anon + shmem: no kernel total to count); file cache gains the
+    // reclaimable slab.
+    let app = &m.apps[0];
+    assert_eq!((app.ram, app.file_cache), (5_120, 7_168 + 2_048));
+    assert_eq!(m.kernel_caches, 2_048);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
