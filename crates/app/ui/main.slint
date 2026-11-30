@@ -246,6 +246,60 @@ component TipCard {
     }
 }
 
+// A tooltip in SebWatch's own popup (#134): half a second after the pointer comes to rest on
+// its area, 8 px below the pointer, kept 8 px inside the window as seen, clear of SebChat's
+// shadow. Slint's `Tooltip` draws a panel of its own round the card and keeps only to the whole
+// window, shadow included. Placed at its area's origin; the pointer in the same coordinates.
+component HoverTip {
+    in property <bool> hovered;
+    in property <length> pointer-x;
+    in property <length> pointer-y;
+    property <bool> shown;
+    property <length> at-x;
+    property <length> at-y;
+    width: 0;
+    height: 0;
+    function rest() {
+        if !root.hovered {
+            timer.running = false;
+            root.shown = false;
+            popup.close();
+        } else if !root.shown {
+            timer.restart();
+        }
+    }
+    changed hovered => {
+        root.rest();
+    }
+    changed pointer-x => {
+        root.rest();
+    }
+    changed pointer-y => {
+        root.rest();
+    }
+    timer := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.at-x = root.pointer-x;
+            root.at-y = root.pointer-y;
+            root.shown = true;
+            popup.show();
+        }
+    }
+    popup := PopupWindow {
+        close-policy: no-auto-close;
+        width: box.preferred-width;
+        height: box.preferred-height;
+        x: Math.max(8px, Math.min(WindowFrame.seen-width - 8px - self.width, root.absolute-position.x + root.at-x)) - root.absolute-position.x;
+        y: Math.max(8px, Math.min(WindowFrame.seen-height - 8px - self.height, root.absolute-position.y + root.at-y + 8px)) - root.absolute-position.y;
+        box := VerticalLayout {
+            @children
+        }
+    }
+}
+
 // The keyboard focus: Breeze's 1 px accent frame inside the item, or a 2 px square one in SebChat.
 component FocusRing {
     Rectangle {
@@ -414,9 +468,13 @@ component SegmentBar {
                 }
             }
 
-            Tooltip {
+            HoverTip {
+                x: touch.x;
+                y: touch.y;
+                hovered: touch.has-hover;
+                pointer-x: touch.mouse-x;
+                pointer-y: touch.mouse-y;
                 TipCard {
-                    inset: 8px;
                         HorizontalLayout {
                             spacing: 6px;
                             VerticalLayout {
@@ -496,6 +554,8 @@ component Clickable {
     callback focus-gained(FocusReason);
     out property <bool> has-hover: touch.has-hover;
     out property <bool> pressed: touch.pressed;
+    out property <length> mouse-x: touch.mouse-x;
+    out property <length> mouse-y: touch.mouse-y;
     out property <bool> has-focus: scope.has-focus;
     public function take-focus() {
         scope.focus();
@@ -937,10 +997,13 @@ component TileView inherits Card {
                 width: 100%;
                 height: 100%;
             }
+            tile-touch := TouchArea { }
             // The focused tile's tooltip is already open.
-            if !root.focused: Tooltip {
+            if !root.focused: HoverTip {
+                hovered: tile-touch.has-hover;
+                pointer-x: tile-touch.mouse-x;
+                pointer-y: tile-touch.mouse-y;
                 AboutTip {
-                    inset: 8px;
                     title: root.tile.name;
                     about: root.tile.about;
                 }
@@ -1862,10 +1925,11 @@ component PushButton {
             reject
         }
     }
-    if root.tip != "": Rectangle {
-        Tooltip {
+    if root.tip != "": HoverTip {
+        hovered: area.has-hover;
+        pointer-x: area.mouse-x;
+        pointer-y: area.mouse-y;
             TipCard {
-                inset: 8px;
                 Label {
                     text: root.tip;
                     font-size: Theme.small;
@@ -1876,7 +1940,6 @@ component PushButton {
                     font-size: Theme.small;
                 }
             }
-        }
     }
 }
 
@@ -2774,7 +2837,7 @@ component HeaderCell inherits Rectangle {
                 }
             }
         }
-        TouchArea {
+        head-touch := TouchArea {
             mouse-cursor: root.name ? default : pointer;
             clicked => {
                 root.clicked();
@@ -2786,9 +2849,13 @@ component HeaderCell inherits Rectangle {
             height: 100%;
         }
         // The focused header's tooltip is already open.
-        if !root.focused: Tooltip {
+        if !root.focused: HoverTip {
+            x: head-touch.x;
+            y: head-touch.y;
+            hovered: head-touch.has-hover;
+            pointer-x: head-touch.mouse-x;
+            pointer-y: head-touch.mouse-y;
             AboutTip {
-                inset: 8px;
                 title: root.title;
                 about: root.about;
             }
@@ -3032,7 +3099,7 @@ component RowView inherits Rectangle {
         height: 100%;
     }
 
-    TouchArea {
+    row-touch := TouchArea {
         clicked => {
             root.clicked();
         }
@@ -3054,36 +3121,31 @@ component RowView inherits Rectangle {
         }
     }
 
-    // Over the Intel or AMD cell, above the row's touch area so it gets the hover.
-    if root.entry.igpu-tip != "": Rectangle {
-        x: values.x + igpu-cell.x;
-        y: 0;
-        width: igpu-cell.width;
-        height: root.line;
-        Tooltip {
-            TipCard {
-                inset: 8px;
-                Label {
-                    width: 320px;
-                    text: root.entry.igpu-tip;
-                    font-size: Theme.small;
-                    wrap: word-wrap;
-                }
+    // The Intel or AMD cell's tooltip over that cell, the row's anywhere else on the row.
+    property <bool> on-igpu: row-touch.mouse-y < root.line && row-touch.mouse-x >= values.x + igpu-cell.x && row-touch.mouse-x < values.x + igpu-cell.x + igpu-cell.width;
+    if root.entry.igpu-tip != "": HoverTip {
+        hovered: row-touch.has-hover && root.on-igpu;
+        pointer-x: row-touch.mouse-x;
+        pointer-y: row-touch.mouse-y;
+        TipCard {
+            Label {
+                width: 320px;
+                text: root.entry.igpu-tip;
+                font-size: Theme.small;
+                wrap: word-wrap;
             }
         }
     }
-
-    // Covers the row so the tooltip opens anywhere on it.
-    if root.entry.tip != "": Rectangle {
-        Tooltip {
-            TipCard {
-                inset: 8px;
-                Label {
-                    width: 420px;
-                    text: root.entry.tip;
-                    font-size: Theme.small;
-                    wrap: word-wrap;
-                }
+    if root.entry.tip != "": HoverTip {
+        hovered: row-touch.has-hover && !(root.entry.igpu-tip != "" && root.on-igpu);
+        pointer-x: row-touch.mouse-x;
+        pointer-y: row-touch.mouse-y;
+        TipCard {
+            Label {
+                width: 420px;
+                text: root.entry.tip;
+                font-size: Theme.small;
+                wrap: word-wrap;
             }
         }
     }

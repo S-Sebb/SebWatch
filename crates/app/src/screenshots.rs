@@ -256,6 +256,15 @@ fn screenshots() {
             &shot.render(),
             &dir.join(format!("about-header-{name}.png")),
         );
+        // The CPU tile hovered: its About tooltip.
+        let tile = ElementHandle::find_by_accessible_label(&ui, "CPU")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::ListItem))
+            .expect("the CPU tile");
+        let (at, size) = (tile.absolute_position(), tile.size());
+        shot.pointer(4.0, 4.0, false);
+        shot.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, false);
+        shot.wait(Duration::from_millis(800));
+        shot.save(&shot.render(), &dir.join(format!("about-tile-{name}.png")));
 
         // Left by closed apps hovered, found by its colour on the bar's row; and its row
         // expanded in a window tall enough for the whole table.
