@@ -92,13 +92,24 @@ pub fn space(path: &Path) -> Option<Space> {
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
+    Some(of(&st))
+}
+
+/// The filesystem `fd` is open on.
+fn space_of(fd: i32) -> Option<Space> {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open and `st` a writable statvfs.
+    (unsafe { libc::fstatvfs(fd, &mut st) } == 0).then(|| of(&st))
+}
+
+fn of(st: &libc::statvfs) -> Space {
     let block = st.f_frsize as u64;
     let total = st.f_blocks as u64 * block;
-    Some(Space {
+    Space {
         used: total - st.f_bfree as u64 * block,
         total,
         id: st.f_fsid as u64,
-    })
+    }
 }
 
 /// A folder and the space everything in it takes. Its folders are the ones kept (at least
@@ -124,30 +135,31 @@ pub struct Progress {
 
 /// Every file and folder under `root` on `root`'s filesystem (mount points of other filesystems
 /// are left out), as the space it takes on disk; a file with several hard links counts once.
-/// Folders that can't be read count as empty. None if cancelled.
+/// Folders that can't be read count as empty. With it, the filesystem's space and id as read on
+/// the scan's own handle at its end, whatever is mounted at `root` by then. None if cancelled,
+/// or if `root` is a link.
 ///
-/// Each folder is opened from its parent's open handle without following links, and its
-/// filesystem checked on that handle: run as root, a folder swapped for a link mid-scan can't
-/// lead the scan elsewhere.
-pub fn scan(root: &Path, progress: &Progress) -> Option<Folder> {
+/// The root and each folder are opened without following links, each from its parent's open
+/// handle, and their filesystem checked on that handle: run as root, a folder swapped for a link
+/// mid-scan can't lead the scan elsewhere.
+pub fn scan(root: &Path, progress: &Progress) -> Option<(Folder, Space)> {
     let dir = open(root)?;
-    let device = stat(dir.as_raw_fd(), None)?.st_dev;
+    let fd = dir.as_raw_fd();
+    let device = stat(fd, None)?.st_dev;
+    // Kept open past the walk, which takes over `dir`, for the space at the end.
+    let held = dir.try_clone().ok()?;
     let mut linked = HashSet::new();
     let mut folder = walk(dir, device, &mut linked, progress)?;
     folder.name = root.display().to_string();
-    Some(folder)
+    Some((folder, space_of(held.as_raw_fd())?))
 }
 
-/// `path` opened as a folder.
+/// `path` opened as a folder, not through a link at its end.
 fn open(path: &Path) -> Option<OwnedFd> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `c` is a valid C string; a returned fd is ours.
-    let fd = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
+    let fd = unsafe { libc::open(c.as_ptr(), flags) };
     (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -278,7 +290,8 @@ mod tests {
         fs::hard_link(big.join("data"), big.join("link")).unwrap();
 
         let progress = Progress::default();
-        let tree = scan(root.path(), &progress).unwrap();
+        let (tree, space) = scan(root.path(), &progress).unwrap();
+        assert_eq!(space.id, self::space(root.path()).unwrap().id);
         let names: Vec<&str> = tree.folders.iter().map(|f| f.name.as_str()).collect();
         // "small" holds only a few KB, under KEPT; "big" counts its data once, not per link.
         assert_eq!(names, ["big"]);
@@ -288,25 +301,31 @@ mod tests {
         assert!(tree.size > big.size && tree.size < big.size + (1 << 20));
         assert_eq!(progress.files.load(Ordering::Relaxed), 2);
 
+        // A link at the root isn't followed.
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(root.path().join("big"), &link).unwrap();
+        assert_eq!(scan(&link, &Progress::default()), None);
+
         progress.cancel.store(true, Ordering::Relaxed);
         assert_eq!(scan(root.path(), &progress), None);
     }
 
-    /// Entries on another filesystem are skipped: walking `/proc/self` as if it were on `/`'s
-    /// filesystem finds nothing to count.
+    /// Entries on another filesystem are skipped: walking this process's `/proc` folder as if
+    /// it were on `/`'s filesystem finds nothing to count.
     #[test]
     fn scan_stays_on_its_filesystem() {
         let root = Path::new("/");
         let progress = Progress::default();
         let device = stat(open(root).unwrap().as_raw_fd(), None).unwrap().st_dev;
-        let proc_dir = open(Path::new("/proc/self")).unwrap();
+        // Not `/proc/self`: a link, which the root isn't opened through.
+        let proc_dir = open(Path::new(&format!("/proc/{}", std::process::id()))).unwrap();
         assert_ne!(stat(proc_dir.as_raw_fd(), None).unwrap().st_dev, device);
         // Only the top level: walking all of `/` would take seconds.
         let mut linked = HashSet::new();
         let proc_dir = walk(proc_dir, device, &mut linked, &progress).unwrap();
         assert_eq!(
             proc_dir.size, 0,
-            "nothing in /proc/self is on /'s filesystem"
+            "nothing in /proc/<pid> is on /'s filesystem"
         );
         assert!(proc_dir.folders.is_empty());
     }

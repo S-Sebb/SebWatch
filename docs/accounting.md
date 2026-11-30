@@ -248,9 +248,10 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
     instead. A discrete card's own memory is its regions named `vram*` (amdgpu, xe) or with
     `local` (i915's `local0` and `stolen-local0`), summed over the same apps as the bar's
     total, which then says how much is dedicated and how much is shared from RAM. An AMD APU's
-    `vram` is a carve-out of RAM, not dedicated: an APU is the card whose node in KFD's
-    topology (`/sys/class/kfd/kfd/topology/nodes/*/properties`, matched by PCI `domain` and
-    `location_id`) has CPU cores as well as SIMDs.
+    `vram` is a carve-out of RAM, not dedicated: an APU is a card whose driver sets
+    `AMDGPU_IDS_FLAGS_FUSION`, asked on its render node (`DRM_IOCTL_AMDGPU_INFO`,
+    `AMDGPU_INFO_DEV_INFO`). KFD's topology no longer tells: since 6.7 an APU's GPU node lists
+    no CPU cores.
   - **Cost**: finding a process's DRM files means a `readlink` of every open fd, about 13 000 on
     a desktop (27 ms). `drm::Scanner` remembers each process's DRM fds and searches only new
     processes, and every process every 15th refresh (30 s), so a running process that opens the

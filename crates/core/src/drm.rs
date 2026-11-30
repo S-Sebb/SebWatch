@@ -108,8 +108,7 @@ pub fn find_device(drm_root: &Path) -> Option<Device> {
             .to_owned();
         let boot = fs::read_to_string(dev.join("boot_vga")).is_ok_and(|s| s.trim() == "1");
         let whole = WholeSource::find(&card, driver);
-        let kfd = drm_root.parent()?.join("kfd/kfd/topology/nodes");
-        let apu = driver == "amdgpu" && is_apu(&kfd, &pdev);
+        let apu = driver == "amdgpu" && is_apu(&dev);
         Some((
             boot,
             Device {
@@ -123,42 +122,56 @@ pub fn find_device(drm_root: &Path) -> Option<Device> {
     found.max_by_key(|(boot, _)| *boot).map(|(_, d)| d)
 }
 
-/// Whether the AMD GPU at `pdev` (`0000:c4:00.0`) is an APU: in KFD's topology (`kfd_nodes`,
-/// `/sys/class/kfd/kfd/topology/nodes`) its node, matched by PCI domain and `location_id`
-/// (bus << 8 | device << 3 | function), has CPU cores as well as SIMDs.
-fn is_apu(kfd_nodes: &Path, pdev: &str) -> bool {
-    let parse = || {
-        let (domain, rest) = pdev.split_once(':')?;
-        let (bus, rest) = rest.split_once(':')?;
-        let (device, function) = rest.split_once('.')?;
-        let hex = |s: &str| u64::from_str_radix(s, 16).ok();
-        Some((
-            hex(domain)?,
-            hex(bus)? << 8 | hex(device)? << 3 | hex(function)?,
-        ))
-    };
-    let Some((domain, location)) = parse() else {
+/// Whether the amdgpu card whose PCI device folder is `dev` (`/sys/class/drm/card1/device`) is
+/// an APU: the driver's `AMDGPU_IDS_FLAGS_FUSION`, asked on its render node with
+/// `DRM_IOCTL_AMDGPU_INFO` (`AMDGPU_INFO_DEV_INFO`). KFD's topology no longer tells: since 6.7
+/// an APU's GPU node lists no CPU cores.
+fn is_apu(dev: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let render = fs::read_dir(dev.join("drm"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name())
+        .find(|name| name.to_string_lossy().starts_with("renderD"));
+    let Some(file) = render.and_then(|name| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(Path::new("/dev/dri").join(name))
+            .ok()
+    }) else {
         return false;
     };
-    let nodes = fs::read_dir(kfd_nodes).into_iter().flatten().flatten();
-    nodes.into_iter().any(|node| {
-        let text = fs::read_to_string(node.path().join("properties")).unwrap_or_default();
-        let get = |key: &str| {
-            text.lines()
-                .find_map(|l| {
-                    l.strip_prefix(key)?
-                        .strip_prefix(' ')?
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                })
-                .unwrap_or(0)
-        };
-        get("domain") == domain
-            && get("location_id") == location
-            && get("cpu_cores_count") > 0
-            && get("simd_count") > 0
-    })
+    /// `struct drm_amdgpu_info`, 32 bytes.
+    #[repr(C)]
+    struct Request {
+        return_pointer: u64,
+        return_size: u32,
+        query: u32,
+        query_args: [u32; 4],
+    }
+    let mut info = [0u8; DEVICE_INFO];
+    let request = Request {
+        return_pointer: info.as_mut_ptr() as u64,
+        return_size: DEVICE_INFO as u32,
+        query: 0x16, // AMDGPU_INFO_DEV_INFO
+        query_args: [0; 4],
+    };
+    // DRM_IOCTL_AMDGPU_INFO: _IOW('d', 0x40 + 0x05, struct drm_amdgpu_info).
+    const AMDGPU_INFO: u64 = 0x4020_6445;
+    // SAFETY: `file` is open; the kernel writes at most `return_size` bytes to `info`.
+    let asked = unsafe { libc::ioctl(file.as_raw_fd(), AMDGPU_INFO as _, &request) };
+    asked == 0 && fusion(&info)
+}
+
+/// `struct drm_amdgpu_info_device` up to and including `ids_flags`, at byte 136.
+const DEVICE_INFO: usize = 144;
+
+/// `AMDGPU_IDS_FLAGS_FUSION` in a `drm_amdgpu_info_device`'s `ids_flags`.
+fn fusion(info: &[u8; DEVICE_INFO]) -> bool {
+    let flags = u64::from_ne_bytes(info[136..144].try_into().expect("8 bytes"));
+    flags & 0x1 != 0
 }
 
 /// One DRM client at one moment.
@@ -589,23 +602,16 @@ mod tests {
         assert_eq!(usage(&amd, &amd, Duration::from_secs(2)).busy_percent, 37.0);
     }
 
+    /// The flag as the kernel writes it: `ids_flags` 136 bytes in (checked against the UAPI
+    /// header's `offsetof`), FUSION its lowest bit.
     #[test]
-    fn an_apu_is_the_kfd_node_with_cpu_cores_and_simds() {
-        let fx = Fixture::new("kfd");
-        let node = |n: &str, location: u64, cpus: u32| {
-            let dir = fx.0.join(n);
-            fs::create_dir_all(&dir).unwrap();
-            let text = format!(
-                "cpu_cores_count {cpus}\nsimd_count 32\nlocation_id {location}\ndomain 0\n"
-            );
-            fs::write(dir.join("properties"), text).unwrap();
-        };
-        // The APU's GPU at c4:00.0, and a discrete card at 03:00.0.
-        node("1", 0xc4 << 8, 16);
-        node("2", 0x03 << 8, 0);
-        assert!(is_apu(&fx.0, "0000:c4:00.0"));
-        assert!(!is_apu(&fx.0, "0000:03:00.0"));
-        assert!(!is_apu(&fx.0, "0000:05:00.0"));
+    fn an_apu_is_the_device_info_with_the_fusion_flag() {
+        let mut info = [0u8; DEVICE_INFO];
+        assert!(!fusion(&info));
+        info[136..144].copy_from_slice(&0x5u64.to_ne_bytes());
+        assert!(fusion(&info));
+        info[136..144].copy_from_slice(&0x4u64.to_ne_bytes());
+        assert!(!fusion(&info));
     }
 
     #[test]

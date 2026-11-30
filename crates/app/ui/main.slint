@@ -2257,12 +2257,17 @@ component DiskPage {
     callback rescan();
     callback scan-as-admin();
     callback cancel();
-    // Breeze's page less clear room above and below, in every theme: SebChat's taller text
-    // makes its page taller, which mustn't move the chart or the column beside it.
-    property <length> size: Math.max(150px, Math.min(270px, root.height - 48px));
-    // The list row under the pointer that says what it holds, and its top.
+    // Breeze's size, fixed in every theme: the page is never shorter, and SebChat's title bar
+    // leaves its page less room in the same window, which mustn't change the chart.
+    property <length> size: 270px;
+    // The list row under the pointer that says what it holds, and its top: none once the rows
+    // change under a still pointer, as on a zoom.
     property <int> tip-row: -1;
     property <length> tip-y;
+    property <string> rows-shown: root.disk.crumbs.length + "/" + root.disk.rows.length;
+    changed rows-shown => {
+        root.tip-row = -1;
+    }
     property <length> hole: root.size * 0.135;
 
     HorizontalLayout {
@@ -2518,22 +2523,30 @@ component DiskPage {
     }
     // Kept in the chart's column, off the list beside it, and on the pointer's side away from
     // the centre, whose size and way back stay in sight.
+    // A long list of folded folders is cut short with an ellipsis rather than cover the hole.
     if touch.has-hover && root.disk.tip-title != "": TipCard {
+        property <length> hole-top: chart.y + chart.height / 2 - root.hole - 4px;
+        property <length> hole-bottom: chart.y + chart.height / 2 + root.hole + 4px;
+        property <bool> above: touch.mouse-y < chart.height / 2;
         inset: 0;
         width: Math.min(self.preferred-width, chart.width);
-        height: self.preferred-height;
+        height: Math.min(self.preferred-height, self.above ? self.hole-top : root.height - self.hole-bottom);
         x: Math.max(0, Math.min(chart.width - self.width, touch.mouse-x + 14px));
-        y: Math.max(0, Math.min(root.height - self.height, touch.mouse-y < chart.height / 2 ? Math.min(chart.y + touch.mouse-y - self.height - 12px, chart.y + chart.height / 2 - root.hole - self.height - 4px) : Math.max(chart.y + touch.mouse-y + 18px, chart.y + chart.height / 2 + root.hole + 4px)));
+        y: self.above ? Math.max(0, Math.min(chart.y + touch.mouse-y - self.height - 12px, self.hole-top - self.height)) : Math.min(root.height - self.height, Math.max(chart.y + touch.mouse-y + 18px, self.hole-bottom));
         Label {
             text: root.disk.tip-title;
             font-size: Theme.small;
             font-weight: Theme.picnic ? 800 : 700;
             wrap: word-wrap;
+            overflow: elide;
         }
         if root.disk.tip-detail != "": Muted {
             text: root.disk.tip-detail;
             font-size: Theme.small;
             wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: top;
+            vertical-stretch: 1;
         }
     }
     // What a row holds, beside it over the chart's column: every row's figures stay in sight.

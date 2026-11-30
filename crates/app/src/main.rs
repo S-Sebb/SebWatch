@@ -398,10 +398,8 @@ fn scan(window: &MainWindow, ask: disk::Ask) {
 
 /// Runs a scan; when it ends, the next one waiting. A scan that ended, failed or cancelled,
 /// isn't tried again until asked.
-fn launch(
-    window: &MainWindow,
-    (path, progress, admin): (PathBuf, Arc<sebwatch_core::disk::Progress>, bool),
-) {
+fn launch(window: &MainWindow, job: disk::Job) {
+    let path_of_failed = job.path.clone();
     let weak = window.as_weak();
     SCAN_TICKS.with(|ticks| {
         ticks.start(
@@ -431,9 +429,9 @@ fn launch(
         .name("disk scan".into())
         .stack_size(64 << 20)
         .spawn({
-            let path = path.clone();
+            let path = job.path.clone();
             move || {
-                let result = disk::run(&path, &progress, admin);
+                let result = disk::run(&job);
                 let _ = weak.upgrade_in_event_loop(move |window| ended(&window, path, result));
             }
         });
@@ -441,7 +439,7 @@ fn launch(
         Ok(_) => show_disk(window),
         Err(error) => ended(
             window,
-            path,
+            path_of_failed,
             disk::Ended::Failed(format!("Can't start the scan: {error}.")),
         ),
     }

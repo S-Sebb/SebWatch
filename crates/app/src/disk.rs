@@ -143,19 +143,26 @@ impl Scan {
     }
 
     fn write(&self, file: &Path) -> std::io::Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         let temporary = file.with_extension("new");
-        // Only this user may read it: a scan as admin names folders in private ones. Written
-        // aside and renamed over the last, so a crash never leaves half a scan.
+        let dir = file.parent().expect("in the cache folder");
+        // Only this user may read it: a scan as admin names folders in private ones. The folder
+        // made private even if it was there, and the file always made anew: a mode applies only
+        // to what is created. Written aside and renamed over the last, so a crash never leaves
+        // half a scan.
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(file.parent().expect("in the cache folder"))
+            .create(dir)
+            .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
+            .and_then(|()| match std::fs::remove_file(&temporary) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            })
             .and_then(|()| {
                 std::fs::OpenOptions::new()
                     .write(true)
-                    .create(true)
-                    .truncate(true)
+                    .create_new(true)
                     .mode(0o600)
                     .open(&temporary)
             })
@@ -187,9 +194,8 @@ pub enum Ended {
     Failed(String),
 }
 
-/// `tree`, scanned just now, with its drive's space.
-fn scanned(drive: &Path, tree: Folder, admin: bool) -> Scan {
-    let space = sebwatch_core::disk::space(drive).unwrap_or_default();
+/// `tree`, scanned just now, with its filesystem's space and id.
+fn scanned(tree: Folder, space: sebwatch_core::disk::Space, admin: bool) -> Scan {
     Scan {
         tree,
         at: SystemTime::now(),
@@ -200,10 +206,20 @@ fn scanned(drive: &Path, tree: Folder, admin: bool) -> Scan {
     }
 }
 
-/// Scans `drive` and saves the result; as root through `pkexec` when `admin`. Runs off the UI
-/// thread: a whole system disk takes tens of seconds.
-pub fn run(drive: &Path, progress: &Progress, admin: bool) -> Ended {
-    let ended = if admin {
+/// A scan to run: of the drive at `path`, the filesystem `id` there when it was asked for.
+pub struct Job {
+    pub path: PathBuf,
+    pub progress: Arc<Progress>,
+    pub admin: bool,
+    pub id: u64,
+}
+
+/// Runs `job` and saves its scan; as root through `pkexec` when it is as admin. Runs off the UI
+/// thread: a whole system disk takes tens of seconds. A scan of another filesystem than the one
+/// asked for (the drive swapped meanwhile) fails.
+pub fn run(job: &Job) -> Ended {
+    let (drive, progress) = (job.path.as_path(), job.progress.as_ref());
+    let ended = if job.admin {
         // An AppImage's binary sits in this user's FUSE mount, which root can't open: root runs
         // the AppImage file itself.
         let program = match crate::update::Install::detect() {
@@ -216,9 +232,15 @@ pub fn run(drive: &Path, progress: &Progress, admin: bool) -> Ended {
         }
     } else {
         match sebwatch_core::disk::scan(drive, progress) {
-            Some(tree) => Ended::Done(scanned(drive, tree, false)),
-            None => Ended::Cancelled,
+            Some((tree, space)) => Ended::Done(scanned(tree, space, false)),
+            // Cancelled, or the mount point is no longer a folder.
+            None if progress.cancel.load(Ordering::Relaxed) => Ended::Cancelled,
+            None => Ended::Failed(format!("Can't open {}.", drive.display())),
         }
+    };
+    let ended = match ended {
+        Ended::Done(scan) if scan.id != job.id => Ended::Failed(CHANGED.into()),
+        ended => ended,
     };
     if let Ended::Done(scan) = &ended {
         scan.save(drive);
@@ -315,6 +337,8 @@ fn as_admin(command: &[&std::ffi::OsStr], drive: &Path, progress: &Progress) -> 
     }
 }
 
+const CHANGED: &str = "Another drive was mounted here during the scan.";
+
 /// The argument that makes SebWatch the root half of a scan as admin.
 pub const SERVE: &str = "--scan-disk";
 
@@ -354,7 +378,8 @@ pub fn serve(drive: &Path, out: &mut impl std::io::Write) -> bool {
     let Some(tree) = scanner.join().ok().flatten() else {
         return false;
     };
-    out.write_all(scanned(drive, tree, true).to_text().as_bytes())
+    let (tree, space) = tree;
+    out.write_all(scanned(tree, space, true).to_text().as_bytes())
         .and_then(|()| out.flush())
         .is_ok()
 }
@@ -410,10 +435,11 @@ pub struct Disk {
     scans: HashMap<PathBuf, Scan>,
     scanning: Option<(PathBuf, Arc<Progress>)>,
     /// Scans asked for while another drive's ran, one per drive, first asked first: kept until
-    /// they run or their drive goes.
+    /// they run, are cancelled or their drive goes.
     queued: Vec<(PathBuf, Ask)>,
-    /// Why a drive's last scan failed, until its next.
-    error: Option<(PathBuf, String)>,
+    /// Drives whose last scan was cancelled (None) or failed (why), until their next: a drive
+    /// showing again doesn't start them, only Rescan does.
+    stopped: HashMap<PathBuf, Option<String>>,
     /// Indexes from the drive's top folder down to the centre.
     zoom: Vec<usize>,
     pieces: Vec<Piece>,
@@ -454,11 +480,11 @@ impl Disk {
             .find(|d| Some(&d.path) == self.chosen.as_ref())
     }
 
-    /// A scan of the chosen drive starts, if `ask` calls for one: what to scan, its progress and
-    /// whether as admin. Asked while another drive's scan runs, it waits for that one.
-    pub fn start(&mut self, ask: Ask, now: SystemTime) -> Option<(PathBuf, Arc<Progress>, bool)> {
+    /// A scan of the chosen drive starts, if `ask` calls for one. Asked while another drive's
+    /// scan runs, it waits for that one.
+    pub fn start(&mut self, ask: Ask, now: SystemTime) -> Option<Job> {
         let path = self.chosen.clone()?;
-        if ask == Ask::IfOld && !self.old(&path, now) {
+        if ask == Ask::IfOld && !self.due(&path, now) {
             return None;
         }
         match &self.scanning {
@@ -472,13 +498,13 @@ impl Disk {
                 }
                 None
             }
-            None => Some(self.begin(path, ask)),
+            None => self.begin(path, ask),
         }
     }
 
     /// When a scan ended: the next one waiting, the chosen drive's first. One that waited only
     /// because its drive showed is dropped once another drive shows or it was scanned since.
-    pub fn next(&mut self, now: SystemTime) -> Option<(PathBuf, Arc<Progress>, bool)> {
+    pub fn next(&mut self, now: SystemTime) -> Option<Job> {
         if self.scanning.is_some() {
             return None;
         }
@@ -486,7 +512,7 @@ impl Disk {
         self.queued = queued
             .into_iter()
             .filter(|(path, ask)| {
-                *ask != Ask::IfOld || (self.chosen.as_ref() == Some(path) && self.old(path, now))
+                *ask != Ask::IfOld || (self.chosen.as_ref() == Some(path) && self.due(path, now))
             })
             .collect();
         let first = self
@@ -495,39 +521,72 @@ impl Disk {
             .position(|(path, _)| self.chosen.as_ref() == Some(path))
             .or((!self.queued.is_empty()).then_some(0))?;
         let (path, ask) = self.queued.remove(first);
-        Some(self.begin(path, ask))
+        self.begin(path, ask)
     }
 
-    /// No scan of `path`, or one over a day old.
-    fn old(&self, path: &Path, now: SystemTime) -> bool {
-        self.scans
-            .get(path)
-            .is_none_or(|s| now.duration_since(s.at).unwrap_or_default() >= STALE)
+    /// Showing `path` calls for a scan: none of it, or one over a day old, and its last scan
+    /// wasn't cancelled and didn't fail.
+    fn due(&self, path: &Path, now: SystemTime) -> bool {
+        !self.stopped.contains_key(path)
+            && self
+                .scan_of(path)
+                .is_none_or(|s| now.duration_since(s.at).unwrap_or_default() >= STALE)
     }
 
-    fn begin(&mut self, path: PathBuf, ask: Ask) -> (PathBuf, Arc<Progress>, bool) {
+    /// `path`'s scan, if it is of the filesystem mounted there now.
+    fn scan_of(&self, path: &Path) -> Option<&Scan> {
+        scan_of(&self.drives, &self.scans, path)
+    }
+
+    fn begin(&mut self, path: PathBuf, ask: Ask) -> Option<Job> {
+        let id = self.drives.iter().find(|d| d.path == path)?.id;
         let progress = Arc::new(Progress::default());
         self.scanning = Some((path.clone(), progress.clone()));
         self.queued.retain(|(p, _)| *p != path);
-        if self.error.as_ref().is_some_and(|(p, _)| *p == path) {
-            self.error = None;
-        }
-        (path, progress, ask == Ask::Admin)
+        self.stopped.remove(&path);
+        Some(Job {
+            path,
+            progress,
+            admin: ask == Ask::Admin,
+            id,
+        })
     }
 
+    /// Cancel on the chosen drive: its running scan, or the one waiting for another's.
     pub fn cancel(&mut self) {
-        if let Some((_, progress)) = &self.scanning {
-            progress.cancel.store(true, Ordering::Relaxed);
+        let Some(chosen) = self.chosen.clone() else {
+            return;
+        };
+        match &self.scanning {
+            Some((path, progress)) if *path == chosen => {
+                progress.cancel.store(true, Ordering::Relaxed)
+            }
+            _ => {
+                let before = self.queued.len();
+                self.queued.retain(|(p, _)| *p != chosen);
+                if self.queued.len() < before {
+                    self.stopped.insert(chosen, None);
+                }
+            }
         }
     }
 
     /// A scan of `path` ended.
     pub fn finished(&mut self, path: PathBuf, ended: Ended) {
         self.scanning = None;
+        let mounted = self.drives.iter().find(|d| d.path == path).map(|d| d.id);
         match ended {
+            // The drive there now isn't the one scanned.
+            Ended::Done(scan) if mounted.is_some_and(|id| id != scan.id) => {
+                self.stopped.insert(path, Some(CHANGED.into()));
+            }
             Ended::Done(scan) => self.add(path, scan),
-            Ended::Cancelled => {}
-            Ended::Failed(error) => self.error = Some((path, error)),
+            Ended::Cancelled => {
+                self.stopped.insert(path, None);
+            }
+            Ended::Failed(error) => {
+                self.stopped.insert(path, Some(error));
+            }
         }
     }
 
@@ -615,7 +674,7 @@ impl Disk {
     }
 
     fn tree(&self) -> Option<&Folder> {
-        self.scans.get(self.chosen.as_ref()?).map(|s| &s.tree)
+        self.scan_of(self.chosen.as_ref()?).map(|s| &s.tree)
     }
 
     pub fn render(&mut self, now: SystemTime) -> DiskView {
@@ -626,10 +685,11 @@ impl Disk {
                 path: d.path.display().to_string().into(),
                 label: d.label.as_str().into(),
                 space: format!("{} of {}", bytes(d.used), bytes(d.total)).into(),
-                note: match (self.scans.contains_key(&d.path), &self.scanning) {
-                    (_, Some((p, _))) if *p == d.path => "scanning".into(),
-                    (true, _) => "".into(),
-                    (false, _) => "not scanned".into(),
+                note: match &self.scanning {
+                    Some((p, _)) if *p == d.path => "scanning".into(),
+                    _ if self.queued.iter().any(|(p, _)| *p == d.path) => "waiting".into(),
+                    _ if self.scan_of(&d.path).is_some() => "".into(),
+                    _ => "not scanned".into(),
                 },
             })
             .collect();
@@ -648,11 +708,16 @@ impl Disk {
         };
         // The drive's space now; the chart keeps the space at its scan.
         let space = format!("{} used of {}", bytes(drive.used), bytes(drive.total));
-        view.error = match &self.error {
-            Some((path, error)) if *path == drive.path => error.into(),
+        view.error = match self.stopped.get(&drive.path) {
+            Some(Some(error)) => error.into(),
             _ => "".into(),
         };
-        if let Some((path, progress)) = &self.scanning
+        let waiting = self.queued.iter().any(|(p, _)| *p == drive.path);
+        if let (true, Some((running, _))) = (waiting, &self.scanning) {
+            // Shown with Cancel, which takes it out of the queue.
+            view.scanning = true;
+            view.progress_text = format!("Waiting for {} to finish", running.display()).into();
+        } else if let Some((path, progress)) = &self.scanning
             && *path == drive.path
         {
             let done = progress.bytes.load(Ordering::Relaxed);
@@ -671,7 +736,7 @@ impl Disk {
             }
             .into();
         }
-        let Some(scan) = self.scans.get(&drive.path) else {
+        let Some(scan) = scan_of(&self.drives, &self.scans, &drive.path) else {
             view.space = space.into();
             self.pieces.clear();
             return view;
@@ -772,6 +837,17 @@ impl Disk {
         }
         view
     }
+}
+
+/// `path`'s scan, if it is of the filesystem mounted there now: a drive swapped while the app
+/// runs doesn't show the last one's.
+fn scan_of<'a>(
+    drives: &[Mount],
+    scans: &'a HashMap<PathBuf, Scan>,
+    path: &Path,
+) -> Option<&'a Scan> {
+    let mounted = drives.iter().find(|d| d.path == path)?;
+    scans.get(path).filter(|s| s.id == mounted.id)
 }
 
 fn ring_width() -> f64 {
@@ -1238,32 +1314,56 @@ pub mod tests {
         // Scanned just now: shown as it is.
         assert!(disk.start(Ask::IfOld, now).is_none());
         // A day later it scans again.
-        let (path, ..) = disk.start(Ask::IfOld, now + STALE).unwrap();
-        assert_eq!(path, Path::new("/"));
+        let job = disk.start(Ask::IfOld, now + STALE).unwrap();
+        assert_eq!((job.path.as_path(), job.id), (Path::new("/"), 7));
         // Rescan on /home while / scans, then /data shown: both wait, and /home's Rescan
         // isn't lost to /data.
         disk.choose(Path::new("/home"));
         assert!(disk.start(Ask::Again, now).is_none());
         disk.choose(Path::new("/data"));
         assert!(disk.start(Ask::IfOld, now).is_none());
+        let view = disk.render(now);
+        assert!(view.scanning);
+        assert_eq!(view.progress_text, "Waiting for / to finish");
         let (_, scan) = sample();
         disk.finished("/".into(), Ended::Done(scan));
         // The drive shown first, then the Rescan asked for.
-        let (path, ..) = disk.next(now).unwrap();
-        assert_eq!(path, Path::new("/data"));
-        // Cancelled on a drive never scanned: not started again on its own.
-        disk.finished(path, Ended::Cancelled);
-        let (path, _, admin) = disk.next(now).unwrap();
-        assert_eq!((path.as_path(), admin), (Path::new("/home"), false));
-        disk.finished(path, Ended::Failed("The scan as admin failed.".into()));
+        let job = disk.next(now).unwrap();
+        assert_eq!(job.path, Path::new("/data"));
+        disk.finished(job.path, Ended::Failed("Can't open /data.".into()));
+        let job = disk.next(now).unwrap();
+        assert_eq!((job.path.as_path(), job.admin), (Path::new("/home"), false));
+        disk.finished(job.path, Ended::Failed("The scan as admin failed.".into()));
         assert!(disk.next(now).is_none());
-        // /home's failure shows on /home only.
-        assert_eq!(disk.render(now).error, "");
+        // Each drive keeps its own failure, and showing it again doesn't retry it.
+        assert_eq!(disk.render(now).error, "Can't open /data.");
+        assert!(disk.start(Ask::IfOld, now).is_none());
         disk.choose(Path::new("/home"));
         assert_eq!(disk.render(now).error, "The scan as admin failed.");
         // Rescan tries again, and clears it.
-        assert!(disk.start(Ask::Again, now).is_some());
+        let job = disk.start(Ask::Again, now).unwrap();
         assert_eq!(disk.render(now).error, "");
+
+        // Cancel on a drive waiting takes it out of the queue, and it stays unscanned.
+        disk.choose(Path::new("/"));
+        assert!(disk.start(Ask::Again, now).is_none());
+        disk.cancel();
+        assert!(!job.progress.cancel.load(Ordering::Relaxed));
+        assert!(!disk.render(now).scanning);
+        disk.finished(job.path, Ended::Cancelled);
+        assert!(disk.next(now).is_none());
+        assert!(disk.start(Ask::IfOld, now + STALE).is_none());
+
+        // A scan of a drive swapped out meanwhile is dropped, and so is the old scan's chart
+        // once another filesystem is mounted there.
+        let job = disk.start(Ask::Again, now).unwrap();
+        let (_, mut other) = sample();
+        other.id = 8;
+        disk.finished(job.path, Ended::Done(other));
+        assert_eq!(disk.render(now).error, CHANGED);
+        assert!(disk.tree().is_some());
+        disk.set_drives(vec![Mount { id: 8, ..root }]);
+        assert!(disk.tree().is_none());
     }
 
     #[test]
@@ -1285,13 +1385,20 @@ pub mod tests {
             None
         );
 
-        // Saved for this user only, and kept only for the filesystem it scanned.
+        // Saved for this user only, even over a folder and a half-written file left open to
+        // others, and kept only for the filesystem it scanned.
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("disk/%2F");
+        std::fs::create_dir(dir.path().join("disk")).unwrap();
+        let open = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dir.path().join("disk"), open.clone()).unwrap();
+        std::fs::write(file.with_extension("new"), "").unwrap();
+        std::fs::set_permissions(file.with_extension("new"), open).unwrap();
         scan.write(&file).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(&file).unwrap().permissions(),
-        );
+        let folder = std::fs::metadata(dir.path().join("disk")).unwrap();
+        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let (mut mount, _) = sample();
         assert_eq!(Scan::read(&file, &mount), Some(scan));
