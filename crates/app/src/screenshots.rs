@@ -424,7 +424,8 @@ fn screenshots() {
         assert_eq!(ui.get_search(), "");
 
         if choice == ThemeChoice::Light {
-            shot.pointer(1000.0 - 16.0 - 15.0, 14.0 + 15.0, true);
+            // The menu button, left of the title bar's three 24 px buttons.
+            shot.pointer(1000.0 - 110.0, 15.0, true);
             shot.save(&shot.render(), &dir.join("app-light-menu.png"));
         }
         ui.hide().unwrap();

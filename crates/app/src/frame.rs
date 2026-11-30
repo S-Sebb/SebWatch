@@ -4,13 +4,12 @@
 use std::time::Duration;
 
 use slint::platform::{PointerEventButton, WindowEvent};
+use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::dpi::PhysicalPosition;
-use slint::winit_030::winit::event::WindowEvent as WinitEvent;
 use slint::winit_030::winit::window::{ResizeDirection, Window};
-use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, LogicalPosition, Weak};
 
-use crate::{MainWindow, WindowFrame};
+use crate::{MainWindow, ResizeEdge, WindowFrame};
 
 pub fn decorate(window: &MainWindow) {
     let frame = window.global::<WindowFrame>();
@@ -21,15 +20,15 @@ pub fn decorate(window: &MainWindow) {
     });
     let weak = window.as_weak();
     frame.on_resize(move |direction| {
-        let direction = match direction.as_str() {
-            "n" => ResizeDirection::North,
-            "s" => ResizeDirection::South,
-            "e" => ResizeDirection::East,
-            "w" => ResizeDirection::West,
-            "ne" => ResizeDirection::NorthEast,
-            "nw" => ResizeDirection::NorthWest,
-            "se" => ResizeDirection::SouthEast,
-            _ => ResizeDirection::SouthWest,
+        let direction = match direction {
+            ResizeEdge::N => ResizeDirection::North,
+            ResizeEdge::S => ResizeDirection::South,
+            ResizeEdge::E => ResizeDirection::East,
+            ResizeEdge::W => ResizeDirection::West,
+            ResizeEdge::Ne => ResizeDirection::NorthEast,
+            ResizeEdge::Nw => ResizeDirection::NorthWest,
+            ResizeEdge::Se => ResizeDirection::SouthEast,
+            ResizeEdge::Sw => ResizeDirection::SouthWest,
         };
         winit(&weak, |window| drop(window.drag_resize_window(direction)));
         released(&weak);
@@ -60,24 +59,6 @@ pub fn decorate(window: &MainWindow) {
                 window.show_window_menu(PhysicalPosition::new(at.x, at.y))
             });
         })
-    });
-    // Maximised by any means (the button, a double click, the compositor's keys or edges): the
-    // shadow, outline and edges go.
-    let weak = window.as_weak();
-    // Winit's own state: Slint takes it over only after this event. Minimised, winit says not
-    // maximised either way, so the flag stays.
-    window.window().on_winit_window_event(move |window, event| {
-        if let WinitEvent::Resized(_) = event {
-            let state = window.with_winit_window(|window| {
-                (window.is_minimized() != Some(true)).then(|| window.is_maximized())
-            });
-            if let Some(Some(maximized)) = state {
-                with(&weak, |component| {
-                    component.global::<WindowFrame>().set_maximized(maximized)
-                });
-            }
-        }
-        EventResult::Propagate
     });
 }
 

@@ -5,7 +5,8 @@
 # bar maximises (no outline) and restores; dragging the bar moves the window; dragging the right
 # edge resizes it, and the right and bottom edges stop at the minimum size (#36); the Minimise
 # button minimises, a second start raises the window, and Minimise works again after that. On
-# Wayland also: a right click opens KWin's window menu, and Maximize there maximises the window.
+# Wayland also: a right click opens KWin's window menu, and Maximize there maximises the window;
+# after another right click and Escape, the Minimise button still takes the next click.
 # Expects the session's light Breeze look (no shadow). One line per check; screenshots in target/logs/frame/.
 # Usage: scripts/test-frame
 import os, shutil, subprocess, sys, time
@@ -43,14 +44,22 @@ def emu(*args, timeout=60):
     return subprocess.run(["kde-emu", session, *args], capture_output=True, text=True, timeout=timeout)
 
 
+def must(done, what):
+    if done.returncode:
+        raise RuntimeError(f"{what} failed: {done.stderr.strip()}")
+
+
 def xdo(*args):
-    emu("run", "xdotool", *map(str, args))
+    must(emu("run", "xdotool", *map(str, args)), "xdotool")
     time.sleep(1.5)
 
 
 def shot(name):
+    """A new screenshot: an old one left at the path from an earlier run can't stand in for it."""
     path = f"{logs}/{name}.png"
-    emu("shot", path)
+    if os.path.exists(path):
+        os.remove(path)
+    must(emu("shot", path), f"screenshot {name}")
     return Image.open(path).convert("RGB")
 
 
@@ -140,10 +149,16 @@ def run(mode):
         xdo("mousemove", 600, 10, "sleep", 0.3, "click", "--repeat", 2, "--delay", 80, 1)
         left, top, right, bottom = window(shot(f"{mode}-restored-again")) or (left, top, right, bottom)
         title = top + 15
+        # The compositor keeps the right button's release while its menu is open; the next click
+        # must still reach the buttons.
+        xdo("mousemove", left + 300, title, "sleep", 0.3, "click", 3)
+        must(emu("key", "Escape"), "Escape")
+        time.sleep(1)
 
     # The buttons from the right: Close, Maximise, Minimise, 24 px apart.
     xdo("mousemove", right - 64, title, "sleep", 0.4, "click", 1)
-    check(f"{mode}: Minimise minimises", window(shot(f"{mode}-minimised")) is None, "still shown")
+    check(f"{mode}: Minimise minimises" + (" (after the menu and Escape)" if mode == "wayland" else ""),
+          window(shot(f"{mode}-minimised")) is None, "still shown")
     emu("run", "timeout", "30", app, timeout=60)
     time.sleep(1.5)
     check(f"{mode}: a second start raises the window", window(shot(f"{mode}-raised")) is not None, "not shown")

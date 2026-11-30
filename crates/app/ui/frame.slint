@@ -1,19 +1,21 @@
 // The window's own frame (#98): a title bar in the theme's look, SebChat's hard drop shadow in
-// its theme and resizing from the edges. main.rs does what the system's frame would (move, resize, minimise,
-// maximise, the window menu).
+// its theme and resizing from the edges. frame.rs does what the system's frame would (move,
+// resize, minimise, maximise, the window menu).
 
 import { Theme, Art, Card } from "theme.slint";
 
+// The edge or corner pressed.
+export enum ResizeEdge { n, s, e, w, ne, nw, se, sw }
+
 export global WindowFrame {
-    // Kept by main.rs whenever the window's size changes: maximised by any means, the window
-    // loses its shadow, outline and edges.
-    in property <bool> maximized;
+    // The window's own `maximized` (MainWindow binds it), which Slint keeps from the system's:
+    // maximised by any means, the window loses its shadow, outline and edges.
+    in-out property <bool> maximized;
     // Room right of and below the window for SebChat's shadow; Breeze has none. Part of the
     // window's size, so main.rs saves and restores the size without it.
     out property <length> drop: !self.maximized && Theme.picnic ? 9px : 0;
     callback drag();
-    // "n", "ne", … for the edge or corner pressed.
-    callback resize(string);
+    callback resize(ResizeEdge);
     callback minimize();
     callback maximize();
     callback close();
@@ -215,7 +217,7 @@ export component TitleBar inherits Rectangle {
 }
 
 component Edge inherits TouchArea {
-    in property <string> direction;
+    in property <ResizeEdge> direction;
     pointer-event(event) => {
         if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
             WindowFrame.resize(self.direction);
@@ -282,7 +284,8 @@ export component WindowBody {
 
 // Resizing from the edges and corners, over everything else: the left and top edges lie on the
 // window, the right and bottom ones on SebChat's shadow, so they don't cover the scroll bar
-// (Breeze: 4 px of the window). The top corners are as tall as the edge, short of the buttons.
+// (Breeze: 4 px of the window). Each corner stays within its two edges' strips: the top ones
+// short of the buttons, the bottom right one off the scroll bar's arrow.
 export component WindowEdges {
     property <length> drop: WindowFrame.drop;
     // The right and bottom edges' part inside the window.
@@ -295,7 +298,7 @@ export component WindowEdges {
     if root.framed: Edge {
         x: 0;
         y: 0;
-        direction: "w";
+        direction: ResizeEdge.w;
         width: root.edge;
         height: root.h;
         mouse-cursor: ew-resize;
@@ -303,14 +306,14 @@ export component WindowEdges {
     if root.framed: Edge {
         x: 0;
         y: 0;
-        direction: "n";
+        direction: ResizeEdge.n;
         width: root.w;
         height: root.edge;
         mouse-cursor: ns-resize;
     }
     if root.framed: Edge {
         y: 0;
-        direction: "e";
+        direction: ResizeEdge.e;
         x: root.w - root.inside;
         width: root.drop + root.inside;
         height: root.h;
@@ -318,7 +321,7 @@ export component WindowEdges {
     }
     if root.framed: Edge {
         x: 0;
-        direction: "s";
+        direction: ResizeEdge.s;
         y: root.h - root.inside;
         width: root.w;
         height: root.drop + root.inside;
@@ -327,33 +330,33 @@ export component WindowEdges {
     if root.framed: Edge {
         x: 0;
         y: 0;
-        direction: "nw";
-        width: 2 * root.edge;
+        direction: ResizeEdge.nw;
+        width: root.edge;
         height: root.edge;
         mouse-cursor: nwse-resize;
     }
     if root.framed: Edge {
         y: 0;
-        direction: "ne";
-        x: root.w - 2 * root.edge;
-        width: 2 * root.edge + root.drop;
+        direction: ResizeEdge.ne;
+        x: root.w - root.inside;
+        width: root.inside + root.drop;
         height: root.edge;
         mouse-cursor: nesw-resize;
     }
     if root.framed: Edge {
         x: 0;
-        direction: "sw";
-        y: root.h - 2 * root.edge;
-        width: 2 * root.edge;
-        height: 2 * root.edge + root.drop;
+        direction: ResizeEdge.sw;
+        y: root.h - root.inside;
+        width: root.edge;
+        height: root.inside + root.drop;
         mouse-cursor: nesw-resize;
     }
     if root.framed: Edge {
-        direction: "se";
-        x: root.w - 2 * root.edge;
-        y: root.h - 2 * root.edge;
-        width: 2 * root.edge + root.drop;
-        height: 2 * root.edge + root.drop;
+        direction: ResizeEdge.se;
+        x: root.w - root.inside;
+        y: root.h - root.inside;
+        width: root.inside + root.drop;
+        height: root.inside + root.drop;
         mouse-cursor: nwse-resize;
     }
 }

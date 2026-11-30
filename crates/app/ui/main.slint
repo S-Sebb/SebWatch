@@ -1,8 +1,8 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, ThemeChoice, Art, SegmentKind, SegmentFill, Swatch, Dashed, Card, Chevron } from "theme.slint";
 import { WindowFrame, TitleBar, WindowBody, WindowEdges } from "frame.slint";
-// For main.rs, which does what the system's frame would.
-export { WindowFrame } from "frame.slint";
+// For frame.rs, which does what the system's frame would.
+export { WindowFrame, ResizeEdge } from "frame.slint";
 
 export { Theme, ThemeChoice, Art, SegmentKind }
 
@@ -1012,7 +1012,8 @@ component MenuButton {
 
     menu := PopupWindow {
         x: root.width - 230px;
-        y: root.height + 2px;
+        // Below the button's frame and shadow in SebChat (3 px each).
+        y: root.height + (Theme.picnic ? 8px : 2px);
         width: 230px;
         Rectangle {
             background: Theme.popup;
@@ -2510,6 +2511,7 @@ export component MainWindow inherits Window {
     // window's own, and the window's size includes the shadow's room. See-through, for the shadow.
     no-frame: true;
     background: transparent;
+    maximized <=> WindowFrame.maximized;
     preferred-width: 1000px + WindowFrame.drop;
     preferred-height: 850px + WindowFrame.drop;
     min-width: 760px + WindowFrame.drop;
