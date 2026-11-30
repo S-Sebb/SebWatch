@@ -16,6 +16,9 @@ libc = "0.2"
 zbus = "5"
 
 [target.'cfg(windows)'.dependencies]
+# Slint's winit backend falls back to the software renderer where femtovg finds no OpenGL 2.0
+# driver: VMs, Remote Desktop and the Basic Display driver (#110).
+slint = { version = "1.18", default-features = false, features = ["software-renderer-systemfonts", "software-renderer-path"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

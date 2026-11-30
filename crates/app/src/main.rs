@@ -28,7 +28,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
 use sebwatch_core::host::{Host, Native};
-use slint::{ComponentHandle, Model, ModelRc, RenderingState, VecModel, Weak};
+use slint::{ComponentHandle, Model, ModelRc, VecModel, Weak};
 
 slint::include_modules!();
 
@@ -534,8 +534,8 @@ fn setup_pages(
     window.on_disk_crumb(move |i| act(&|d| d.crumb(i as usize)));
 }
 
-/// The reader thread: reads every 2 s while the window draws (`drawn`, set on each frame; `None`
-/// reads always), and at once when an app is expanded or folded or the window resumes; nothing
+/// The reader thread: reads every 2 s while the window shows (`drawn`, set by
+/// `platform::shown`; `None` reads always), and at once when an app is expanded or folded or the window resumes; nothing
 /// while it is paused. Ends with the window.
 fn read_loop(
     mut reader: live::Reader,
@@ -555,8 +555,7 @@ fn read_loop(
         }
         match event {
             Ok(now) => expanded = now,
-            // A minimised or hidden window draws no frames (Wayland reports no minimised state,
-            // but stops frames), so it reads nothing.
+            // A minimised or hidden window reads nothing.
             Err(RecvTimeoutError::Timeout) => {
                 if drawn
                     .as_ref()
@@ -733,24 +732,22 @@ fn main() -> Result<(), slint::PlatformError> {
     );
 
     let drawn = Arc::new(AtomicBool::new(false));
-    let notified = window.window().set_rendering_notifier({
+    let notified = platform::shown::watch(&window, {
         let drawn = drawn.clone();
         let weak = window.as_weak();
         let mut scale = 0.0;
-        move |state, _| {
-            if let RenderingState::AfterRendering = state {
-                drawn.store(true, Ordering::Relaxed);
-                // Moved to a screen of another scale: icons for it now, even while paused.
-                let Some(window) = weak.upgrade() else { return };
-                if window.window().scale_factor() != scale {
-                    scale = window.window().scale_factor();
-                    let weak = weak.clone();
-                    slint::Timer::single_shot(Duration::ZERO, move || {
-                        if let Some(window) = weak.upgrade() {
-                            rescale(&window);
-                        }
-                    });
-                }
+        move || {
+            drawn.store(true, Ordering::Relaxed);
+            // Moved to a screen of another scale: icons for it now, even while paused.
+            let Some(window) = weak.upgrade() else { return };
+            if window.window().scale_factor() != scale {
+                scale = window.window().scale_factor();
+                let weak = weak.clone();
+                slint::Timer::single_shot(Duration::ZERO, move || {
+                    if let Some(window) = weak.upgrade() {
+                        rescale(&window);
+                    }
+                });
             }
         }
     });

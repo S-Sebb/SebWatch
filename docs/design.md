@@ -10,7 +10,9 @@ Android emulators never appear.
 ## Technology
 
 - **Rust + Slint**, as in SebChat's PC app: Slint's winit backend with the femtovg renderer
-  and accessibility, far lighter than a web view. A Cargo workspace: `crates/core`
+  and accessibility, far lighter than a web view. On Windows, Slint's software renderer is built
+  in too: Slint falls back to it where femtovg finds no OpenGL 2.0 driver (VMs, Remote Desktop,
+  the Basic Display driver; #110, #136). A Cargo workspace: `crates/core`
   (`sebwatch-core`, all reading and accounting, no UI dependencies, tested headless) and
   `crates/app` (the `sebwatch` binary and its `ui/*.slint`).
 - **One platform seam** (#64, #112): `sebwatch-core` keeps what every platform shares in
@@ -151,7 +153,10 @@ narrow window keeps the name column at 220 px and in view, while the value colum
 together, scroll sideways under it (a shadow on its edge while scrolled; the scrollbar runs under
 the values only). A short one keeps about 8 table rows and scrolls the whole page instead.
 
-It refreshes every 2 s while visible and does nothing while minimised or hidden.
+It refreshes every 2 s while visible and does nothing while minimised or hidden. On Linux a
+minimised or hidden window draws no frames, so no frame means no reading. Windows keeps drawing a
+minimised window and the software renderer reports no frames, so there it asks winit every
+half second whether the window is minimised (#136).
 Readings that fail say so rather than showing 0: "unavailable" in a tile, "n/a" in a table
 cell, and a KDE-style inline warning above the bars when the figures stop updating, giving the
 cause and the time of the reading shown. A system that can't split memory by app shows a plain
