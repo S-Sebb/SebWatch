@@ -204,7 +204,7 @@ fn screenshots() {
         shot.save(&shot.render(), &dir.join(format!("app-{name}.png")));
 
         // The RAM bar's leftover, then the expanded app's leftover row: five rows below the
-        // app's row (the four processes with their details lines), found by its swatch (the lowest pixel of its colour near the left edge).
+        // app's row, found by its swatch (the lowest pixel of its colour near the left edge).
         let kernel = ui.global::<Theme>().get_kernel();
         shot.pointer(4.0, 4.0, false);
         let (start, end) = run_in_row(&first, shot.width, kernel, y);
@@ -226,7 +226,7 @@ fn screenshots() {
         shot.pointer(4.0, 4.0, false);
         shot.pointer(
             300.0,
-            (swatch as u32 / shot.width) as f32 + 5.0 * row + 4.0 * 16.0,
+            (swatch as u32 / shot.width) as f32 + 5.0 * row,
             false,
         );
         shot.wait(Duration::from_millis(800));
@@ -757,6 +757,44 @@ fn bar_section_hover_and_click() {
     short.pointer(x, y, true);
     assert_eq!(ui.get_current(), 1);
     assert!(swatch(&short.render()), "the row scrolled into sight");
+
+    // #71: a jump past an expanded app of 200 processes, rows with a details line, lands on the
+    // row: clicking T3 Code's section shows its swatch. T3 Code is expanded too, so its row is
+    // far from the table's end, where a list view's guess would be put right.
+    window.set_size(PhysicalSize::new(shot.width, shot.height));
+    let mut long = crate::sample::snapshot();
+    let processes = || {
+        (0..200)
+            .map(|pid| crate::model::Part {
+                group: false,
+                name: "node".into(),
+                detail: pid.to_string(),
+                about: format!("started 09:12 · node worker.js --id {pid}"),
+                ram: Some(1 << 20),
+                swap: Some(0),
+                cpu: 0.0,
+                disk_per_s: None,
+            })
+            .collect()
+    };
+    long.apps[1].parts = processes();
+    long.apps[3].parts = processes();
+    crate::present(&ui, long);
+    toggle(&ui, "Android emulator");
+    toggle(&ui, "T3 Code");
+    let t3 = theme.get_series().row_data(3).unwrap();
+    let in_sight = |pixels: &[Rgb8Pixel]| {
+        (0..pixels.len()).any(|i| (i as u32 % shot.width) < 60 && same(pixels[i], t3))
+    };
+    let pixels = shot.render();
+    assert!(!in_sight(&pixels), "T3 Code's row starts out of sight");
+    let (x, y) = find(&pixels, shot.width, t3);
+    shot.pointer(x, y, true);
+    assert_eq!(ui.get_end_name().as_str(), "T3 Code");
+    assert!(
+        in_sight(&shot.render()),
+        "T3 Code's row scrolled into sight"
+    );
 }
 
 /// #99: one pointer click on a button acts, though it hasn't the focus: the menu button opens

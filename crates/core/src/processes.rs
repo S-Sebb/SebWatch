@@ -27,22 +27,37 @@ pub struct Process {
     pub swap: Option<u64>,
     /// Why `smaps_rollup` couldn't be read: `PermissionDenied` for another user's process.
     pub unreadable: Option<io::ErrorKind>,
-    /// See [`command_line`].
-    pub cmdline: String,
+    /// Its command line, `cmdline`'s NUL-separated arguments, empty ones left out. None for a
+    /// kernel thread or a zombie.
+    pub args: Vec<String>,
     /// The real user ID, from `status`; `None` if that couldn't be read.
     pub uid: Option<u32>,
+    /// `stat`'s `comm`, which `name` was made from.
+    comm: String,
     /// `utime + stime`, all threads, in ticks.
     cpu_ticks: u64,
     /// Start time in ticks since boot: tells a reused PID from the process seen before.
-    pub start_time: u64,
+    start_time: u64,
 }
 
 /// The processes of each group, keyed by the group's path relative to the cgroup root.
 pub type Sample = BTreeMap<PathBuf, Vec<Process>>;
 
 /// Reads every process in `groups` (relative to `cgroup_root`) from `proc_root`. A group or
-/// process that is gone mid-read is left out.
-pub fn read_sample(cgroup_root: &Path, proc_root: &Path, groups: &[PathBuf]) -> Sample {
+/// process that is gone mid-read is left out. A process already in `prev` (the same PID and
+/// start) keeps its user and command line from there, and its name while `comm` is unchanged:
+/// reading `cmdline` and `status` again would add a fifth to each refresh (#71).
+pub fn read_sample(
+    cgroup_root: &Path,
+    proc_root: &Path,
+    groups: &[PathBuf],
+    prev: &Sample,
+) -> Sample {
+    let known: HashMap<(u32, u64), &Process> = prev
+        .values()
+        .flatten()
+        .map(|p| ((p.pid, p.start_time), p))
+        .collect();
     let mut sample = Sample::new();
     for group in groups {
         let Ok(procs) = fs::read_to_string(cgroup_root.join(group).join("cgroup.procs")) else {
@@ -50,18 +65,18 @@ pub fn read_sample(cgroup_root: &Path, proc_root: &Path, groups: &[PathBuf]) -> 
         };
         let processes = procs
             .lines()
-            .filter_map(|pid| read_process(&proc_root.join(pid), pid.parse().ok()?))
+            .filter_map(|pid| read_process(&proc_root.join(pid), pid.parse().ok()?, &known))
             .collect();
         sample.insert(group.clone(), processes);
     }
     sample
 }
 
-fn read_process(dir: &Path, pid: u32) -> Option<Process> {
+fn read_process(dir: &Path, pid: u32, known: &HashMap<(u32, u64), &Process>) -> Option<Process> {
     let stat = fs::read_to_string(dir.join("stat")).ok()?;
     // `pid (comm) state ...`: comm may hold spaces and parentheses, so split at the last `)`.
     let (head, rest) = stat.rsplit_once(')')?;
-    let name = full_name(dir, head.split_once('(')?.1);
+    let comm = head.split_once('(')?.1;
     let fields: Vec<&str> = rest.split_whitespace().collect();
     // Fields after comm start at field 3 (state): utime is 14, stime 15, starttime 22.
     let field = |n: usize| fields.get(n - 3)?.parse::<u64>().ok();
@@ -86,33 +101,48 @@ fn read_process(dir: &Path, pid: u32) -> Option<Process> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None, // exited mid-read
         Err(e) => (None, None, Some(e.kind())),
     };
-    let cmdline =
-        fs::read(dir.join("cmdline")).map_or_else(|_| String::new(), |c| command_line(&c));
-    let uid = fs::read_to_string(dir.join("status"))
-        .ok()
-        .and_then(|status| real_uid(&status));
+    let (name, args, uid) = match known.get(&(pid, start_time)) {
+        Some(p) => (
+            match p.comm == comm {
+                true => p.name.clone(),
+                false => full_name(dir, comm),
+            },
+            p.args.clone(),
+            p.uid,
+        ),
+        None => {
+            let cmdline = fs::read(dir.join("cmdline")).ok();
+            let uid = fs::read_to_string(dir.join("status"))
+                .ok()
+                .and_then(|status| real_uid(&status));
+            (
+                complete_name(dir, comm, cmdline.as_deref()),
+                cmdline.as_deref().map(arguments).unwrap_or_default(),
+                uid,
+            )
+        }
+    };
     Some(Process {
         pid,
         name,
         ram,
         swap,
         unreadable,
-        cmdline,
+        args,
         uid,
+        comm: comm.to_owned(),
         cpu_ticks,
         start_time,
     })
 }
 
-/// `/proc/<pid>/cmdline` for display: its NUL-separated arguments joined by spaces. Empty for a
-/// kernel thread or a zombie, which have none.
-pub fn command_line(raw: &[u8]) -> String {
-    let args: Vec<_> = raw
+/// `/proc/<pid>/cmdline`'s NUL-separated arguments, empty ones left out.
+fn arguments(cmdline: &[u8]) -> Vec<String> {
+    cmdline
         .split(|&b| b == 0)
         .filter(|a| !a.is_empty())
-        .map(String::from_utf8_lossy)
-        .collect();
-    args.join(" ")
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect()
 }
 
 /// The real user ID: the first of the four on `status`'s `Uid:` line.
@@ -138,20 +168,29 @@ pub fn boot_time(proc_root: &Path) -> Option<u64> {
         .ok()
 }
 
-/// A process's start in seconds since the Unix epoch, from its start time in ticks since boot.
-pub fn started_at(boot_time: u64, start_time: u64) -> u64 {
-    boot_time + start_time / TICKS_PER_SEC as u64
+/// A process's start in seconds since the Unix epoch, from [`boot_time`].
+pub fn started_at(boot_time: u64, p: &ProcessRow) -> u64 {
+    boot_time + p.start_time / TICKS_PER_SEC as u64
 }
 
 /// `comm` is the kernel's process name cut to 15 bytes. A name that long may be cut, so it is
 /// completed from the base name of `argv[0]` (`cmdline`), else of `exe`, when that starts with
 /// it (a process can rewrite its `argv[0]`). `dir` is the process's procfs directory.
 pub fn full_name(dir: &Path, comm: &str) -> String {
-    const COMM_LEN: usize = 15;
     if comm.len() < COMM_LEN {
         return comm.to_owned();
     }
-    let argv0 = fs::read(dir.join("cmdline")).ok().and_then(|cmdline| {
+    complete_name(dir, comm, fs::read(dir.join("cmdline")).ok().as_deref())
+}
+
+const COMM_LEN: usize = 15;
+
+/// [`full_name`] with `cmdline` already read.
+fn complete_name(dir: &Path, comm: &str, cmdline: Option<&[u8]>) -> String {
+    if comm.len() < COMM_LEN {
+        return comm.to_owned();
+    }
+    let argv0 = cmdline.and_then(|cmdline| {
         let argv0 = cmdline.split(|&b| b == 0).next()?;
         Some(String::from_utf8_lossy(argv0).into_owned())
     });
@@ -207,10 +246,10 @@ pub struct ProcessRow {
     pub swap: Option<u64>,
     /// See [`Process::unreadable`].
     pub unreadable: Option<io::ErrorKind>,
-    pub cmdline: String,
+    pub args: Vec<String>,
     pub uid: Option<u32>,
     /// See [`Process::start_time`]; [`started_at`] turns it into a time.
-    pub start_time: u64,
+    start_time: u64,
     /// 1.0 = one core busy for the whole interval.
     pub cpu_cores: f64,
 }
@@ -245,7 +284,7 @@ pub fn drill_down(app_ram: u64, prev: &Sample, cur: &Sample, elapsed: Duration) 
                         ram: p.ram,
                         swap: p.swap,
                         unreadable: p.unreadable,
-                        cmdline: p.cmdline.clone(),
+                        args: p.args.clone(),
                         uid: p.uid,
                         start_time: p.start_time,
                         cpu_cores,
@@ -339,7 +378,11 @@ mod tests {
         }
 
         fn sample(&self, groups: &[PathBuf]) -> Sample {
-            read_sample(&self.0.join("cgroup"), &self.0.join("proc"), groups)
+            self.sample_after(groups, &Sample::new())
+        }
+
+        fn sample_after(&self, groups: &[PathBuf], prev: &Sample) -> Sample {
+            read_sample(&self.0.join("cgroup"), &self.0.join("proc"), groups, prev)
         }
     }
 
@@ -484,15 +527,15 @@ mod tests {
             "Name:\tpython3\nUmask:\t0022\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n",
         )
         .unwrap();
-        // A kernel thread: empty cmdline; no status read either.
+        // A kernel thread: an empty cmdline and, here, no status.
         fs::write(fx.path(2, "cmdline"), "").unwrap();
 
         let sample = fx.sample(std::slice::from_ref(&group));
-        let p = &sample[&group];
-        // An empty argument is dropped rather than shown as a double space.
-        assert_eq!(p[0].cmdline, "python3 -m http.server 8372");
-        assert_eq!((p[0].uid, p[0].start_time), (Some(1000), 12_345));
-        assert_eq!((p[1].cmdline.as_str(), p[1].uid), ("", None));
+        let p = &drill_down(0, &Sample::new(), &sample, Duration::ZERO).groups[0].processes;
+        // An empty argument is left out, not shown as a double space.
+        assert_eq!(p[0].args, ["python3", "-m", "http.server", "8372"]);
+        assert_eq!(p[0].uid, Some(1000));
+        assert_eq!((p[1].args.len(), p[1].uid), (0, None));
 
         fs::write(
             fx.0.join("proc").join("stat"),
@@ -500,6 +543,19 @@ mod tests {
         )
         .unwrap();
         let boot = boot_time(&fx.0.join("proc")).unwrap();
-        assert_eq!(started_at(boot, 12_345), 1_764_000_123);
+        // 12 345 ticks of 1/100 s after boot.
+        assert_eq!(started_at(boot, &p[0]), 1_764_000_123);
+
+        // The next refresh keeps what it read of a process it has seen: not its rewritten
+        // command line. A new process with the same PID is read afresh.
+        fs::write(fx.path(1, "cmdline"), "python3\0-c\0pass\0").unwrap();
+        let again = fx.sample_after(std::slice::from_ref(&group), &sample);
+        assert_eq!(
+            again[&group][0].args,
+            ["python3", "-m", "http.server", "8372"]
+        );
+        fx.process(1, "python3", 0, 99_999, Some((1, 0, 0)));
+        let reused = fx.sample_after(std::slice::from_ref(&group), &sample);
+        assert_eq!(reused[&group][0].args, ["python3", "-c", "pass"]);
     }
 }

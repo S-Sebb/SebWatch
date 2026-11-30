@@ -79,8 +79,12 @@ split rather than counted twice.
 | Swapped out | `SwapPss` |
 | CPU | `utime + stime` from `/proc/<pid>/stat`, two reads one refresh apart, in cores |
 | Details line: user | the real UID, the first on `/proc/<pid>/status`'s `Uid:` line, named by `getpwuid_r` (the number when it has no name); shown only when it isn't the user running SebWatch |
-| Details line: started | `starttime` (field 22) of `/proc/<pid>/stat`, in ticks since boot, divided by `USER_HZ` (100) and added to `btime` from `/proc/stat`; local time, the date added when not today |
-| Details line: command line | `/proc/<pid>/cmdline`, its NUL-separated arguments joined by spaces (empty ones dropped), arguments in the home folder starting with `~`; none for a kernel thread or zombie |
+| Details line: started | `starttime` (field 22) of `/proc/<pid>/stat`, in ticks since boot, divided by `USER_HZ` (100) and added to `btime` from `/proc/stat`; local time, the date added when not today and the year when not this year |
+| Details line: command line | `/proc/<pid>/cmdline`, its NUL-separated arguments joined by spaces (empty ones dropped), each argument in the home folder starting with `~`; none for a kernel thread or zombie |
+
+The user and the command line are read once per process: while a process has the same PID and
+start time as in the last refresh, they are kept from it, and so is its name while `comm` is
+unchanged.
 
 - An app of several groups shows each group with its sums over its processes.
 - **Not attributed to processes**: the app's RAM in use minus its processes' RAM, so the rows

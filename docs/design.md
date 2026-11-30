@@ -147,6 +147,12 @@ minimised; CPU from `/proc/<pid>/stat`, PSS from `/proc/<pid>/smaps_rollup`.
   rows in sight, and processes are matched to the last sample by lookup, not by a scan of the
   group: now 3.0 % with 1000, 8.0 % with 4000 and 15 % with 8000, linear. What's left is the
   kernel's `stat` and `smaps_rollup` of each process, about 33 µs each.
+  The details line (#71) adds `cmdline` and `status`, measured 2026-11-30 on yanglab16 (a
+  loaded 96-core server, so about 180 µs a process before it) by timing `read_sample` over a
+  group of 5000 processes: read every refresh, 178 to 214 µs a process (+20 %); read once per
+  process and then kept from the last sample while its PID and start time match, 181 µs (+2 %,
+  within the noise). `scripts/bench processes` couldn't run there: its `systemd-run --scope`
+  fails inside the agents' sandbox.
 - The Intel GPU (#10), measured 2026-11-17 with `scripts/bench` on the same laptop: main 2.28 %,
   with it 3.05 / 3.02 % of one core visible, 0.00 % minimised either way. Reading DRM fdinfo
   costs 4.3 ms of CPU per refresh averaged over 30 refreshes (0.2 %): a full search of every

@@ -161,7 +161,7 @@ pub struct Part {
     pub detail: String,
     /// A process's details line: its user when not this one, its start and its command line.
     /// Empty for a group.
-    pub details: String,
+    pub about: String,
     /// None where the process's memory can't be read (another user's process).
     pub ram: Option<u64>,
     pub swap: Option<u64>,
@@ -698,7 +698,7 @@ impl View {
                 let mut taller = 0;
                 for row in &mut rows {
                     row.taller_before = taller;
-                    taller += i32::from(!row.details.is_empty());
+                    taller += i32::from(!row.about.is_empty());
                 }
                 rows
             },
@@ -859,7 +859,7 @@ impl View {
             key: app.key.as_str().into(),
             name: app.name.as_str().into(),
             detail: app.detail.as_str().into(),
-            details: "".into(),
+            about: "".into(),
             taller_before: 0,
             series,
             icon: self.icons.get(&app.icon),
@@ -936,7 +936,7 @@ impl View {
                 key: key.into(),
                 name: part.name.as_str().into(),
                 detail: part.detail.as_str().into(),
-                details: part.details.as_str().into(),
+                about: part.about.as_str().into(),
                 ram: part.ram.map_or(NONE.into(), bytes).into(),
                 swap: part.swap.map_or(NONE.into(), bytes).into(),
                 cpu: cores(part.cpu).into(),
@@ -1081,7 +1081,7 @@ fn empty_row() -> Row {
         key: "".into(),
         name: "".into(),
         detail: "".into(),
-        details: "".into(),
+        about: "".into(),
         taller_before: 0,
         series: -1,
         icon: Default::default(),
@@ -2216,6 +2216,31 @@ mod tests {
     }
 
     #[test]
+    fn rows_count_the_details_lines_above_them() {
+        let mut view = View::default();
+        view.update(crate::sample::snapshot());
+        view.toggle("Android emulator");
+        let rows = view.render().rows;
+        let counts: Vec<_> = rows[..8]
+            .iter()
+            .map(|r| (r.name.as_str(), !r.about.is_empty(), r.taller_before))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                ("Claude agents", false, 0),
+                ("Android emulator", false, 0),
+                ("qemu-system-x86_64", true, 0),
+                ("netsimd", true, 1),
+                ("crashpad_handler", true, 2),
+                ("adb", true, 3),
+                ("Not attributed to processes · 1 unreadable", false, 4),
+                ("Zen Browser", false, 4),
+            ]
+        );
+    }
+
+    #[test]
     fn selection_names_what_end_acts_on_and_an_ended_row_takes_it_away() {
         let mut view = View::default();
         view.update(crate::sample::snapshot());
@@ -2467,7 +2492,7 @@ mod tests {
                 group: true,
                 name: "app-guide35.scope".into(),
                 detail: String::new(),
-                details: String::new(),
+                about: String::new(),
                 ram: Some(1),
                 swap: Some(1),
                 cpu: 0.0,

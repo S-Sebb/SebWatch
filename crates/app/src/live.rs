@@ -27,7 +27,7 @@ pub struct Reader {
     gpu: Option<(Instant, Nvidia)>,
     /// The Intel or AMD GPU, if there is one.
     igpu: Option<IgpuReader>,
-    /// Process details: when the system booted (`processes::boot_time`), this user's ID and home
+    /// For processes' details lines: when the system booted (`processes::boot_time`), this user's ID and home
     /// folder, and the names of the users seen.
     boot_time: Option<u64>,
     uid: u32,
@@ -191,10 +191,9 @@ impl Reader {
         (now, rates, cpu.map(|c| c as f32), disk)
     }
 
-    /// `expanded` holds the keys of the apps whose processes are shown.
     /// A process's details line: "<user> · started <when> · <command line>", the user only when
     /// not this one, the home folder as `~`. A kernel thread has no command line.
-    fn details(&mut self, p: &processes::ProcessRow) -> String {
+    fn about(&mut self, p: &processes::ProcessRow) -> String {
         let mut parts = Vec::new();
         if let Some(uid) = p.uid.filter(|&u| u != self.uid) {
             parts.push(
@@ -205,15 +204,16 @@ impl Reader {
             );
         }
         if let Some(boot) = self.boot_time {
-            let at = processes::started_at(boot, p.start_time);
+            let at = processes::started_at(boot, p);
             parts.push(format!("started {}", crate::clock::started(at as i64)));
         }
-        if !p.cmdline.is_empty() {
-            parts.push(home_as_tilde(&p.cmdline, &self.home));
+        if !p.args.is_empty() {
+            parts.push(home_as_tilde(&p.args, &self.home));
         }
         parts.join(" · ")
     }
 
+    /// `expanded` holds the keys of the apps whose processes are shown.
     pub fn read(&mut self, interval: Duration, expanded: &HashSet<String>) -> io::Result<Snapshot> {
         if !self.split {
             return self.read_unsplit(interval);
@@ -272,12 +272,13 @@ impl Reader {
             let (mut over_charge, mut unreadable) = (0, Vec::new());
             if expanded.contains(&app.name) {
                 let now = Instant::now();
-                let sample = processes::read_sample(root, Path::new(PROC_ROOT), &app.cgroups);
                 let empty = processes::Sample::new();
                 let (then, before) = match self.drills.get(&app.name) {
                     Some((then, before)) => (*then, before),
                     None => (now, &empty),
                 };
+                let sample =
+                    processes::read_sample(root, Path::new(PROC_ROOT), &app.cgroups, before);
                 let drill = processes::drill_down(app.ram, before, &sample, now - then);
                 let several = drill.groups.len() > 1;
                 for group in &drill.groups {
@@ -286,7 +287,7 @@ impl Reader {
                             group: true,
                             name: leaf_name(&group.path),
                             detail: String::new(),
-                            details: String::new(),
+                            about: String::new(),
                             ram: Some(group.ram),
                             swap: Some(group.swap),
                             cpu: group.cpu_cores as f32,
@@ -297,7 +298,7 @@ impl Reader {
                         group: false,
                         name: p.name.clone(),
                         detail: p.pid.to_string(),
-                        details: self.details(p),
+                        about: self.about(p),
                         ram: p.ram,
                         swap: p.swap,
                         cpu: p.cpu_cores as f32,
@@ -488,19 +489,18 @@ fn pids(group: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// `command` with every argument that starts with the folder `home` starting with `~` instead.
-fn home_as_tilde(command: &str, home: &str) -> String {
-    if home.is_empty() {
-        return command.to_owned();
-    }
-    command
-        .split(' ')
+/// The arguments joined by spaces, each one in the folder `home` starting with `~` instead.
+fn home_as_tilde(args: &[String], home: &str) -> String {
+    let args: Vec<_> = args
+        .iter()
         .map(|arg| match arg.strip_prefix(home) {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
-            _ => arg.to_owned(),
+            Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+                format!("~{rest}")
+            }
+            _ => arg.clone(),
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    args.join(" ")
 }
 
 /// The name of user `uid`, or the number when it has none.
@@ -596,12 +596,20 @@ mod tests {
 
     #[test]
     fn only_arguments_in_the_home_folder_start_with_a_tilde() {
+        let args = |s: &str| s.split('|').map(String::from).collect::<Vec<_>>();
         assert_eq!(
             home_as_tilde(
-                "python3 /home/seb/x.py /home/sebastian/y /tmp/home/seb --dir=/home/seb /home/seb",
+                &args(
+                    "python3|/home/seb/x.py|/home/sebastian/y|--dir=/home/seb|/home/seb|see /home/seb/report"
+                ),
                 "/home/seb"
             ),
-            "python3 ~/x.py /home/sebastian/y /tmp/home/seb --dir=/home/seb ~"
+            "python3 ~/x.py /home/sebastian/y --dir=/home/seb ~ see /home/seb/report"
+        );
+        // A home folder with a space in it.
+        assert_eq!(
+            home_as_tilde(&args("vim|/home/my seb/notes.md"), "/home/my seb"),
+            "vim ~/notes.md"
         );
     }
 }

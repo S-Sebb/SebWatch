@@ -56,12 +56,12 @@ fn unit(leaf: &str) -> std::path::PathBuf {
     format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{leaf}").into()
 }
 
-fn part(name: &str, pid: u32, details: &str, ram: u64, swap: u64, cpu: f32) -> Part {
+fn part(name: &str, pid: u32, about: &str, ram: u64, swap: u64, cpu: f32) -> Part {
     Part {
         group: false,
         name: name.into(),
         detail: pid.to_string(),
-        details: details.into(),
+        about: about.into(),
         ram: Some(ram),
         swap: Some(swap),
         cpu,
