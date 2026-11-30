@@ -39,6 +39,9 @@ pub struct MemorySnapshot {
     pub zswap_pool: u64,
     /// RAM no cgroup is charged for: the remainder that makes the parts sum to `total`.
     pub kernel_and_drivers: u64,
+    /// The part of the apps' file cache in reclaimable kernel caches (slab: file names and
+    /// details).
+    pub kernel_caches: u64,
     /// `MemAvailable`, for the summary sentence.
     pub available: u64,
 }
@@ -106,9 +109,10 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
     }
 
     let mut apps: Vec<AppMemory> = Vec::new();
-    let mut app_zswap = 0;
+    let (mut app_zswap, mut kernel_caches) = (0, 0);
     let mut add = |apps: &mut Vec<AppMemory>, name: String, c: &Charge, groups: Vec<PathBuf>| {
         app_zswap += c.zswap;
+        kernel_caches += c.kernel_cache();
         let (ram, file_cache) = (c.ram(), c.file_cache());
         match apps.iter_mut().find(|a| a.name == name) {
             Some(app) => {
@@ -222,6 +226,7 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
         free,
         zswap_pool,
         kernel_and_drivers,
+        kernel_caches,
         available,
     })
 }
@@ -275,60 +280,22 @@ pub struct Totals {
     /// What the kernel frees on its own: page cache, `Active(file) + Inactive(file)`, and
     /// reclaimable slab, `SReclaimable`.
     pub file_cache: u64,
+    /// `SReclaimable`, part of `file_cache`.
+    pub kernel_caches: u64,
     pub zswap_pool: u64,
 }
 
 pub fn totals(proc_root: &Path) -> io::Result<Totals> {
     let meminfo = read_meminfo(proc_root)?;
     let kb = |key: &str| meminfo_bytes(&meminfo, key);
+    let kernel_caches = kb("SReclaimable").unwrap_or(0);
     Ok(Totals {
         total: kb("MemTotal")?,
         free: kb("MemFree")?,
-        file_cache: kb("Active(file)")? + kb("Inactive(file)")? + kb("SReclaimable").unwrap_or(0),
+        file_cache: kb("Active(file)")? + kb("Inactive(file)")? + kernel_caches,
+        kernel_caches,
         zswap_pool: kb("Zswap").unwrap_or(0),
     })
-}
-
-/// A RAM-backed folder (a tmpfs mount) and how much its files take.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RamFolder {
-    pub path: PathBuf,
-    pub used: u64,
-}
-
-/// The tmpfs mounts in `<proc_root>/mounts` holding any files, most used first. Their files are
-/// `shmem` in the groups that wrote them; the kernel can't drop them, only swap them out.
-pub fn ram_folders(proc_root: &Path) -> Vec<RamFolder> {
-    let mounts = fs::read_to_string(proc_root.join("mounts")).unwrap_or_default();
-    let mut folders: Vec<RamFolder> = Vec::new();
-    for line in mounts.lines() {
-        let mut fields = line.split(' ');
-        let (Some(_), Some(path), Some("tmpfs")) = (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        // Spaces and tabs in mount points are octal escapes.
-        let path = PathBuf::from(path.replace("\\040", " ").replace("\\011", "\t"));
-        if folders.iter().any(|f| f.path == path) {
-            continue;
-        }
-        if let Some(used) = used_space(&path).filter(|&u| u > 0) {
-            folders.push(RamFolder { path, used });
-        }
-    }
-    folders.sort_by(|a, b| b.used.cmp(&a.used).then_with(|| a.path.cmp(&b.path)));
-    folders
-}
-
-fn used_space(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid NUL-terminated path and a statvfs the call fills in.
-    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    Some((stat.f_blocks - stat.f_bfree) as u64 * stat.f_frsize as u64)
 }
 
 /// Share of the last 10 s some task waited for memory, 0–100: `some avg10` of
@@ -413,11 +380,16 @@ impl Charge {
     /// `file - shmem` (shmem is counted in `file` too) plus reclaimable slab: all of it the
     /// kernel frees on its own when it needs the room.
     fn file_cache(&self) -> u64 {
-        self.file.saturating_sub(self.shmem) + self.slab_reclaimable.min(self.kernel)
+        self.file.saturating_sub(self.shmem) + self.kernel_cache()
+    }
+
+    /// Reclaimable slab, which `kernel` includes.
+    fn kernel_cache(&self) -> u64 {
+        self.slab_reclaimable.min(self.kernel)
     }
 
     fn kernel_unreclaimable(&self) -> u64 {
-        self.kernel.saturating_sub(self.slab_reclaimable)
+        self.kernel - self.kernel_cache()
     }
 
     fn add(&mut self, o: &Charge) {

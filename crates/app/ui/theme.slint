@@ -56,6 +56,9 @@ export global Theme {
     out property <[color]> series-ink: self.picnic ? [#ffffff, #4A2F22, #4A2F22, #4A2F22, #4A2F22, #ffffff, #ffffff] : self.dark ? [#232629, #232629, #232629, #232629, #ffffff, #232629, #232629] : [#ffffff, #232629, #232629, #232629, #232629, #ffffff, #ffffff];
     out property <color> other: self.picnic ? #C9AD8E : self.dark ? #6b737b : #a7adb3;
     out property <color> other-ink: self.fg;
+    // Left by closed apps: solid, as it doesn't free itself.
+    out property <color> left: self.picnic ? #A07C8C : self.dark ? #8f84b4 : #7b6f9c;
+    out property <color> left-ink: self.picnic ? #FFF7E8 : self.dark ? #232629 : #ffffff;
     out property <color> zswap: self.picnic ? #8A6A55 : self.dark ? #959ea8 : #5d6670;
     out property <color> zswap-ink: self.dark ? #232629 : #ffffff;
     out property <color> cache: self.picnic ? #F3DFC4 : self.dark ? #2f3439 : #dfe1e4;
@@ -77,8 +80,8 @@ export global Theme {
 }
 
 // Bar segment kinds, in the RAM bar's order after the apps.
-// closed: memory still charged to groups whose processes exited, mostly cache.
-export enum SegmentKind { app, other, closed, zswap, cache, kernel, free }
+// closed: memory still charged to groups whose processes exited that the kernel can't free.
+export enum SegmentKind { app, other, closed, zswap, kernel, cache, free }
 
 export component Swatch inherits Rectangle {
     in property <SegmentKind> kind;
@@ -90,7 +93,7 @@ export component Swatch inherits Rectangle {
     background: SegmentFill.color(self.kind, self.series);
     border-width: self.kind == SegmentKind.free ? (Theme.picnic ? 2px : 1px) : 0;
     border-color: Theme.muted;
-    if root.kind == SegmentKind.cache || root.kind == SegmentKind.closed: Image {
+    if root.kind == SegmentKind.cache: Image {
         width: 100%;
         height: 100%;
         source: Art.hatch;
@@ -105,8 +108,11 @@ export global SegmentFill {
         if kind == SegmentKind.app {
             return Theme.series[series];
         }
-        if kind == SegmentKind.other || kind == SegmentKind.closed {
+        if kind == SegmentKind.other {
             return Theme.other;
+        }
+        if kind == SegmentKind.closed {
+            return Theme.left;
         }
         if kind == SegmentKind.zswap {
             return Theme.zswap;
@@ -123,8 +129,11 @@ export global SegmentFill {
         if kind == SegmentKind.app {
             return Theme.series-ink[series];
         }
-        if kind == SegmentKind.other || kind == SegmentKind.closed {
+        if kind == SegmentKind.other {
             return Theme.other-ink;
+        }
+        if kind == SegmentKind.closed {
+            return Theme.left-ink;
         }
         if kind == SegmentKind.zswap {
             return Theme.zswap-ink;

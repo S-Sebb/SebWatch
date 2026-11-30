@@ -306,6 +306,7 @@ pub fn snapshot() -> Snapshot {
         swap_total: b(32.0, G),
         zswap_pool,
         file_cache,
+        kernel_caches: b(380.0, M),
         // The remainder, as in docs/accounting.md.
         kernel: ram_total - apps_ram - closed.ram - zswap_pool - file_cache - free,
         free,
@@ -332,12 +333,12 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
-/// Three apps that exited, as in the approved mockup (`closed-light.png`).
+/// Three apps that exited, as in the approved mockups (`closed-light.png`, #100).
 fn closed() -> Closed {
     let exited: Vec<Exited> = [
-        ("Okular", 214.0, 12.0, 205.0),
-        ("Firefox", 151.0, 9.0, 148.0),
-        ("dnf makecache", 47.0, 0.0, 45.0),
+        ("Okular", 140.0, 12.0, 279.0),
+        ("Firefox", 98.0, 9.0, 201.0),
+        ("dnf makecache", 38.0, 0.0, 54.0),
     ]
     .into_iter()
     .map(|(name, ram, swap, cache)| Exited {
@@ -349,6 +350,8 @@ fn closed() -> Closed {
     .collect();
     Closed {
         ram: exited.iter().map(|e| e.ram).sum(),
+        shmem: b(96.0, M),
+        kernel: b(168.0, M),
         swap: exited.iter().map(|e| e.swap).sum(),
         file_cache: exited.iter().map(|e| e.file_cache).sum(),
         exited,

@@ -48,7 +48,7 @@ From the top:
    row) filters it by part of an app's name or group name, or a whole PID. Ctrl+F focuses it,
    Escape or its clear button empties it. While it filters, every app found shows (none folded
    into "N more apps") and a chip reads "Filtered: N of M apps · the bars show the whole system";
-   the bars and tiles don't change. "Closed apps (cache)" stays only when the search finds it
+   the bars and tiles don't change. "Left by closed apps" stays only when the search finds it
    or one of the apps it lists.
 5. Headline tiles for CPU, GPU, VRAM and disk to the left of the bars: the value large, its
    unit below (the GPU tile shows the Intel or AMD GPU and the NVIDIA one side by side, a

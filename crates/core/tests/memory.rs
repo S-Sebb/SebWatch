@@ -44,7 +44,14 @@ fn fixture_sums_exactly_to_mem_total() {
     assert_eq!(
         exited,
         [
-            ("user.slice/app.slice/app-gone-55.scope", 400, 200, 200, 700, 0),
+            (
+                "user.slice/app.slice/app-gone-55.scope",
+                400,
+                200,
+                200,
+                700,
+                0
+            ),
             ("user.slice", 0, 0, 0, 100, 0),
             ("user.slice/app.slice", 0, 0, 0, 3_000, 0),
         ]
@@ -65,6 +72,8 @@ fn fixture_sums_exactly_to_mem_total() {
     assert_eq!(m.available, 71_680);
     // Zswap is 2048 bytes; the apps hold 1200 of it in their RAM in use.
     assert_eq!(m.zswap_pool, 848);
+    // The exited scope's 300 and user.slice's own 100 of reclaimable slab.
+    assert_eq!(m.kernel_caches, 400);
     assert_eq!(m.kernel_and_drivers, 102_400 - 51_200 - 30_200 - 848);
     let apps_sum: u64 = m.apps.iter().map(|a| a.ram + a.file_cache).sum();
     assert_eq!(
