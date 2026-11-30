@@ -197,6 +197,8 @@ export component Card {
     in property <color> fill: Theme.view;
     in property <color> high: #ffffff;
     in property <color> low: #ECD0AE;
+    // SebChat's outline; a focused tile's is the accent colour.
+    in property <color> outline: Theme.outline;
     property <length> w: 3px;
 
     if Theme.picnic: Rectangle {
@@ -284,28 +286,28 @@ export component Card {
             y: 0;
             width: root.width - 2 * root.w;
             height: root.w;
-            background: Theme.outline;
+            background: root.outline;
         }
         Rectangle {
             x: root.w;
             y: root.height - root.w;
             width: root.width - 2 * root.w;
             height: root.w;
-            background: Theme.outline;
+            background: root.outline;
         }
         Rectangle {
             x: 0;
             y: root.w;
             width: root.w;
             height: root.height - 2 * root.w;
-            background: Theme.outline;
+            background: root.outline;
         }
         Rectangle {
             x: root.width - root.w;
             y: root.w;
             width: root.w;
             height: root.height - 2 * root.w;
-            background: Theme.outline;
+            background: root.outline;
         }
     }
     if !Theme.picnic: Rectangle {

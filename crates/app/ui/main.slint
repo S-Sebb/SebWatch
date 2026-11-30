@@ -151,8 +151,8 @@ component SectionTitle inherits Label {
     font-weight: Theme.title-weight;
     // SebChat's line cut to Breeze's (`Theme.title-line`); Breeze's left to its font. No
     // maximum, which would cap a taller row it sits in (the swap bar's, with its ⓘ button).
-    min-height: Theme.picnic ? Theme.title-line : 0;
     preferred-height: Theme.picnic ? Theme.title-line : ceil((self.font-metrics.ascent - self.font-metrics.descent) / 1px) * 1px;
+    min-height: self.preferred-height;
 }
 
 // A tooltip's box; its children are stacked. In a Tooltip, `inset` puts a clear margin around
@@ -783,6 +783,7 @@ component TileView inherits Card {
     // The NVIDIA GPU's colour beside the Intel or AMD one's accent.
     property <color> second: Theme.picnic ? #8a63d2 : Theme.muted;
     inset: Theme.picnic ? 3px : 0;
+    outline: self.focused ? Theme.accent : Theme.outline;
     // The graph runs to the frame's corners.
     clip-content: true;
     // AT-SPI (AccessKit 0.24) passes on no text values, so the values start the description.
@@ -862,7 +863,8 @@ component TileView inherits Card {
             y: -root.inset;
             width: parent.width + 2 * root.inset;
             height: parent.height + 2 * root.inset;
-            if root.focused: FocusRing {
+            // SebChat's ring is the frame's outline (`Card.outline`), drawn over the tile.
+            if root.focused && !Theme.picnic: FocusRing {
                 width: 100%;
                 height: 100%;
             }
@@ -2108,6 +2110,9 @@ component HeaderCell inherits Rectangle {
     // past the table's edge.
     in property <length> hidden-left;
     in property <length> hidden-right;
+    // How far the focus ring keeps in from each end, off SebChat's card outline.
+    in property <length> ring-left;
+    in property <length> ring-right;
     callback clicked();
     // Only the part in view: screen readers find a header under the pointer by its bounds,
     // which no clip cuts (#82). What it draws stays where it was.
@@ -2158,8 +2163,8 @@ component HeaderCell inherits Rectangle {
             }
         }
         if root.focused: FocusRing {
-            x: -root.hidden-left;
-            width: root.width;
+            x: -root.hidden-left + root.ring-left;
+            width: root.width - root.ring-left - root.ring-right;
             height: 100%;
         }
         // The focused header's tooltip is already open.
@@ -2402,9 +2407,10 @@ component RowView inherits Rectangle {
         accessible-role: none;
     }
 
+    // Off SebChat's card outline, which is drawn over the rows.
     if root.focused: FocusRing {
-        x: root.pin;
-        width: root.visible-width;
+        x: root.pin + (Theme.picnic ? 3px : 0);
+        width: root.visible-width - 2 * (self.x - root.pin);
         height: 100%;
     }
 
@@ -2918,6 +2924,7 @@ component Table {
                     title: "Name";
                     about: Columns.name-about;
                     index: 0;
+                    ring-left: Theme.picnic ? 3px : 0;
                     focused: header.has-focus && root.column == 0;
                 }
                 // The figures' headers, cut off at the name column rather than drawn under it:
@@ -2940,6 +2947,8 @@ component Table {
                             index: i + 1;
                             hidden-left: max(0, -parent.x - self.x);
                             hidden-right: max(0, parent.x + self.x + self.width - figures.width);
+                            // Ends at or past the card's edge: in from its outline.
+                            ring-right: Theme.picnic ? max(0, parent.x + self.x + self.width - figures.width + 3px) : 0;
                             sorted: i == root.sort-column;
                             ascending: root.sort-ascending;
                             focused: header.has-focus && root.column == i + 1;
