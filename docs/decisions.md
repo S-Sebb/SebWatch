@@ -80,3 +80,7 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   2026-11-26 and 2026-11-30.
   Unlike the mockup, the status words ("0.3.0 is out", "Update failed") are in the text colour:
   the accent and red were too faint for text; the accent stays on the dots (review of #106).
+- **Menu actions are buttons:** the ☰ menu's actions (Version's, and #70's Network ones) are
+  full-width push buttons stacked under their section's status line, the next action framed in
+  the accent with a dot; plain menu rows didn't look clickable (variant B of
+  scratch/97/buttons). Check for updates stays while an update is out. Seb, 2026-11-30.

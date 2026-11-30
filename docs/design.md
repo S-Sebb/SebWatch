@@ -138,6 +138,8 @@ restarts; a copy from `scripts/install` or a build offers the release page inste
 whose SHA-256 doesn't match the release's `SHA256SUMS` is refused and nothing changes. Patch
 notes open in a dialog with a tab for the new version and one for the running one, from their
 GitHub release bodies. Downloads go through `curl`, so SebWatch carries no TLS library.
+The menu's actions are full-width buttons (`MenuAction`, the push buttons' face), the one to
+take next framed in the accent with a dot; the Network section (#70) uses the same.
 
 ## Footprint
 

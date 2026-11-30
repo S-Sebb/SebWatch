@@ -976,6 +976,82 @@ enum VersionAction { update, notes, check, auto }
 
 // The settings menu: the theme, then the version. Enter, Space or Down opens it; in it, the
 // arrows move, Enter or Space picks and Escape closes.
+// A push button's face: Breeze's frame, or SebChat's cream in a brown outline with a shadow.
+// `on` (pressed in, or the action to take next) and hover frame it in the accent.
+component ButtonFace inherits Rectangle {
+    in property <bool> hover;
+    in property <bool> on;
+    in property <bool> danger;
+    if Theme.picnic: Rectangle {
+        x: 2px;
+        y: 2px;
+        background: #5B331C30;
+    }
+    Rectangle {
+        background: root.danger ? Theme.negative : root.on ? Theme.selection : root.hover ? Theme.hover : Theme.button;
+        border-width: Theme.picnic ? 2px : 1px;
+        border-radius: Theme.picnic ? 0 : 3px;
+        border-color: root.danger ? (Theme.picnic ? Theme.outline : Theme.negative) : root.on || root.hover ? Theme.accent : Theme.button-line;
+    }
+}
+
+// A full-width button in the ☰ menu (Seb's pick, #97): the Version section's actions, and the
+// Network section's (#70). The action to take next (`primary`) is framed in the accent, with a
+// dot as on the menu button. The menu's keyboard handling moves `focused`; the button never
+// takes focus itself.
+component MenuAction inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <bool> focused;
+    callback clicked();
+    height: Theme.picnic ? 26px : 24px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+    ButtonFace {
+        hover: root.enabled && touch.has-hover;
+        on: root.primary && root.enabled;
+        opacity: root.enabled ? 1 : 0.55;
+    }
+    HorizontalLayout {
+        alignment: center;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        if root.primary && root.enabled: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: Theme.picnic ? 7px : 8px;
+                height: self.width;
+                border-radius: Theme.picnic ? 0 : self.width / 2;
+                background: Theme.accent;
+            }
+        }
+        Label {
+            text: root.text;
+            overflow: elide;
+            color: root.enabled ? Theme.fg : Theme.muted;
+            font-weight: Theme.picnic ? 800 : Theme.weight;
+        }
+    }
+    if root.focused: FocusRing {
+        width: 100%;
+        height: 100%;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 component MenuButton {
     property <[{choice: ThemeChoice, name: string, note: string}]> choices: [
         { choice: ThemeChoice.system, name: "System", note: "(follows the desktop)" },
@@ -1333,40 +1409,18 @@ component MenuButton {
                         box.key(event)
                     }
                     VerticalLayout {
-                        for a[i] in root.actions: Rectangle {
-                            height: 26px;
-                            border-radius: Theme.picnic ? 0 : 3px;
-                            background: a.enabled && act.has-hover ? Theme.hover : transparent;
-                            accessible-role: button;
-                            accessible-label: a.label;
-                            accessible-enabled: a.enabled;
-                            accessible-item-index: i;
-                            accessible-action-default => {
-                                if a.enabled {
-                                    root.act(a.action);
-                                }
-                            }
-                            // The update's mark, as on the menu button.
-                            if a.strong && a.enabled: Rectangle {
-                                x: 10px;
-                                width: Theme.picnic ? 7px : 8px;
-                                height: self.width;
-                                border-radius: Theme.picnic ? 0 : self.width / 2;
-                                background: Theme.accent;
-                            }
-                            Label {
-                                x: 26px;
+                        VerticalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 2px;
+                            padding-bottom: 6px;
+                            spacing: 4px;
+                            for a[i] in root.actions: MenuAction {
                                 text: a.label;
-                                color: a.enabled ? Theme.fg : Theme.muted;
-                                opacity: a.enabled ? 1 : 0.7;
-                                font-weight: a.strong && a.enabled ? (Theme.picnic ? 800 : 700) : Theme.weight;
-                            }
-                            if i + root.choices.length == root.current && root.keyboard: FocusRing {
-                                width: 100%;
-                                height: 100%;
-                            }
-                            act := TouchArea {
                                 enabled: a.enabled;
+                                primary: a.strong;
+                                focused: i + root.choices.length == root.current && root.keyboard;
+                                accessible-item-index: i;
                                 clicked => {
                                     root.keyboard = false;
                                     root.act(a.action);
@@ -1532,16 +1586,10 @@ component PushButton {
         area.take-focus();
     }
 
-    if Theme.picnic: Rectangle {
-        x: 2px;
-        y: 2px;
-        background: #5B331C30;
-    }
-    Rectangle {
-        background: root.danger ? Theme.negative : root.on ? Theme.selection : area.has-hover ? Theme.hover : Theme.button;
-        border-width: Theme.picnic ? 2px : 1px;
-        border-radius: Theme.picnic ? 0 : 3px;
-        border-color: root.danger ? (Theme.picnic ? Theme.outline : Theme.negative) : root.on || area.has-hover ? Theme.accent : Theme.button-line;
+    ButtonFace {
+        hover: area.has-hover;
+        on: root.on;
+        danger: root.danger;
     }
     HorizontalLayout {
         padding-left: 10px;
