@@ -976,6 +976,14 @@ enum VersionAction { update, notes, check, auto }
 
 // The settings menu: the theme, then the version. Enter, Space or Down opens it; in it, the
 // arrows move, Enter or Space picks and Escape closes.
+// The update's mark: on the menu button, and on the buttons that install it.
+component UpdateDot inherits Rectangle {
+    width: Theme.picnic ? 7px : 8px;
+    height: self.width;
+    border-radius: Theme.picnic ? 0 : self.width / 2;
+    background: Theme.accent;
+}
+
 // A push button's face: Breeze's frame, or SebChat's cream in a brown outline with a shadow.
 // `on` (pressed in, or the action to take next) and hover frame it in the accent.
 component ButtonFace inherits Rectangle {
@@ -1026,12 +1034,7 @@ component MenuAction inherits Rectangle {
         spacing: 6px;
         if root.primary && root.enabled: VerticalLayout {
             alignment: center;
-            Rectangle {
-                width: Theme.picnic ? 7px : 8px;
-                height: self.width;
-                border-radius: Theme.picnic ? 0 : self.width / 2;
-                background: Theme.accent;
-            }
+            UpdateDot { }
         }
         Label {
             text: root.text;
@@ -1073,14 +1076,15 @@ component MenuButton {
     property <bool> updating: Updates.state == UpdateState.updating;
     property <bool> can-check: !self.updating && Updates.state != UpdateState.checking;
     property <string> update-label: Updates.state == UpdateState.failed ? "Try again" : Updates.from-source ? "Open the release page ↗" : "Update to " + Updates.latest;
-    // The Version section's items; the switch comes after them.
+    // The Version section's items, Check for updates last in both lists so a check that finds an
+    // update never puts another button where it was; the switch comes after them.
     property <[{action: VersionAction, label: string, enabled: bool, strong: bool}]> actions: self.offered ? [
         { action: VersionAction.update, label: self.update-label, enabled: !self.updating, strong: true },
         { action: VersionAction.notes, label: "Patch notes", enabled: true, strong: false },
         { action: VersionAction.check, label: "Check for updates", enabled: self.can-check, strong: false },
     ] : [
-        { action: VersionAction.check, label: "Check for updates", enabled: self.can-check, strong: false },
         { action: VersionAction.notes, label: "Patch notes", enabled: true, strong: false },
+        { action: VersionAction.check, label: "Check for updates", enabled: self.can-check, strong: false },
     ];
     callback chosen(ThemeChoice);
     // The item the keyboard is on: a theme, then a version item.
@@ -1183,13 +1187,9 @@ component MenuButton {
     }
     // An update is out.
     // Inside SebChat's button frame.
-    if root.has-update: Rectangle {
+    if root.has-update: UpdateDot {
         x: root.width - self.width - (Theme.picnic ? 5px : 2px);
         y: Theme.picnic ? 5px : 2px;
-        width: Theme.picnic ? 7px : 8px;
-        height: self.width;
-        border-radius: Theme.picnic ? 0 : self.width / 2;
-        background: Theme.accent;
     }
     if area.has-focus && root.keyboard: FocusRing {
         width: 100%;
@@ -1564,6 +1564,8 @@ component PushButton {
     in property <Glyph> glyph;
     // Pressed in: Resume while the window is paused.
     in property <bool> on;
+    // Installs the update: pressed-in look with the update's dot.
+    in property <bool> update;
     in property <bool> danger;
     // The tooltip: a first line, then muted lines; none when empty.
     in property <string> tip;
@@ -1588,13 +1590,17 @@ component PushButton {
 
     ButtonFace {
         hover: area.has-hover;
-        on: root.on;
+        on: root.on || root.update;
         danger: root.danger;
     }
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
         spacing: 6px;
+        if root.update: VerticalLayout {
+            alignment: center;
+            UpdateDot { }
+        }
         if root.glyph != Glyph.none: VerticalLayout {
             alignment: center;
             GlyphIcon {
@@ -1839,7 +1845,7 @@ component PatchNotes inherits Rectangle {
                 }
                 if Updates.latest != "" && !Updates.from-source && Updates.state != UpdateState.updating: PushButton {
                     text: "Update to " + Updates.latest;
-                    on: true;
+                    update: true;
                     clicked => {
                         Updates.notes-open = false;
                         Updates.update();
