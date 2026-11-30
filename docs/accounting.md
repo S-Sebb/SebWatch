@@ -59,7 +59,8 @@ parent's group, so a build an agent starts is charged to that agent.
 | File cache | `file - shmem + slab_reclaimable`: page cache and the kernel's caches of file names and details (dentries, inodes), both freed on demand, shown apart |
 | Swapped out | `memory.swap.current` |
 
-`slab_reclaimable` is part of `kernel` (capped at it, as the two are counted apart). The kernel
+`slab_reclaimable` is part of `kernel` (capped at it as each group is read, as the two are counted
+apart, so a group and its parent use the same value). The kernel
 drops it under pressure like page cache, and closing the app doesn't free it either, so it is
 file cache for every app, not only closed ones. Linux 5.15's `memory.stat` has no `kernel`
 total: RAM in use then has no kernel memory (it stays in Kernel, drivers and unattributed), and
@@ -92,13 +93,14 @@ split rather than counted twice.
 
 ## System rows (`/proc/meminfo`, kB)
 
-Apps plus Free, Zswap pool and Kernel, drivers and unattributed sum exactly to `MemTotal`; swap is outside RAM.
+Apps plus Free, Zswap pool, system kernel caches and Kernel, drivers and unattributed sum exactly to `MemTotal`; swap is outside RAM.
 
 | Row | Value |
 |---|---|
 | Free | `MemFree` |
 | Zswap pool | `Zswap` minus every app's `zswap`: only the part of the compressed pool no app accounts for (each app's share is already in its RAM in use; `Zswapped` is how much the pool holds) |
-| Kernel, drivers and unattributed | `MemTotal - MemFree - Zswap pool - sum(apps' RAM in use + file cache)` (Left by closed apps included): memory no cgroup is charged for (boot allocations, root page cache, GPU driver memory), and whatever the per-cgroup counters miss |
+| System kernel caches | `SReclaimable` minus every app's `slab_reclaimable`, at most the remainder below: reclaimable slab no cgroup is charged for, shown in File cache |
+| Kernel, drivers and unattributed | `MemTotal - MemFree - Zswap pool - sum(apps' RAM in use + file cache) - system kernel caches` (Left by closed apps included): memory no cgroup is charged for (boot allocations, root page cache, GPU driver memory), and whatever the per-cgroup counters miss |
 | Available | `MemAvailable` |
 | Pressure | `/proc/pressure/memory`, `some avg10` (the swap popup's first line) |
 
@@ -215,16 +217,18 @@ its PID. Only the user's own processes; SebWatch has no root.
 - **RAM bar**: what is in use, then what the kernel frees on its own, then Free: the five
   biggest apps in their own colours, Other apps (the rest's RAM in use), Left by closed apps
   (its RAM in use; solid, its own colour), Zswap pool, Kernel, drivers and unattributed, File
-  cache (every app's file cache, hatched) and Free; the shares add up to `MemTotal`. File
-  cache's popup adds how much of it is kernel caches of file names and details (the summed
-  `slab_reclaimable`, or `SReclaimable` on a system that can't split by app).
+  cache (every app's file cache plus the system kernel caches, hatched) and Free; the shares
+  add up to `MemTotal`. File cache's popup adds how much of it is kernel caches of file names
+  and details (the apps' `slab_reclaimable` plus the system kernel caches, or `SReclaimable` on
+  a system that can't split by app).
 - **Left by closed apps** is not an app: it is never among a bar's named apps or Other apps,
   and its row is the table's last, whatever the sort. Its popup says it doesn't free itself
-  when memory runs low and splits it into files in RAM-backed folders (`shmem`), kernel memory
-  (unreclaimable), compressed in zswap and in use by running programs (the rest), as a grid
-  of sizes, each with what frees it ("freed by deleting them", "freed by the kernel in time",
-  "freed with the pages it holds", "freed when they close") and left out at zero; its file
-  cache counts in File cache, which the popup's last line says. Expanded, it lists the exited
+  when memory runs low and splits it into RAM-backed files and shared memory (`shmem`: tmpfs
+  files, memfd and SysV shared memory), kernel memory (unreclaimable), compressed in zswap and
+  in use by running programs (the rest), as a grid of sizes, each with what frees it under a
+  "freed by" heading ("deleting it, or closing its program", "the kernel, in time", "freeing
+  the pages it holds", "closing them") and left out at zero; its file cache counts in File cache,
+  which the popup's last line says ("plus N counted in File cache"). Expanded, it lists the exited
   groups it holds, each with its RAM, swap and file cache. Its swap, when
   it has some, is its own segment in the swap bar too.
 - **Swap bar**: the five biggest apps by swap, Other apps, and free swap (`SwapTotal` minus every

@@ -323,7 +323,7 @@ impl Reader {
             ram_total: mem.total,
             swap_total: swap().0,
             zswap_pool: mem.zswap_pool,
-            file_cache: mem.apps.iter().map(|a| a.file_cache).sum(),
+            file_cache: mem.apps.iter().map(|a| a.file_cache).sum::<u64>() + mem.system_caches,
             kernel_caches: mem.kernel_caches,
             kernel: mem.kernel_and_drivers,
             free: mem.free,

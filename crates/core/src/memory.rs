@@ -4,7 +4,7 @@
 //! [`read`] returns a [`MemorySnapshot`] whose parts add up to [`MemorySnapshot::total`]:
 //!
 //! ```text
-//! total = Σ apps (ram + file_cache) + free + zswap_pool + kernel_and_drivers
+//! total = Σ apps (ram + file_cache) + system_caches + free + zswap_pool + kernel_and_drivers
 //! ```
 //!
 //! Swap is not RAM, so [`AppMemory::swap`] sits outside that sum. All sizes are bytes.
@@ -41,8 +41,10 @@ pub struct MemorySnapshot {
     pub zswap_pool: u64,
     /// RAM no cgroup is charged for: the remainder that makes the parts sum to `total`.
     pub kernel_and_drivers: u64,
-    /// The part of the apps' file cache in reclaimable kernel caches (slab: file names and
-    /// details).
+    /// Reclaimable kernel caches (slab: file names and details) no cgroup is charged for:
+    /// `SReclaimable` minus the apps', file cache too.
+    pub system_caches: u64,
+    /// Every reclaimable kernel cache counted as file cache: the apps' and `system_caches`.
     pub kernel_caches: u64,
     /// `MemAvailable`, for the summary sentence.
     pub available: u64,
@@ -89,11 +91,12 @@ pub struct Exited {
 pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> {
     let meminfo = read_meminfo(proc_root)?;
     let kb = |key: &str| meminfo_bytes(&meminfo, key);
-    let (total, free, available, zswap) = (
+    let (total, free, available, zswap, slab_reclaimable) = (
         kb("MemTotal")?,
         kb("MemFree")?,
         kb("MemAvailable")?,
         kb("Zswap").unwrap_or(0),
+        kb("SReclaimable").unwrap_or(0),
     );
 
     // Memory is charged to the nearest group with the memory controller, which may be an
@@ -116,7 +119,7 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
     let (mut app_zswap, mut kernel_caches) = (0, 0);
     let mut add = |apps: &mut Vec<AppMemory>, name: String, c: &Charge, groups: Vec<PathBuf>| {
         app_zswap += c.zswap;
-        kernel_caches += c.kernel_cache();
+        kernel_caches += c.slab_reclaimable;
         let (ram, file_cache) = (c.ram(), c.file_cache());
         match apps.iter_mut().find(|a| a.name == name) {
             Some(app) => {
@@ -223,7 +226,12 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
     // Saturating: the remainders can't be negative in the kernel's books, but the pool size
     // and the per-cgroup charges are counted separately and can disagree by a few pages.
     let zswap_pool = zswap.saturating_sub(app_zswap);
-    let kernel_and_drivers = total.saturating_sub(free + charged + zswap_pool);
+    let unattributed = total.saturating_sub(free + charged + zswap_pool);
+    // The kernel frees these on its own too, wherever they are charged.
+    let system_caches = slab_reclaimable
+        .saturating_sub(kernel_caches)
+        .min(unattributed);
+    let kernel_and_drivers = unattributed - system_caches;
 
     Ok(MemorySnapshot {
         total,
@@ -231,7 +239,8 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
         free,
         zswap_pool,
         kernel_and_drivers,
-        kernel_caches,
+        system_caches,
+        kernel_caches: kernel_caches + system_caches,
         available,
     })
 }
@@ -345,9 +354,8 @@ struct Charge {
     anon: u64,
     file: u64,
     kernel: u64,
-    /// `memory.stat` has `kernel` (Linux 5.18 on; 5.15 lists only some of its parts).
-    has_kernel: bool,
-    /// Part of `kernel`: dentry and inode caches, which the kernel drops under pressure.
+    /// Part of `kernel` (capped at it, as the two are counted apart): dentry and inode caches,
+    /// which the kernel drops under pressure.
     slab_reclaimable: u64,
     shmem: u64,
     zswap: u64,
@@ -363,6 +371,14 @@ impl Charge {
                 .and_then(|v| v.parse::<u64>().ok())
         };
         let get = |key: &str| field(key).unwrap_or(0);
+        let kernel = get("kernel");
+        // Capped here, so what a group shows and what its parent subtracts for it agree. Linux
+        // 5.15 has no kernel total (only some of its parts): its slab is not capped, and none
+        // of its kernel memory is charged (it stays in Kernel, drivers and unattributed).
+        let slab_reclaimable = match field("kernel") {
+            Some(_) => get("slab_reclaimable").min(kernel),
+            None => get("slab_reclaimable"),
+        };
         // Absent when the kernel has no swap accounting: nothing of the group is in swap then.
         let swap = fs::read_to_string(dir.join("memory.swap.current"))
             .ok()
@@ -371,9 +387,8 @@ impl Charge {
         Some(Charge {
             anon: get("anon"),
             file: get("file"),
-            kernel: get("kernel"),
-            has_kernel: field("kernel").is_some(),
-            slab_reclaimable: get("slab_reclaimable"),
+            kernel,
+            slab_reclaimable,
             shmem: get("shmem"),
             zswap: get("zswap"),
             swap,
@@ -388,29 +403,17 @@ impl Charge {
     /// `file - shmem` (shmem is counted in `file` too) plus reclaimable slab: all of it the
     /// kernel frees on its own when it needs the room.
     fn file_cache(&self) -> u64 {
-        self.file.saturating_sub(self.shmem) + self.kernel_cache()
+        self.file.saturating_sub(self.shmem) + self.slab_reclaimable
     }
 
-    /// Reclaimable slab, which `kernel` includes (capped at it, as they are counted apart).
-    fn kernel_cache(&self) -> u64 {
-        if self.has_kernel {
-            self.slab_reclaimable.min(self.kernel)
-        } else {
-            self.slab_reclaimable
-        }
-    }
-
-    /// Without a `kernel` total, no kernel memory is charged to the group (it stays in Kernel,
-    /// drivers and unattributed).
     fn kernel_unreclaimable(&self) -> u64 {
-        self.kernel.saturating_sub(self.kernel_cache())
+        self.kernel.saturating_sub(self.slab_reclaimable)
     }
 
     fn add(&mut self, o: &Charge) {
         self.anon += o.anon;
         self.file += o.file;
         self.kernel += o.kernel;
-        self.has_kernel |= o.has_kernel;
         self.slab_reclaimable += o.slab_reclaimable;
         self.shmem += o.shmem;
         self.zswap += o.zswap;
@@ -423,7 +426,6 @@ impl Charge {
             anon: self.anon.saturating_sub(o.anon),
             file: self.file.saturating_sub(o.file),
             kernel: self.kernel.saturating_sub(o.kernel),
-            has_kernel: self.has_kernel,
             slab_reclaimable: self.slab_reclaimable.saturating_sub(o.slab_reclaimable),
             shmem: self.shmem.saturating_sub(o.shmem),
             zswap: self.zswap.saturating_sub(o.zswap),

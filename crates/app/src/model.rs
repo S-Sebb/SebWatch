@@ -133,7 +133,7 @@ pub struct Closed {
     /// What the kernel can't free on its own: `shmem`, `kernel`, `zswap` and the memory of
     /// running programs still charged to these groups.
     pub ram: u64,
-    /// Files in RAM-backed folders and shared memory.
+    /// RAM-backed files (tmpfs) and shared memory.
     pub shmem: u64,
     /// Kernel memory that can't be reclaimed.
     pub kernel: u64,
@@ -1135,8 +1135,8 @@ fn describe(segment: &Segment) -> SharedString {
     for note in slint::Model::iter(&segment.notes) {
         text = format!("{text}; {note}");
     }
-    for p in slint::Model::iter(&segment.parts) {
-        text = format!("{text}; {}: {}, {}", p.label, p.size, p.hint);
+    for p in slint::Model::iter(&segment.parts).filter(|p| !p.label.is_empty()) {
+        text = format!("{text}; {}: {}, freed by {}", p.label, p.size, p.hint);
     }
     for note in slint::Model::iter(&segment.after) {
         text = format!("{text}; {note}");
@@ -1221,44 +1221,39 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     let in_use = c.ram.saturating_sub(c.shmem + c.kernel + c.zswap);
     let parts = [
         (
-            "Files in RAM-backed folders",
+            "RAM-backed files and shared memory",
             c.shmem,
-            "freed by deleting them",
+            "deleting it, or closing its program",
         ),
-        ("Kernel memory", c.kernel, "freed by the kernel in time"),
-        (
-            "Compressed in zswap",
-            c.zswap,
-            "freed with the pages it holds",
-        ),
-        (
-            "In use by running programs",
-            in_use,
-            "freed when they close",
-        ),
+        ("Kernel memory", c.kernel, "the kernel, in time"),
+        ("Compressed in zswap", c.zswap, "freeing the pages it holds"),
+        ("In use by running programs", in_use, "closing them"),
     ];
     // Its cache stays in File cache, as every app's does.
-    let after = (c.file_cache > 0).then(|| {
-        format!(
-            "Their {} of file cache is in File cache.",
-            bytes(c.file_cache)
-        )
-    });
-    let note = "Doesn't free itself when memory runs low.";
+    let after =
+        (c.file_cache > 0).then(|| format!("plus {} counted in File cache", bytes(c.file_cache)));
+    let note = "doesn't free itself when memory runs low";
     segments.extend(
         closed_segment(c, c.ram, total, "in RAM", Some(note)).map(|segment| Segment {
             parts: ModelRc::from(Rc::new(VecModel::from(
-                parts
-                    .iter()
-                    .filter(|(_, size, _)| *size > 0)
-                    .map(|&(label, size, hint)| SegmentPart {
-                        label: label.into(),
-                        size: bytes(size).into(),
-                        hint: hint.into(),
-                    })
-                    .collect::<Vec<_>>(),
+                // The hints' heading first.
+                std::iter::once(SegmentPart {
+                    hint: "freed by".into(),
+                    ..Default::default()
+                })
+                .chain(
+                    parts
+                        .iter()
+                        .filter(|(_, size, _)| *size > 0)
+                        .map(|&(label, size, hint)| SegmentPart {
+                            label: label.into(),
+                            size: bytes(size).into(),
+                            hint: hint.into(),
+                        }),
+                )
+                .collect::<Vec<_>>(),
             ))),
-            after: strings(&Vec::from_iter(after)),
+            after: strings(after.as_slice()),
             ..segment
         }),
     );
@@ -2330,11 +2325,11 @@ mod tests {
         assert_eq!(
             closed.description,
             "276 MB in RAM, 2% of 15.3 GB; still charged to 3 apps that have exited; \
-             Doesn't free itself when memory runs low.; \
-             Files in RAM-backed folders: 96 MB, freed by deleting them; \
-             Kernel memory: 168 MB, freed by the kernel in time; \
-             In use by running programs: 12 MB, freed when they close; \
-             Their 534 MB of file cache is in File cache."
+             doesn't free itself when memory runs low; \
+             RAM-backed files and shared memory: 96 MB, freed by deleting it, or closing its program; \
+             Kernel memory: 168 MB, freed by the kernel, in time; \
+             In use by running programs: 12 MB, freed by closing them; \
+             plus 534 MB counted in File cache"
         );
         // The apps' and closed apps' kernel caches moved into File cache; Kernel is as it was.
         let sizes = |i: usize| {

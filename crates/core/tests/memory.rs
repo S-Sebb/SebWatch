@@ -89,31 +89,29 @@ fn fixture_sums_exactly_to_mem_total() {
 #[test]
 fn reclaimable_slab_is_file_cache_without_a_kernel_total() {
     // Linux 5.15's memory.stat lists slab_reclaimable but no kernel total.
-    let root = std::env::temp_dir().join(format!("sebwatch-515-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let scope = root.join("cgroup/user.slice/app-old-1.scope");
-    std::fs::create_dir_all(&scope).unwrap();
-    std::fs::create_dir_all(root.join("proc")).unwrap();
-    std::fs::write(root.join("cgroup/cgroup.procs"), "").unwrap();
-    std::fs::write(root.join("cgroup/user.slice/cgroup.procs"), "").unwrap();
-    std::fs::write(scope.join("cgroup.procs"), "42\n").unwrap();
-    std::fs::write(
-        scope.join("memory.stat"),
-        "anon 4096\nfile 8192\nkernel_stack 1024\nslab_reclaimable 2048\nslab_unreclaimable 512\nshmem 1024\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("proc/meminfo"),
-        "MemTotal: 100 kB\nMemFree: 10 kB\nMemAvailable: 50 kB\n",
-    )
-    .unwrap();
-    let m = read(&root.join("cgroup"), &root.join("proc")).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory-5.15");
+    let m = read(&fixtures.join("cgroup"), &fixtures.join("proc")).unwrap();
     // RAM in use as before (anon + shmem: no kernel total to count); file cache gains the
     // reclaimable slab.
     let app = &m.apps[0];
     assert_eq!((app.ram, app.file_cache), (5_120, 7_168 + 2_048));
     assert_eq!(m.kernel_caches, 2_048);
-    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn reclaimable_slab_is_capped_per_group_and_the_rest_is_file_cache_too() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory-slab");
+    let m = read(&fixtures.join("cgroup"), &fixtures.join("proc")).unwrap();
+    // The scope reports more reclaimable slab (150 KiB) than kernel memory (100 KiB): capped at
+    // 100 KiB both where it shows and where its exited slice subtracts it, so the slice's own
+    // share is 200 KiB of kernel, 100 KiB of it reclaimable.
+    let app = &m.apps[0];
+    assert_eq!((app.ram, app.file_cache), (100 * 1024, 200 * 1024));
+    // SReclaimable is 1200 KiB, 200 KiB of it charged to the app: the other 1000 KiB is file
+    // cache too, not kernel.
+    assert_eq!(m.system_caches, 1000 * 1024);
+    assert_eq!(m.kernel_caches, 1200 * 1024);
+    assert_eq!(m.kernel_and_drivers, (10_000 - 1_000 - 300 - 1_000) * 1024);
 }
 
 #[test]
