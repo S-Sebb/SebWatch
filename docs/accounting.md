@@ -174,8 +174,10 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
   processes, then made anew) counts as zero.
 - **Without the helper** (not installed, or its programs failed to load): the Download and
   Upload columns are hidden. Where the helper sits beside the app (the AppImage, `scripts/install`)
-  a chip by the search field offers **Enable…**, which asks for the admin password (`pkexec`) and
-  runs `sebwatch-net --install`.
+  the ☰ menu's Network section offers **Enable…**, which asks for the admin password (`pkexec`)
+  and runs `sebwatch-net --install`; it offers **Update to <version>** the same way when the
+  helper answering is older than the app (the version in its answer's header). The section shows
+  "Enabling…" until the new helper answers, or says it doesn't after 10 s.
 
 ## GPU
 
