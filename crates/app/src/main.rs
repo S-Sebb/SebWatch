@@ -399,7 +399,7 @@ fn scan(window: &MainWindow, ask: disk::Ask) {
 /// Runs a scan; when it ends, the next one waiting. A scan that ended, failed or cancelled,
 /// isn't tried again until asked.
 fn launch(window: &MainWindow, job: disk::Job) {
-    let path_of_failed = job.path.clone();
+    let (path_of_failed, id) = (job.path.clone(), job.id);
     let weak = window.as_weak();
     SCAN_TICKS.with(|ticks| {
         ticks.start(
@@ -412,10 +412,10 @@ fn launch(window: &MainWindow, job: disk::Job) {
             },
         )
     });
-    let ended = |window: &MainWindow, path, ended| {
+    let ended = |window: &MainWindow, path, id, ended| {
         SCAN_TICKS.with(|ticks| ticks.stop());
         let next = DISK.with_borrow_mut(|d| {
-            d.finished(path, ended);
+            d.finished(path, id, ended);
             d.next(SystemTime::now())
         });
         match next {
@@ -432,7 +432,8 @@ fn launch(window: &MainWindow, job: disk::Job) {
             let path = job.path.clone();
             move || {
                 let result = disk::run(&job);
-                let _ = weak.upgrade_in_event_loop(move |window| ended(&window, path, result));
+                let id = job.id;
+                let _ = weak.upgrade_in_event_loop(move |window| ended(&window, path, id, result));
             }
         });
     match spawned {
@@ -440,6 +441,7 @@ fn launch(window: &MainWindow, job: disk::Job) {
         Err(error) => ended(
             window,
             path_of_failed,
+            id,
             disk::Ended::Failed(format!("Can't start the scan: {error}.")),
         ),
     }

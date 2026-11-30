@@ -537,17 +537,16 @@ impl Disk {
     }
 
     /// How `path`'s last scan stopped, if it did on the filesystem mounted there now.
+    /// Always of the filesystem there now: outcomes are kept only for one mounted, and
+    /// `set_drives` drops them once it isn't.
     fn stopped_of(&self, path: &Path) -> Option<&Option<String>> {
-        let mounted = self.drives.iter().find(|d| d.path == path)?;
-        let (id, why) = self.stopped.get(path)?;
-        (*id == mounted.id).then_some(why)
+        self.stopped.get(path).map(|(_, why)| why)
     }
 
-    /// `path`'s last scan was cancelled (None) or failed (why), on the filesystem there now.
-    fn stop(&mut self, path: PathBuf, why: Option<String>) {
-        if let Some(mounted) = self.drives.iter().find(|d| d.path == path) {
-            self.stopped.insert(path, (mounted.id, why));
-        }
+    /// `path`'s last scan, of the filesystem `id` mounted there, was cancelled (None) or failed
+    /// (why).
+    fn stop(&mut self, path: PathBuf, id: u64, why: Option<String>) {
+        self.stopped.insert(path, (id, why));
     }
 
     /// `path`'s scan, if it is of the filesystem mounted there now.
@@ -581,29 +580,27 @@ impl Disk {
             _ => {
                 let before = self.queued.len();
                 self.queued.retain(|(p, _)| *p != chosen);
-                if self.queued.len() < before {
-                    self.stop(chosen, None);
+                if let Some(id) = self.drives.iter().find(|d| d.path == chosen).map(|d| d.id)
+                    && self.queued.len() < before
+                {
+                    self.stop(chosen, id, None);
                 }
             }
         }
     }
 
     /// A scan of `path` ended.
-    pub fn finished(&mut self, path: PathBuf, ended: Ended) {
+    pub fn finished(&mut self, path: PathBuf, id: u64, ended: Ended) {
         self.scanning = None;
-        let mounted = self.drives.iter().find(|d| d.path == path).map(|d| d.id);
+        // Another drive mounted there meanwhile starts afresh: neither the scan nor how it
+        // ended is its.
+        if !self.drives.iter().any(|d| d.path == path && d.id == id) {
+            return;
+        }
         match ended {
-            // The drive there now isn't the one scanned.
-            Ended::Done(scan) if mounted.is_some_and(|id| id != scan.id) => {
-                self.stop(path, Some(CHANGED.into()));
-            }
             Ended::Done(scan) => self.add(path, scan),
-            Ended::Cancelled => {
-                self.stop(path, None);
-            }
-            Ended::Failed(error) => {
-                self.stop(path, Some(error));
-            }
+            Ended::Cancelled => self.stop(path, id, None),
+            Ended::Failed(error) => self.stop(path, id, Some(error)),
         }
     }
 
@@ -851,6 +848,9 @@ impl Disk {
                 Kind::Free => (format!("Free · {size}"), String::new()),
             };
             (view.tip_title, view.tip_detail) = (title.into(), detail.into());
+        } else if view.centre_hovered {
+            // For a chart too small for its centre to say it.
+            view.tip_title = format!("{} · {}", full(&[]), view.centre_size).into();
         }
         view
     }
@@ -1309,7 +1309,7 @@ pub mod tests {
         disk.hover = Some(Hover::Piece(disk.pieces.len() - 1));
         let (_, mut scan) = sample();
         scan.tree.folders.truncate(1);
-        disk.finished("/".into(), Ended::Done(scan));
+        disk.finished("/".into(), 7, Ended::Done(scan));
         let view = disk.render(SystemTime::now());
         assert_eq!(
             names(&view),
@@ -1343,14 +1343,18 @@ pub mod tests {
         assert!(view.scanning);
         assert_eq!(view.progress_text, "Waiting for / to finish");
         let (_, scan) = sample();
-        disk.finished("/".into(), Ended::Done(scan));
+        disk.finished("/".into(), 7, Ended::Done(scan));
         // The drive shown first, then the Rescan asked for.
         let job = disk.next(now).unwrap();
         assert_eq!(job.path, Path::new("/data"));
-        disk.finished(job.path, Ended::Failed("Can't open /data.".into()));
+        disk.finished(job.path, job.id, Ended::Failed("Can't open /data.".into()));
         let job = disk.next(now).unwrap();
         assert_eq!((job.path.as_path(), job.admin), (Path::new("/home"), false));
-        disk.finished(job.path, Ended::Failed("The scan as admin failed.".into()));
+        disk.finished(
+            job.path,
+            job.id,
+            Ended::Failed("The scan as admin failed.".into()),
+        );
         assert!(disk.next(now).is_none());
         // Each drive keeps its own failure, and showing it again doesn't retry it.
         assert_eq!(disk.render(now).error, "Can't open /data.");
@@ -1367,23 +1371,18 @@ pub mod tests {
         disk.cancel();
         assert!(!job.progress.cancel.load(Ordering::Relaxed));
         assert!(!disk.render(now).scanning);
-        disk.finished(job.path, Ended::Cancelled);
+        disk.finished(job.path, job.id, Ended::Cancelled);
         assert!(disk.next(now).is_none());
         assert!(disk.start(Ask::IfOld, now + STALE).is_none());
 
-        // A scan of a drive swapped out meanwhile is dropped, and so is the old scan's chart
-        // once another filesystem is mounted there.
+        // A drive swapped out during its scan: neither the scan's end nor the old chart counts
+        // against the drive there now, which shows unscanned and scans.
         let job = disk.start(Ask::Again, now).unwrap();
-        let (_, mut other) = sample();
-        other.id = 8;
-        disk.finished(job.path, Ended::Done(other));
-        assert_eq!(disk.render(now).error, CHANGED);
-        assert!(disk.tree().is_some());
         disk.set_drives(vec![Mount { id: 8, ..root }]);
-        assert!(disk.tree().is_none());
-        // Nor does its failure stay: the drive there now shows unscanned, and scans.
+        disk.finished(job.path, job.id, Ended::Cancelled);
         assert_eq!(disk.render(now).error, "");
-        assert!(disk.start(Ask::IfOld, now).is_some());
+        assert!(disk.tree().is_none());
+        assert_eq!(disk.start(Ask::IfOld, now).unwrap().id, 8);
     }
 
     #[test]
@@ -1529,7 +1528,10 @@ pub mod tests {
                 "Other folders"
             ]
         );
+        // The centre names the folder it goes back from, for a chart too small to show it.
         disk.point(0.5, 0.5);
+        let view = disk.render(SystemTime::now());
+        assert_eq!(view.tip_title, "/home/tony · 266.0 GB");
         assert!(disk.click());
         assert_eq!(disk.render(SystemTime::now()).centre_name, "home");
         assert!(disk.crumb(0));

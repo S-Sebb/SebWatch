@@ -73,8 +73,8 @@ switching moves nothing below it.
    none before it shows its progress in the chart's place.
    The chart is 270 px in every theme, centred with clear room above and below; only a window
    too narrow for it beside the list's minimum (352 px) makes it smaller, down to 120 px, and
-   then the path beside the picker and long folder names elide first. A size that no longer
-   fits the centre is left out there rather than cut short.
+   then the path beside the picker and long folder names elide first. A centre too small for
+   its size shows only "←" (zoomed in), and hovering it names the folder and its size.
 4. **App table**: name and icon, RAM in use, swapped out, file cache, CPU (cores), disk,
    download and upload (with the network helper, #70), GPU and VRAM; with an Intel or AMD GPU
    beside the NVIDIA one, GPU is two columns, "Intel" (or

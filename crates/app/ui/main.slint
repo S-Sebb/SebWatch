@@ -2320,19 +2320,17 @@ component DiskPage {
                     color: Theme.link;
                     horizontal-alignment: center;
                 }
-                // A folder's name elides; a size that doesn't fit the hole of a chart made
-                // small by a narrow window isn't cut short to a wrong number: it and its line
-                // go, and the column beside still says it.
-                Label {
+                // A folder's name elides. In the hole of a chart made small by a narrow window
+                // no size fits, even smaller, and isn't cut short to a wrong number: only "←"
+                // stays, and hovering the centre names it and its size.
+                if root.size-fits: Label {
                     text: root.disk.zoomed ? root.disk.centre-name : root.disk.centre-size;
-                    visible: root.disk.zoomed || root.size-fits;
                     font-weight: Theme.picnic ? 800 : 700;
                     horizontal-alignment: center;
                     overflow: elide;
                 }
-                Muted {
+                if root.size-fits: Muted {
                     text: root.disk.zoomed ? root.disk.centre-size : root.disk.centre-name;
-                    visible: root.size-fits;
                     font-size: Theme.small;
                     horizontal-alignment: center;
                 }
@@ -2547,7 +2545,8 @@ component DiskPage {
     // Kept in the chart's column, off the list beside it, and on the pointer's side away from
     // the centre, whose size and way back stay in sight.
     // A long list of folded folders is cut short with an ellipsis rather than cover the hole.
-    if touch.has-hover && root.disk.tip-title != "": TipCard {
+    // The centre's only where it can't say what it holds itself.
+    if touch.has-hover && root.disk.tip-title != "" && !(root.disk.centre-hovered && root.size-fits): TipCard {
         property <length> hole-top: chart.y + chart.height / 2 - root.hole - 4px;
         property <length> hole-bottom: chart.y + chart.height / 2 + root.hole + 4px;
         property <bool> above: touch.mouse-y < chart.height / 2;
