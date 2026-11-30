@@ -148,4 +148,6 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   dismissed password prompt changes nothing; a refusal says so. Seb, 2026-11-30.
 - **No tutorial or hint text in the UI:** controls must be clear from their design (pointer
   cursor, hover outline, a back arrow), never from a line explaining how to use them. Seb,
-  2026-11-30.
+  2026-11-30. Tooltips and popups too: a name plus numbers, at most a few short rows, and no
+  explanatory sentences; a figure that needs a sentence to make sense needs a better design
+  instead (#134). Seb, 2026-11-30.

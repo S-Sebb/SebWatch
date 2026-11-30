@@ -6,12 +6,10 @@ export { WindowFrame, ResizeEdge } from "frame.slint";
 
 export { Theme, ThemeChoice, Art, SegmentKind }
 
-// One line of a bar section's tooltip that breaks it down: "Kernel memory", "168 MB", and
-// what frees it ("the kernel, in time"). A first line with only a hint heads the column.
+// One line of a bar section's tooltip that breaks it down: "Kernel", "168 MB".
 export struct SegmentPart {
     label: string,
     size: string,
-    hint: string,
 }
 
 // One part of the RAM or swap bar.
@@ -71,8 +69,6 @@ export struct DiskRow {
     hovered: bool,
     // A click zooms into it.
     zoomable: bool,
-    // What it holds, on hover; empty for a folder.
-    tip: string,
     // Shows Scan as admin: Other used space, a share of the drive worth it.
     admin: bool,
 }
@@ -113,18 +109,30 @@ export struct DiskView {
     rows: [DiskRow],
 }
 
-// The Swap title's popup, "Memory pressure and swap". Empty lines are left out.
+// A line of the Swap title's popup: "Pressure", in bold "Some", then "· 3% waiting".
+export struct InfoRow {
+    key: string,
+    strong: string,
+    value: string,
+}
+
+// One of the apps with the most swap, and what closing it would free.
+export struct SwapHolder {
+    kind: SegmentKind,
+    series: int,
+    name: string,
+    ram: string,
+    swap: string,
+}
+
+// The Swap title's popup: the platform's own title and lines, then the apps with the most swap
+// (none hides the table).
 export struct SwapInfo {
+    title: string,
     // Pressure is high: the warning chip shows.
     high: bool,
-    // "High:", "Some:" or "None:"; empty where the kernel doesn't track pressure.
-    level: string,
-    pressure: string,
-    swap: string,
-    zswap: string,
-    // The apps with the most swap, as the swap bar's segments (name and size).
-    top: [Segment],
-    closing: string,
+    rows: [InfoRow],
+    top: [SwapHolder],
 }
 
 export struct Tile {
@@ -142,8 +150,6 @@ export struct Tile {
     value2: string,
     unit2: string,
     line2: string,
-    // What the figure measures, in the tooltip; a second line after a newline.
-    about: string,
 }
 
 // A tooltip opened by the keyboard focus, drawn over the window: where, and what it says.
@@ -218,13 +224,9 @@ component SectionTitle inherits Label {
     min-height: self.preferred-height;
 }
 
-// A tooltip's box; its children are stacked. In a Tooltip, `inset` puts a clear margin around
-// it: Slint keeps a tooltip inside the window but flush with its edge, so the margin keeps the
-// box that far in.
+// A tooltip's box; its children are stacked.
 component TipCard {
-    in property <length> inset;
     VerticalLayout {
-        padding: root.inset;
         Rectangle {
             background: Theme.popup;
             border-width: 1px;
@@ -287,6 +289,177 @@ component FocusTip inherits AboutTip {
     height: self.preferred-height;
     x: max(8px, min(self.room - self.width - 8px, self.tip.right ? self.tip.x - self.width : self.tip.x));
     y: self.tip.y;
+}
+
+// What a hover tooltip shows (#134): a swatch and a bold title, a line, muted notes, a table
+// of parts and muted lines after it; or one text wrapped at `width`. Where the pointer rested
+// and the area it rested on, in the window's coordinates.
+struct HoverContent {
+    shown: bool,
+    x: length,
+    y: length,
+    area-x: length,
+    area-y: length,
+    area-width: length,
+    area-height: length,
+    swatch: bool,
+    kind: SegmentKind,
+    series: int,
+    title: string,
+    line: string,
+    notes: [string],
+    parts: [SegmentPart],
+    after: [string],
+    text: string,
+    width: length,
+}
+
+// The hover tooltip shown and the area that opened it, drawn over the window by MainWindow.
+global Hover {
+    in-out property <HoverContent> tip;
+    in-out property <int> owner;
+    in-out property <int> serial;
+    public function hide() {
+        Hover.tip.shown = false;
+        Hover.owner = 0;
+    }
+}
+
+// Where a hover tooltip opens (#134): half a second after the pointer comes to rest on its area,
+// MainWindow draws `content` over the window, below the pointer and inside the window as seen,
+// clear of SebChat's shadow. Not a popup: the pointer's moves and clicks still reach what lies
+// under it. Placed at its area's origin, the pointer in the same coordinates.
+component HoverArea {
+    in property <bool> hovered;
+    in property <length> pointer-x;
+    in property <length> pointer-y;
+    in property <length> area-width;
+    in property <length> area-height;
+    in property <HoverContent> content;
+    property <int> token;
+    property <bool> showing: self.token != 0 && Hover.owner == self.token;
+    width: 0;
+    height: 0;
+
+    function rest() {
+        if !root.hovered {
+            timer.stop();
+            if root.showing {
+                Hover.hide();
+            }
+            root.token = 0;
+        } else if !root.showing {
+            // Restart only restarts a running timer.
+            timer.start();
+            timer.restart();
+        }
+    }
+    function push(x: length, y: length) {
+        Hover.tip = {
+            shown: true,
+            x: x,
+            y: y,
+            area-x: root.absolute-position.x,
+            area-y: root.absolute-position.y,
+            area-width: root.area-width,
+            area-height: root.area-height,
+            swatch: root.content.swatch,
+            kind: root.content.kind,
+            series: root.content.series,
+            title: root.content.title,
+            line: root.content.line,
+            notes: root.content.notes,
+            parts: root.content.parts,
+            after: root.content.after,
+            text: root.content.text,
+            width: root.content.width,
+        };
+    }
+    changed hovered => {
+        root.rest();
+    }
+    changed pointer-x => {
+        root.rest();
+    }
+    changed pointer-y => {
+        root.rest();
+    }
+    // Through refreshes, the tooltip shows the latest figures.
+    changed content => {
+        if root.showing {
+            root.push(Hover.tip.x, Hover.tip.y);
+        }
+    }
+    timer := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.stop();
+            Hover.serial += 1;
+            root.token = Hover.serial;
+            Hover.owner = root.token;
+            root.push(root.absolute-position.x + root.pointer-x, root.absolute-position.y + root.pointer-y);
+        }
+    }
+}
+
+// The hover tooltip, drawn over the window: 8 px below the pointer, kept 8 px inside the room.
+component HoverCard inherits TipCard {
+    in property <HoverContent> tip;
+    in property <length> room-width;
+    in property <length> room-height;
+    width: self.preferred-width;
+    height: self.preferred-height;
+    x: max(8px, min(self.room-width - self.width - 8px, self.tip.x));
+    y: max(8px, min(self.room-height - self.height - 8px, self.tip.y + 8px));
+    if root.tip.title != "": HorizontalLayout {
+        spacing: 6px;
+        if root.tip.swatch: VerticalLayout {
+            alignment: center;
+            Swatch {
+                kind: root.tip.kind;
+                series: root.tip.series;
+            }
+        }
+        Label {
+            text: root.tip.title;
+            font-size: Theme.small;
+            font-weight: Theme.picnic ? 800 : 700;
+        }
+    }
+    if root.tip.line != "": Label {
+        text: root.tip.line;
+        font-size: Theme.small;
+    }
+    for note in root.tip.notes: Muted {
+        text: note;
+        font-size: Theme.small;
+    }
+    if root.tip.parts.length > 0: GridLayout {
+        spacing-horizontal: 10px;
+        spacing-vertical: 2px;
+        for p in root.tip.parts: Row {
+            Label {
+                text: p.label;
+                font-size: Theme.small;
+            }
+            Label {
+                text: p.size;
+                font-size: Theme.small;
+                horizontal-alignment: right;
+            }
+        }
+    }
+    for note in root.tip.after: Muted {
+        text: note;
+        font-size: Theme.small;
+    }
+    if root.tip.text != "": Label {
+        width: root.tip.width;
+        text: root.tip.text;
+        font-size: Theme.small;
+        wrap: word-wrap;
+    }
 }
 
 // A bar's section as a screen reader's list item.
@@ -414,56 +587,24 @@ component SegmentBar {
                 }
             }
 
-            Tooltip {
-                TipCard {
-                    inset: 8px;
-                        HorizontalLayout {
-                            spacing: 6px;
-                            VerticalLayout {
-                                alignment: center;
-                                Swatch {
-                                    kind: s.kind;
-                                    series: s.series;
-                                }
-                            }
-                            Label {
-                                text: s.detail == "" ? s.name : s.name + " " + s.detail;
-                                font-size: Theme.small;
-                                font-weight: Theme.picnic ? 800 : 700;
-                            }
-                        }
-                        Label {
-                            text: s.tip;
-                            font-size: Theme.small;
-                        }
-                        for note in s.notes: Muted {
-                            text: note;
-                            font-size: Theme.small;
-                        }
-                        if s.parts.length > 0: GridLayout {
-                            spacing-horizontal: 10px;
-                            spacing-vertical: 2px;
-                            for p in s.parts: Row {
-                                Label {
-                                    text: p.label;
-                                    font-size: Theme.small;
-                                }
-                                Label {
-                                    text: p.size;
-                                    font-size: Theme.small;
-                                    horizontal-alignment: right;
-                                }
-                                Muted {
-                                    text: p.hint;
-                                    font-size: Theme.small;
-                                }
-                            }
-                        }
-                        for note in s.after: Muted {
-                            text: note;
-                            font-size: Theme.small;
-                        }
-                }
+            HoverArea {
+                x: touch.x;
+                y: touch.y;
+                hovered: touch.has-hover;
+                pointer-x: touch.mouse-x;
+                pointer-y: touch.mouse-y;
+                area-width: touch.width;
+                area-height: touch.height;
+                content: {
+                    swatch: true,
+                    kind: s.kind,
+                    series: s.series,
+                    title: s.detail == "" ? s.name : s.name + " " + s.detail,
+                    line: s.tip,
+                    notes: s.notes,
+                    parts: s.parts,
+                    after: s.after,
+                };
             }
     }
 }
@@ -496,6 +637,8 @@ component Clickable {
     callback focus-gained(FocusReason);
     out property <bool> has-hover: touch.has-hover;
     out property <bool> pressed: touch.pressed;
+    out property <length> mouse-x: touch.mouse-x;
+    out property <length> mouse-y: touch.mouse-y;
     out property <bool> has-focus: scope.has-focus;
     public function take-focus() {
         scope.focus();
@@ -551,7 +694,7 @@ component InfoTrigger {
 }
 
 // After the Swap title: the ⓘ button, then "Memory pressure high" while it is; either opens the
-// popup "Memory pressure and swap", below the title. It stays open until Escape, a click
+// popup (`SwapInfo.title`), below the title. It stays open until Escape, a click
 // outside or a second click on them (Slint closes it on that press and doesn't pass it on).
 component SwapExplain {
     in property <SwapInfo> info;
@@ -571,7 +714,7 @@ component SwapExplain {
                 width: 18px;
                 height: 18px;
                 keyboard: root.keyboard;
-                accessible-label: "Memory pressure and swap";
+                accessible-label: root.info.title;
                 open(keyboard) => {
                     root.open(keyboard);
                 }
@@ -647,15 +790,17 @@ component SwapExplain {
     }
 
     popup := PopupWindow {
-        x: -root.x;
-        y: root.height + 8px;
-        // The same width in every theme, its lines wrapped inside it (#134).
-        width: 560px;
+        // Under the title row's start, kept 8 px inside the window as seen: Slint keeps a popup
+        // only inside the whole window, SebChat's shadow included (#134).
+        x: min(-root.x, WindowFrame.seen-width - 8px - self.width - root.absolute-position.x);
+        y: min(root.height + 8px, WindowFrame.seen-height - 8px - self.height - root.absolute-position.y);
+        // The same width in every theme (#134).
+        width: 340px;
         close-policy: close-on-click-outside;
         TipCard {
             width: 100%;
             accessible-role: groupbox;
-            accessible-label: "Memory pressure and swap";
+            accessible-label: root.info.title;
             FocusScope {
                 init => {
                     self.focus();
@@ -677,50 +822,55 @@ component SwapExplain {
                     padding-bottom: 4px;
                     spacing: 6px;
                     SectionTitle {
-                        text: "Memory pressure and swap";
+                        text: root.info.title;
                         accessible-role: none;
                     }
                     Rectangle {
                         height: 2px;
                     }
-                    if root.info.level != "": InfoLine {
-                        key: "Pressure";
-                        text: root.info.level + " " + root.info.pressure;
-                        StyledText {
-                            text: @markdown("**\{root.info.level}** \{root.info.pressure}");
-                            default-color: Theme.fg;
+                    for r in root.info.rows: InfoLine {
+                        key: r.key;
+                        text: r.strong == "" ? r.value : r.strong + " " + r.value;
+                        HorizontalLayout {
+                            spacing: 4px;
                             horizontal-stretch: 1;
+                            if r.strong != "": Label {
+                                text: r.strong;
+                                font-weight: Theme.picnic ? 800 : 700;
+                            }
+                            Label {
+                                text: r.value;
+                                horizontal-stretch: 1;
+                            }
                         }
                     }
-                    InfoLine {
-                        key: "Swap";
-                        text: root.info.swap;
-                        Label {
-                            text: root.info.swap;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
+                    // What closing each would free: its RAM and its swap.
+                    if root.info.top.length > 0: GridLayout {
+                        spacing-horizontal: 10px;
+                        spacing-vertical: 3px;
+                        Row {
+                            Muted {
+                                text: "Most in swap";
+                                font-size: Theme.small;
+                                horizontal-stretch: 1;
+                            }
+                            Muted {
+                                text: "RAM";
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                            }
+                            Muted {
+                                text: "Swap";
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                            }
                         }
-                    }
-                    if root.info.zswap != "": InfoLine {
-                        key: "zswap";
-                        text: root.info.zswap;
-                        Label {
-                            text: root.info.zswap;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
-                        }
-                    }
-                    if root.info.top.length > 0: InfoLine {
-                        key: "Most in swap";
-                        text: "";
-                        VerticalLayout {
-                            spacing: 2px;
-                            horizontal-stretch: 1;
-                            for s in root.info.top: HorizontalLayout {
+                        for s in root.info.top: Row {
+                            HorizontalLayout {
                                 spacing: 5px;
                                 accessible-role: list-item;
                                 accessible-label: s.name;
-                                accessible-description: s.size;
+                                accessible-description: "RAM " + s.ram + ", swap " + s.swap;
                                 VerticalLayout {
                                     alignment: center;
                                     Swatch {
@@ -729,19 +879,20 @@ component SwapExplain {
                                     }
                                 }
                                 Label {
-                                    text: s.name + " " + s.size;
+                                    text: s.name;
+                                    overflow: elide;
+                                    min-width: 40px;
                                     horizontal-stretch: 1;
                                 }
                             }
-                        }
-                    }
-                    if root.info.closing != "": InfoLine {
-                        key: "Closing it";
-                        text: root.info.closing;
-                        Label {
-                            text: root.info.closing;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
+                            Label {
+                                text: s.ram;
+                                horizontal-alignment: right;
+                            }
+                            Label {
+                                text: s.swap;
+                                horizontal-alignment: right;
+                            }
                         }
                     }
                 }
@@ -858,7 +1009,7 @@ component TileView inherits Card {
     // AT-SPI (AccessKit 0.24) passes on no text values, so the values start the description.
     accessible-role: list-item;
     accessible-label: self.tile.name;
-    accessible-description: (self.tile.value == "" ? self.tile.unit : self.tile.value + " " + self.tile.unit) + (self.tile.unit2 == "" ? "" : self.tile.value2 == "" ? ", " + self.tile.unit2 : ", " + self.tile.value2 + " " + self.tile.unit2) + ". " + self.tile.about;
+    accessible-description: (self.tile.value == "" ? self.tile.unit : self.tile.value + " " + self.tile.unit) + (self.tile.unit2 == "" ? "" : self.tile.value2 == "" ? ", " + self.tile.unit2 : ", " + self.tile.value2 + " " + self.tile.unit2);
     accessible-item-index: self.index;
     // Every tile the same size, graph or not, sharing out the bars' height.
     vertical-stretch: 1;
@@ -937,20 +1088,12 @@ component TileView inherits Card {
                 width: 100%;
                 height: 100%;
             }
-            // The focused tile's tooltip is already open.
-            if !root.focused: Tooltip {
-                AboutTip {
-                    inset: 8px;
-                    title: root.tile.name;
-                    about: root.tile.about;
-                }
-            }
         }
     }
 }
 
-// The tiles, one Tab stop: the arrows move between them, and the focused one says what it
-// measures. Clicks leave the focus where it is, as on the headers.
+// The tiles, one Tab stop: the arrows move between them. Clicks leave the focus where it is, as
+// on the headers.
 component TileStrip inherits FocusScope {
     in property <[Tile]> tiles;
     // Two by two.
@@ -964,18 +1107,7 @@ component TileStrip inherits FocusScope {
     // The tile the keyboard is on, should the tiles grow fewer.
     property <int> at: min(self.current, self.tiles.length - 1);
     property <int> columns: self.wide ? 2 : 1;
-    // Every tile is as high: they share the height evenly.
     property <int> rows: ceil(self.tiles.length / self.columns);
-    property <length> tile-height: (self.height - (self.rows - 1) * self.gap) / self.rows;
-    // To the right of the tile, level with its top.
-    out property <KeyTip> tip: {
-        shown: self.has-focus && self.at >= 0,
-        x: self.absolute-position.x + mod(self.at, self.columns) * (180px + self.gap) + 180px + 10px,
-        y: self.absolute-position.y + floor(self.at / self.columns) * (self.tile-height + self.gap),
-        right: false,
-        title: self.at >= 0 ? self.tiles[self.at].name : "",
-        about: self.at >= 0 ? self.tiles[self.at].about : "",
-    };
     focus-on-click: false;
     accessible-role: list;
     accessible-label: "Totals";
@@ -1862,21 +1994,16 @@ component PushButton {
             reject
         }
     }
-    if root.tip != "": Rectangle {
-        Tooltip {
-            TipCard {
-                inset: 8px;
-                Label {
-                    text: root.tip;
-                    font-size: Theme.small;
-                    font-weight: Theme.picnic ? 800 : 700;
-                }
-                for note in root.notes: Muted {
-                    text: note;
-                    font-size: Theme.small;
-                }
-            }
-        }
+    HoverArea {
+        hovered: area.has-hover && root.tip != "";
+        pointer-x: area.mouse-x;
+        pointer-y: area.mouse-y;
+        area-width: root.width;
+        area-height: root.height;
+        content: {
+            title: root.tip,
+            notes: root.notes,
+        };
     }
 }
 
@@ -2277,14 +2404,6 @@ component DiskPage {
     // chart doesn't change size on a zoom or with the theme's font.
     property <length> column: 352px;
     property <length> size: Math.max(120px, Math.min(270px, root.height, root.width - Math.max(root.column, side.min-width) - 18px));
-    // The list row under the pointer that says what it holds, and its top: none once the rows
-    // change under a still pointer, as on a zoom.
-    property <int> tip-row: -1;
-    property <length> tip-y;
-    property <string> rows-shown: root.disk.crumbs.length + "/" + root.disk.rows.length;
-    changed rows-shown => {
-        root.tip-row = -1;
-    }
     property <length> hole: root.size * 0.135;
     // Whether the centre's size fits across the hole.
     property <bool> size-fits: size-probe.preferred-width <= 2 * root.hole - 12px;
@@ -2469,14 +2588,6 @@ component DiskPage {
                     clicked => {
                         root.row-clicked(i);
                     }
-                    changed has-hover => {
-                        if self.has-hover {
-                            root.tip-row = i;
-                            root.tip-y = parent.absolute-position.y - root.absolute-position.y;
-                        } else if root.tip-row == i {
-                            root.tip-row = -1;
-                        }
-                    }
                 }
                 HorizontalLayout {
                     padding-left: 4px;
@@ -2563,7 +2674,6 @@ component DiskPage {
         property <length> hole-top: chart.y + chart.height / 2 - root.hole - 4px;
         property <length> hole-bottom: chart.y + chart.height / 2 + root.hole + 4px;
         property <bool> above: touch.mouse-y < chart.height / 2;
-        inset: 0;
         width: Math.min(self.preferred-width, chart.width);
         height: Math.min(self.preferred-height, self.above ? self.hole-top : root.height - self.hole-bottom);
         x: Math.max(0, Math.min(chart.width - self.width, touch.mouse-x + 14px));
@@ -2584,24 +2694,6 @@ component DiskPage {
             // Wrapped text asks for all its lines; it may have fewer.
             min-height: 0;
             vertical-stretch: 1;
-        }
-    }
-    // What a row holds, beside it over the chart's column: every row's figures stay in sight.
-    if root.tip-row >= 0 && root.tip-row < root.disk.rows.length && root.disk.rows[root.tip-row].tip != "": TipCard {
-        inset: 0;
-        width: Math.min(280px, side.x - 8px);
-        height: self.preferred-height;
-        x: side.x - self.width - 8px;
-        y: Math.max(0, Math.min(root.height - self.height, root.tip-y + 10px - self.height / 2));
-        Label {
-            text: root.disk.rows[root.tip-row].name + " · " + root.disk.rows[root.tip-row].size;
-            font-size: Theme.small;
-            font-weight: Theme.picnic ? 800 : 700;
-        }
-        Muted {
-            text: root.disk.rows[root.tip-row].tip;
-            font-size: Theme.small;
-            wrap: word-wrap;
         }
     }
 }
@@ -2698,19 +2790,8 @@ export global Columns {
     // The widths from each column to the table's right end, then none.
     out property <[length]> tails: [self.total, self.total - 110px, self.total - 222px, self.total - 312px, self.total - 406px, self.total - 490px, self.total - 490px - self.widths[5], self.total - 490px - self.widths[5] - self.widths[6], 60px + self.widths[8], 60px, 0];
     // What each column measures, on its header (Seb's wording, #41).
-    out property <string> name-about: "An app and everything it started; the arrow shows its processes.";
-    out property <[string]> abouts: [
-        "RAM the app holds, counting its kernel memory and zswap.",
-        "The app's memory moved out of RAM to swap.",
-        "Files kept in RAM for speed, freed when memory runs short.",
-        "How busy the app kept the CPU; 1.00 is one full core.",
-        "Data the app reads and writes per second.",
-        "Data the app receives from the network per second.",
-        "Data the app sends to the network per second.",
-        "How busy the app kept the " + self.igpu + " GPU.",
-        self.igpu == "" ? "How busy the app kept the GPU." : "How busy the app kept the NVIDIA GPU.",
-        "Dedicated GPU memory the app holds.",
-    ];
+    out property <string> name-about: "";
+    out property <[string]> abouts: ["incl. kernel memory and zswap", "", "", "1.00 = one core", "", "", "", "", "", ""];
 }
 
 // A column's header: a click or Enter sorts by it (not the name column), and it says what the
@@ -2774,7 +2855,7 @@ component HeaderCell inherits Rectangle {
                 }
             }
         }
-        TouchArea {
+        head-touch := TouchArea {
             mouse-cursor: root.name ? default : pointer;
             clicked => {
                 root.clicked();
@@ -2786,12 +2867,18 @@ component HeaderCell inherits Rectangle {
             height: 100%;
         }
         // The focused header's tooltip is already open.
-        if !root.focused: Tooltip {
-            AboutTip {
-                inset: 8px;
-                title: root.title;
-                about: root.about;
-            }
+        HoverArea {
+            x: head-touch.x;
+            y: head-touch.y;
+            hovered: head-touch.has-hover && !root.focused && root.about != "";
+            pointer-x: head-touch.mouse-x;
+            pointer-y: head-touch.mouse-y;
+            area-width: head-touch.width;
+            area-height: head-touch.height;
+            content: {
+                title: root.title,
+                notes: [root.about],
+            };
         }
     }
 }
@@ -3032,7 +3119,7 @@ component RowView inherits Rectangle {
         height: 100%;
     }
 
-    TouchArea {
+    row-touch := TouchArea {
         clicked => {
             root.clicked();
         }
@@ -3054,38 +3141,34 @@ component RowView inherits Rectangle {
         }
     }
 
-    // Over the Intel or AMD cell, above the row's touch area so it gets the hover.
-    if root.entry.igpu-tip != "": Rectangle {
-        x: values.x + igpu-cell.x;
+    // The Intel or AMD cell's tooltip over that cell, the row's anywhere else on the row.
+    property <length> igpu-x: values.x + igpu-cell.x;
+    property <bool> on-igpu: row-touch.mouse-y < root.line && row-touch.mouse-x >= self.igpu-x && row-touch.mouse-x < self.igpu-x + igpu-cell.width;
+    HoverArea {
+        x: root.igpu-x;
         y: 0;
-        width: igpu-cell.width;
-        height: root.line;
-        Tooltip {
-            TipCard {
-                inset: 8px;
-                Label {
-                    width: 320px;
-                    text: root.entry.igpu-tip;
-                    font-size: Theme.small;
-                    wrap: word-wrap;
-                }
-            }
-        }
+        hovered: row-touch.has-hover && root.on-igpu && root.entry.igpu-tip != "";
+        pointer-x: row-touch.mouse-x - root.igpu-x;
+        pointer-y: row-touch.mouse-y;
+        area-width: igpu-cell.width;
+        area-height: root.line;
+        content: {
+            text: root.entry.igpu-tip,
+            width: 160px,
+        };
     }
-
-    // Covers the row so the tooltip opens anywhere on it.
-    if root.entry.tip != "": Rectangle {
-        Tooltip {
-            TipCard {
-                inset: 8px;
-                Label {
-                    width: 420px;
-                    text: root.entry.tip;
-                    font-size: Theme.small;
-                    wrap: word-wrap;
-                }
-            }
-        }
+    HoverArea {
+        x: row-touch.x;
+        y: row-touch.y;
+        hovered: row-touch.has-hover && !(root.on-igpu && root.entry.igpu-tip != "") && root.entry.tip != "";
+        pointer-x: row-touch.mouse-x;
+        pointer-y: row-touch.mouse-y;
+        area-width: row-touch.width;
+        area-height: row-touch.height;
+        content: {
+            text: root.entry.tip,
+            width: 260px,
+        };
     }
 }
 
@@ -3250,7 +3333,7 @@ component Table {
     property <int> column;
     // Below the header, under the name's left end or a figure's right end.
     out property <KeyTip> tip: {
-        shown: header.has-focus,
+        shown: header.has-focus && (self.column == 0 ? Columns.name-about : Columns.abouts[self.column - 1]) != "",
         x: header.absolute-position.x + (self.column == 0 ? 0 : view.content-x + self.content-width - Columns.tails[self.column]),
         y: header.absolute-position.y + header.height + 4px,
         right: self.column != 0,
@@ -3984,267 +4067,291 @@ export component MainWindow inherits Window {
                 }
             }
         }
-        // The rest of the window lies below the title bar, in the body's room. A window too short
-        // for the bars and about 8 table rows scrolls as one page.
-        page := ScrollView {
+        // Follows the pointer over the page without taking its events from what lies under it,
+        // to close a hover tooltip once the pointer leaves the area that opened it, also when
+        // that area is gone (a row filtered away).
+        pointer := TouchArea {
             x: body.inner-x;
             y: body.inner-y + title-bar.height;
             width: body.inner-width;
             height: body.inner-height - title-bar.height;
-            content-width: self.visible-width;
-            content-height: max(self.visible-height, content.min-height);
-            changed visible-height => {
-                root.fit();
+            function left() {
+                let x = self.absolute-position.x + self.mouse-x;
+                let y = self.absolute-position.y + self.mouse-y;
+                let tip = Hover.tip;
+                if tip.shown && (!self.has-hover || x < tip.area-x || y < tip.area-y || x >= tip.area-x + tip.area-width || y >= tip.area-y + tip.area-height) {
+                    Hover.hide();
+                }
             }
-            content := VerticalLayout {
-                changed min-height => {
+            changed mouse-x => {
+                self.left();
+            }
+            changed mouse-y => {
+                self.left();
+            }
+            changed has-hover => {
+                self.left();
+            }
+            // The rest of the window lies below the title bar, in the body's room. A window too short
+            // for the bars and about 8 table rows scrolls as one page.
+            page := ScrollView {
+                width: 100%;
+                height: 100%;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, content.min-height);
+                changed visible-height => {
                     root.fit();
                 }
-                width: page.visible-width;
-                height: page.content-height;
-                // SebChat's 3 px outline and its 44 px title bar take the room from this margin,
-                // so the cards keep Breeze's size in a window of the same size (#132).
-                padding: 16px;
-                padding-left: Theme.picnic ? 14px : 16px;
-                padding-right: self.padding-left;
-                padding-top: Theme.picnic ? 6px : 16px;
-                padding-bottom: self.padding-top;
-                spacing: root.gap;
-                // Readings failing: KDE's inline warning (KMessageWidget) above the bars.
-                if root.warning != "": HorizontalLayout {
-                    Rectangle {
-                        accessible-role: text;
-                        accessible-label: "Warning";
-                        accessible-description: root.warning;
-                        background: Theme.warning-bg;
-                        border-width: 1px;
-                        border-color: Theme.warning;
-                        border-radius: Theme.picnic ? 0 : 4px;
-                        HorizontalLayout {
-                            padding: 8px;
-                            padding-left: 10px;
-                            spacing: 9px;
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 18px;
-                                    height: 18px;
-                                    Path {
+                content := VerticalLayout {
+                    changed min-height => {
+                        root.fit();
+                    }
+                    width: page.visible-width;
+                    height: page.content-height;
+                    // SebChat's 3 px outline and its 44 px title bar take the room from this margin,
+                    // so the cards keep Breeze's size in a window of the same size (#132).
+                    padding: 16px;
+                    padding-left: Theme.picnic ? 14px : 16px;
+                    padding-right: self.padding-left;
+                    padding-top: Theme.picnic ? 6px : 16px;
+                    padding-bottom: self.padding-top;
+                    spacing: root.gap;
+                    // Readings failing: KDE's inline warning (KMessageWidget) above the bars.
+                    if root.warning != "": HorizontalLayout {
+                        Rectangle {
+                            accessible-role: text;
+                            accessible-label: "Warning";
+                            accessible-description: root.warning;
+                            background: Theme.warning-bg;
+                            border-width: 1px;
+                            border-color: Theme.warning;
+                            border-radius: Theme.picnic ? 0 : 4px;
+                            HorizontalLayout {
+                                padding: 8px;
+                                padding-left: 10px;
+                                spacing: 9px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
                                         width: 18px;
                                         height: 18px;
-                                        viewbox-width: 18;
-                                        viewbox-height: 18;
-                                        commands: "M 9 1.5 L 17 16 L 1 16 Z";
-                                        fill: Theme.warning;
-                                    }
-                                    Text {
-                                        y: 4px;
-                                        height: 12px;
-                                        text: "!";
-                                        color: #ffffff;
-                                        font-size: 11px;
-                                        font-weight: Theme.picnic ? Theme.weight : 700;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                            Label {
-                                text: root.warning;
-                                wrap: word-wrap;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                    }
-                }
-                // As short as the taller of the tiles and the bars allow, leaving the rest to
-                // the table.
-                Rectangle {
-                    vertical-stretch: 0;
-                    height: top.min-height;
-                    top := HorizontalLayout {
-                        spacing: root.gap;
-                        // The tiles first, two by two in a wide window, so the top stays as short
-                        // as the bars; they share out the bars' height when the bars are taller.
-                        // Their room only: the tiles come after the bars, so Tab reaches the menu
-                        // button first.
-                        tiles-room := Rectangle {
-                            width: root.tiles-width;
-                            min-height: tiles.needs;
-                        }
-                        // The bars card: the pages' tabs, then the page shown. As deep as the tiles
-                        // beside it and the tallest page, so switching pages moves nothing; the bars
-                        // share out the spare height in equal gaps.
-                        Card {
-                            inset: root.bars-inset;
-                            HorizontalLayout {
-                                alignment: start;
-                                PageTabs {
-                                    pages: ["RAM", "GPU", "Disk"];
-                                    current <=> root.page;
-                                    chosen(i) => {
-                                        root.page-chosen(i);
-                                    }
-                                }
-                            }
-                            Rectangle {
-                                height: 10px;
-                            }
-                            Rectangle {
-                                vertical-stretch: 1;
-                                min-height: Math.max(ram-page.min-height, gpu-page.min-height, 270px - root.squeeze);
-                                ram-page := VerticalLayout {
-                                    visible: root.page == 0;
-                                    accessible-role: tab-panel;
-                                    accessible-label: "RAM";
-                                    BarView {
-                                        bar: root.memory;
-                                        bar-height: 34px;
-                                        picked(key) => {
-                                            root.pick-section(key);
+                                        Path {
+                                            width: 18px;
+                                            height: 18px;
+                                            viewbox-width: 18;
+                                            viewbox-height: 18;
+                                            commands: "M 9 1.5 L 17 16 L 1 16 Z";
+                                            fill: Theme.warning;
+                                        }
+                                        Text {
+                                            y: 4px;
+                                            height: 12px;
+                                            text: "!";
+                                            color: #ffffff;
+                                            font-size: 11px;
+                                            font-weight: Theme.picnic ? Theme.weight : 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
                                         }
                                     }
-                                    Rectangle {
-                                        min-height: 18px - root.squeeze;
-                                        vertical-stretch: 1;
-                                    }
-                                    BarView {
-                                        bar: root.swap;
-                                        bar-height: 34px;
-                                        picked(key) => {
-                                            root.pick-section(key);
-                                        }
-                                        explained: true;
-                                        info: root.swap-info;
-                                    }
-                                    Rectangle {
-                                        vertical-stretch: 1;
-                                    }
                                 }
-                                gpu-page := VerticalLayout {
-                                    visible: root.page == 1;
-                                    accessible-role: tab-panel;
-                                    accessible-label: "GPU";
-                                    if root.has-vram: BarView {
-                                        bar: root.vram;
-                                        bar-height: 34px;
-                                        picked(key) => {
-                                            root.pick-section(key);
-                                        }
-                                    }
-                                    if root.has-vram && root.has-igpu: Rectangle {
-                                        min-height: 18px - root.squeeze;
-                                        vertical-stretch: 1;
-                                    }
-                                    if root.has-igpu: BarView {
-                                        bar: root.igpu-memory;
-                                        bar-height: 34px;
-                                        picked(key) => {
-                                            root.pick-section(key);
-                                        }
-                                    }
-                                    if !root.has-vram && !root.has-igpu: Muted {
-                                        text: "No GPU found";
-                                    }
-                                    Rectangle {
-                                        vertical-stretch: 1;
-                                    }
-                                }
-                                if root.page == 2: DiskPage {
-                                    width: 100%;
-                                    height: 100%;
-                                    accessible-role: tab-panel;
-                                    accessible-label: "Disk";
-                                    disk: root.disk;
-                                    point(x, y) => {
-                                        root.disk-point(x, y);
-                                    }
-                                    leave => {
-                                        root.disk-leave();
-                                    }
-                                    clicked => {
-                                        root.disk-clicked();
-                                    }
-                                    row-clicked(i) => {
-                                        root.disk-row(i);
-                                    }
-                                    crumb(i) => {
-                                        root.disk-crumb(i);
-                                    }
-                                    drive-chosen(i) => {
-                                        root.drive-chosen(i);
-                                    }
-                                    rescan => {
-                                        root.rescan();
-                                    }
-                                    scan-as-admin => {
-                                        root.scan-as-admin();
-                                    }
-                                    cancel => {
-                                        root.cancel-scan();
-                                    }
+                                Label {
+                                    text: root.warning;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
                                 }
                             }
                         }
                     }
-                    tiles := TileStrip {
-                        x: tiles-room.x;
-                        y: tiles-room.y;
-                        width: tiles-room.width;
-                        height: tiles-room.height;
-                        tiles: root.tiles;
-                        wide: root.wide;
-                        gap: root.gap;
-                        squeeze: root.squeeze;
+                    // As short as the taller of the tiles and the bars allow, leaving the rest to
+                    // the table.
+                    Rectangle {
+                        vertical-stretch: 0;
+                        height: top.min-height;
+                        top := HorizontalLayout {
+                            spacing: root.gap;
+                            // The tiles first, two by two in a wide window, so the top stays as short
+                            // as the bars; they share out the bars' height when the bars are taller.
+                            // Their room only: the tiles come after the bars, so Tab reaches the menu
+                            // button first.
+                            tiles-room := Rectangle {
+                                width: root.tiles-width;
+                                min-height: tiles.needs;
+                            }
+                            // The bars card: the pages' tabs, then the page shown. As deep as the tiles
+                            // beside it and the tallest page, so switching pages moves nothing; the bars
+                            // share out the spare height in equal gaps.
+                            Card {
+                                inset: root.bars-inset;
+                                HorizontalLayout {
+                                    alignment: start;
+                                    PageTabs {
+                                        pages: ["RAM", "GPU", "Disk"];
+                                        current <=> root.page;
+                                        chosen(i) => {
+                                            root.page-chosen(i);
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    height: 10px;
+                                }
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                    min-height: Math.max(ram-page.min-height, gpu-page.min-height, 270px - root.squeeze);
+                                    ram-page := VerticalLayout {
+                                        visible: root.page == 0;
+                                        accessible-role: tab-panel;
+                                        accessible-label: "RAM";
+                                        BarView {
+                                            bar: root.memory;
+                                            bar-height: 34px;
+                                            picked(key) => {
+                                                root.pick-section(key);
+                                            }
+                                        }
+                                        Rectangle {
+                                            min-height: 18px - root.squeeze;
+                                            vertical-stretch: 1;
+                                        }
+                                        BarView {
+                                            bar: root.swap;
+                                            bar-height: 34px;
+                                            picked(key) => {
+                                                root.pick-section(key);
+                                            }
+                                            explained: true;
+                                            info: root.swap-info;
+                                        }
+                                        Rectangle {
+                                            vertical-stretch: 1;
+                                        }
+                                    }
+                                    gpu-page := VerticalLayout {
+                                        visible: root.page == 1;
+                                        accessible-role: tab-panel;
+                                        accessible-label: "GPU";
+                                        if root.has-vram: BarView {
+                                            bar: root.vram;
+                                            bar-height: 34px;
+                                            picked(key) => {
+                                                root.pick-section(key);
+                                            }
+                                        }
+                                        if root.has-vram && root.has-igpu: Rectangle {
+                                            min-height: 18px - root.squeeze;
+                                            vertical-stretch: 1;
+                                        }
+                                        if root.has-igpu: BarView {
+                                            bar: root.igpu-memory;
+                                            bar-height: 34px;
+                                            picked(key) => {
+                                                root.pick-section(key);
+                                            }
+                                        }
+                                        if !root.has-vram && !root.has-igpu: Muted {
+                                            text: "No GPU found";
+                                        }
+                                        Rectangle {
+                                            vertical-stretch: 1;
+                                        }
+                                    }
+                                    if root.page == 2: DiskPage {
+                                        width: 100%;
+                                        height: 100%;
+                                        accessible-role: tab-panel;
+                                        accessible-label: "Disk";
+                                        disk: root.disk;
+                                        point(x, y) => {
+                                            root.disk-point(x, y);
+                                        }
+                                        leave => {
+                                            root.disk-leave();
+                                        }
+                                        clicked => {
+                                            root.disk-clicked();
+                                        }
+                                        row-clicked(i) => {
+                                            root.disk-row(i);
+                                        }
+                                        crumb(i) => {
+                                            root.disk-crumb(i);
+                                        }
+                                        drive-chosen(i) => {
+                                            root.drive-chosen(i);
+                                        }
+                                        rescan => {
+                                            root.rescan();
+                                        }
+                                        scan-as-admin => {
+                                            root.scan-as-admin();
+                                        }
+                                        cancel => {
+                                            root.cancel-scan();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        tiles := TileStrip {
+                            x: tiles-room.x;
+                            y: tiles-room.y;
+                            width: tiles-room.width;
+                            height: tiles-room.height;
+                            tiles: root.tiles;
+                            wide: root.wide;
+                            gap: root.gap;
+                            squeeze: root.squeeze;
+                        }
                     }
-                }
-                // The Apps card: the search line, then the table clipped to the card's corners.
-                Card {
-                    inset: 0;
-                    clip-content: true;
-                    vertical-stretch: 1;
-                    table := Table {
-                        rows: root.rows;
-                        row-at(y, row-height, about-extra) => {
-                            root.row-at(y, row-height, about-extra)
-                        }
-                        unsplit: root.unsplit;
-                        current: root.current;
-                        sort-column: root.sort-column;
-                        sort-ascending: root.sort-ascending;
-                        pick(index) => {
-                            root.pick(index);
-                        }
-                        expand(index) => {
-                            root.expand(index);
-                        }
-                        can-end: root.can-end;
-                        end-name: root.end-name;
-                        end-full: root.end-full;
-                        nothing: root.nothing;
-                        paused: root.paused;
-                        paused-at: root.paused-at;
-                        strip: root.strip;
-                        strip-error: root.strip-error;
-                        ask-end => {
-                            root.ask-end();
-                        }
-                        ask-kill => {
-                            root.asking = root.asking-kill;
-                        }
-                        pause-clicked => {
-                            root.pause-clicked();
-                        }
-                        key(key) => {
-                            root.key(key);
-                        }
-                        sort(column) => {
-                            root.sort-clicked(column);
-                        }
-                        filtered: root.filtered;
-                        search <=> root.search;
-                        searched(text) => {
-                            root.searched(text);
+                    // The Apps card: the search line, then the table clipped to the card's corners.
+                    Card {
+                        inset: 0;
+                        clip-content: true;
+                        vertical-stretch: 1;
+                        table := Table {
+                            rows: root.rows;
+                            row-at(y, row-height, about-extra) => {
+                                root.row-at(y, row-height, about-extra)
+                            }
+                            unsplit: root.unsplit;
+                            current: root.current;
+                            sort-column: root.sort-column;
+                            sort-ascending: root.sort-ascending;
+                            pick(index) => {
+                                root.pick(index);
+                            }
+                            expand(index) => {
+                                root.expand(index);
+                            }
+                            can-end: root.can-end;
+                            end-name: root.end-name;
+                            end-full: root.end-full;
+                            nothing: root.nothing;
+                            paused: root.paused;
+                            paused-at: root.paused-at;
+                            strip: root.strip;
+                            strip-error: root.strip-error;
+                            ask-end => {
+                                root.ask-end();
+                            }
+                            ask-kill => {
+                                root.asking = root.asking-kill;
+                            }
+                            pause-clicked => {
+                                root.pause-clicked();
+                            }
+                            key(key) => {
+                                root.key(key);
+                            }
+                            sort(column) => {
+                                root.sort-clicked(column);
+                            }
+                            filtered: root.filtered;
+                            search <=> root.search;
+                            searched(text) => {
+                                root.searched(text);
+                            }
                         }
                     }
                 }
@@ -4253,9 +4360,11 @@ export component MainWindow inherits Window {
     }
 
     // Over everything, so neither the cards nor the rows cover them.
-    if tiles.tip.shown: FocusTip {
-        tip: tiles.tip;
-        room: body.inner-x + body.inner-width;
+    // The hover tooltip (#134), clear of SebChat's shadow.
+    if Hover.tip.shown: HoverCard {
+        tip: Hover.tip;
+        room-width: body.visible-width;
+        room-height: body.height - WindowFrame.drop;
     }
     if table.tip.shown: FocusTip {
         tip: table.tip;

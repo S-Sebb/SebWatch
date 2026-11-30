@@ -10,7 +10,10 @@ use slint::{ModelRc, SharedString, VecModel};
 use crate::ending::Endable;
 use crate::history::{History, Measure};
 use crate::icons::Icons;
-use crate::{Bar, Row, RowKind, Segment, SegmentKind, SegmentPart, SwapInfo, TableKey, Tile};
+use crate::{
+    Bar, InfoRow, Row, RowKind, Segment, SegmentKind, SegmentPart, SwapHolder, SwapInfo, TableKey,
+    Tile,
+};
 use sebwatch_core::host::{Host, Native};
 use sebwatch_core::model::{GroupKey, Labels, Zswap};
 
@@ -471,30 +474,11 @@ fn apps(n: usize) -> String {
     format!("{n} app{}", if n == 1 { "" } else { "s" })
 }
 
-/// The closed apps' segment in a bar, when they hold some of it; `note` adds a tooltip line.
-fn closed_segment(
-    closed: &Closed,
-    size: u64,
-    total: u64,
-    place: &str,
-    note: Option<&str>,
-) -> Option<Segment> {
+/// The closed apps' segment in a bar, when they hold some of it.
+fn closed_segment(closed: &Closed, size: u64, total: u64) -> Option<Segment> {
     (size > 0).then(|| {
-        let mut notes = vec![format!(
-            "still charged to {} that have exited",
-            apps(closed.exited.len())
-        )];
-        notes.extend(note.map(String::from));
-        Segment {
-            tip: format!(
-                "{} {place}, {:.0}% of {}",
-                bytes(size),
-                share(size, total) * 100.0,
-                bytes(total)
-            )
-            .into(),
-            ..segment(SegmentKind::Closed, CLOSED_APPS, size, total, &notes)
-        }
+        let notes = [apps(closed.exited.len())];
+        segment(SegmentKind::Closed, CLOSED_APPS, size, total, &notes)
     })
 }
 
@@ -964,7 +948,7 @@ impl View {
             }
             .into(),
             igpu_tip: match app.igpu_percent {
-                None if app.igpu_unreadable => igpu_hidden(&app.name, self.igpu_whole),
+                None if app.igpu_unreadable => igpu_hidden(self.igpu_whole),
                 _ => String::new(),
             }
             .into(),
@@ -1082,22 +1066,18 @@ fn leftover_row(app: &App, net: Option<(u64, u64)>) -> Row {
     if !app.unreadable.is_empty() {
         name += &format!(" · {} unreadable", app.unreadable.len());
     }
-    let mut tip = String::new();
+    let mut lines = Vec::new();
     if app.unattributed_ram + app.unattributed_swap > 0 || !app.unreadable.is_empty() {
-        tip += &memory_left(app);
+        lines.extend(memory_left(app));
     }
     if net.is_some_and(|(rx, tx)| rx + tx > 0) {
-        tip += " Its network traffic here is on connections no running process of the app made.";
+        lines.push("Network: exited processes".to_string());
     }
     if app.over_charge > 0 {
         name += &format!(" · processes show {} more", bytes(app.over_charge));
-        tip += &format!(
-            " Its processes add up to {} more than {} is charged for: they share pages with \
-             other apps' processes, and the kernel charges each shared page to one app.",
-            bytes(app.over_charge),
-            app.name
-        );
+        lines.push(format!("Shared pages: +{}", bytes(app.over_charge)));
     }
+    let tip = lines.join("\n");
     Row {
         kind: RowKind::Kernel,
         depth: 1,
@@ -1111,16 +1091,9 @@ fn leftover_row(app: &App, net: Option<(u64, u64)>) -> Row {
     }
 }
 
-/// The leftover row's sentence on memory: what it holds and whose memory couldn't be read.
-fn memory_left(app: &App) -> String {
-    let mut tip = format!(
-        "Memory charged to {} but to none of its processes",
-        app.name
-    );
-    if !app.unreadable.is_empty() {
-        tip += " it could read";
-    }
-    tip += ": kernel memory and zswap for the app";
+/// The leftover row's lines on memory: what it holds and whose memory couldn't be read.
+fn memory_left(app: &App) -> Vec<String> {
+    let mut lines = vec!["Kernel memory and zswap".to_string()];
     let (denied, failed): (Vec<_>, Vec<_>) = app.unreadable.iter().partition(|u| u.denied);
     let list = |procs: &[&Unreadable]| {
         procs
@@ -1130,20 +1103,12 @@ fn memory_left(app: &App) -> String {
             .join(", ")
     };
     if !denied.is_empty() {
-        let (runs, it) = if denied.len() == 1 {
-            ("runs", "it")
-        } else {
-            ("run", "them")
-        };
-        tip += &format!(
-            ", and {}, which {runs} as another user so SebWatch may not read {it}",
-            list(&denied)
-        );
+        lines.push(format!("Other user: {}", list(&denied)));
     }
     if !failed.is_empty() {
-        tip += &format!(", and {}, whose memory could not be read", list(&failed));
+        lines.push(format!("Unreadable: {}", list(&failed)));
     }
-    tip + "."
+    lines
 }
 
 /// A figure that doesn't apply ("0" is zero, "n/a" a reading that failed).
@@ -1260,13 +1225,7 @@ fn segment(kind: SegmentKind, name: &str, size: u64, total: u64, notes: &[String
         start: 0.0,
         size: bytes(size).into(),
         labelled: share(size, total) >= LABELLED,
-        tip: format!(
-            "{}, {:.0}% of {}",
-            bytes(size),
-            share(size, total) * 100.0,
-            bytes(total)
-        )
-        .into(),
+        tip: format!("{} · {:.0}%", bytes(size), share(size, total) * 100.0).into(),
         notes: strings(notes),
         parts: Default::default(),
         after: Default::default(),
@@ -1281,8 +1240,8 @@ fn describe(segment: &Segment) -> SharedString {
     for note in slint::Model::iter(&segment.notes) {
         text = format!("{text}; {note}");
     }
-    for p in slint::Model::iter(&segment.parts).filter(|p| !p.label.is_empty()) {
-        text = format!("{text}; {}: {}, freed by {}", p.label, p.size, p.hint);
+    for p in slint::Model::iter(&segment.parts) {
+        text = format!("{text}; {}: {}", p.label, p.size);
     }
     for note in slint::Model::iter(&segment.after) {
         text = format!("{text}; {note}");
@@ -1296,25 +1255,12 @@ fn strings(lines: &[String]) -> ModelRc<SharedString> {
     )))
 }
 
-fn app_segment(
-    app: &App,
-    series: usize,
-    size: u64,
-    total: u64,
-    place: &str,
-    notes: Vec<String>,
-) -> Segment {
+fn app_segment(app: &App, series: usize, size: u64, total: u64, notes: Vec<String>) -> Segment {
     Segment {
         kind: SegmentKind::App,
         series: series as i32,
         detail: app.detail.as_str().into(),
-        tip: format!(
-            "{} {place}, {:.0}% of {}",
-            bytes(size),
-            share(size, total) * 100.0,
-            bytes(total)
-        )
-        .into(),
+        tip: format!("{} · {:.0}%", bytes(size), share(size, total) * 100.0).into(),
         notes: strings(&notes),
         key: app.key.as_str().into(),
         ..segment(SegmentKind::App, &short(&app.name), size, total, &[])
@@ -1347,68 +1293,44 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         .map(|app| {
             let mut notes = Vec::new();
             if let Some(zswap) = app.zswap.filter(|&z| z > 0) {
-                notes.push(format!("includes {} compressed in zswap", bytes(zswap)));
+                notes.push(format!("incl. zswap {}", bytes(zswap)));
             }
             if app.swap > 0 {
-                notes.push(format!("{} more is swapped out", bytes(app.swap)));
+                notes.push(format!("swap {}", bytes(app.swap)));
             }
-            app_segment(
-                app,
-                series[app.key.as_str()],
-                app.ram,
-                total,
-                "in RAM",
-                notes,
-            )
+            app_segment(app, series[app.key.as_str()], app.ram, total, notes)
         })
         .collect();
     segments.extend(others(&s.apps, named, |a| a.ram, total));
     let c = &s.closed;
     let in_use = c.ram.saturating_sub(c.shmem + c.kernel + c.zswap);
     let parts = [
-        (
-            "RAM-backed files and shared memory",
-            c.shmem,
-            "deleting it, or closing its program",
-        ),
-        ("Kernel memory", c.kernel, "the kernel, in time"),
-        ("Compressed in zswap", c.zswap, "freeing the pages it holds"),
-        ("In use by running programs", in_use, "closing them"),
+        ("Shared memory", c.shmem),
+        ("Kernel", c.kernel),
+        ("zswap", c.zswap),
+        ("In use", in_use),
     ];
     // Its cache stays in File cache, as every app's does.
-    let after =
-        (c.file_cache > 0).then(|| format!("plus {} counted in File cache", bytes(c.file_cache)));
-    let note = "doesn't free itself when memory runs low";
-    segments.extend(
-        closed_segment(c, c.ram, total, "in RAM", Some(note)).map(|segment| Segment {
+    let after = (c.file_cache > 0).then(|| format!("+{} in File cache", bytes(c.file_cache)));
+    segments.extend(closed_segment(c, c.ram, total).map(|segment| {
+        Segment {
             parts: ModelRc::from(Rc::new(VecModel::from(
-                // The hints' heading first.
-                std::iter::once(SegmentPart {
-                    hint: "freed by".into(),
-                    ..Default::default()
-                })
-                .chain(
-                    parts
-                        .iter()
-                        .filter(|(_, size, _)| *size > 0)
-                        .map(|&(label, size, hint)| SegmentPart {
-                            label: label.into(),
-                            size: bytes(size).into(),
-                            hint: hint.into(),
-                        }),
-                )
-                .collect::<Vec<_>>(),
+                parts
+                    .iter()
+                    .filter(|(_, size)| *size > 0)
+                    .map(|&(label, size)| SegmentPart {
+                        label: label.into(),
+                        size: bytes(size).into(),
+                    })
+                    .collect::<Vec<_>>(),
             ))),
             after: strings(after.as_slice()),
             ..segment
-        }),
-    );
-    let mut cache_notes = vec!["freed when apps need the room".to_string()];
+        }
+    }));
+    let mut cache_notes = Vec::new();
     if s.kernel_caches > 0 {
-        cache_notes.push(format!(
-            "includes {} of kernel caches of file names and details",
-            bytes(s.kernel_caches)
-        ));
+        cache_notes.push(format!("incl. kernel caches {}", bytes(s.kernel_caches)));
     }
     // What the kernel frees on its own sits last, next to Free.
     segments.extend([
@@ -1417,7 +1339,7 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
             LABELS.compressed,
             s.zswap_pool,
             total,
-            &["compressed memory no app is charged for".into()],
+            &[],
         ),
         if s.unsplit.is_some() {
             segment(
@@ -1425,16 +1347,10 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
                 "Used, not split by app",
                 s.kernel,
                 total,
-                &["this system can't charge memory to apps".into()],
+                &[],
             )
         } else {
-            segment(
-                SegmentKind::Kernel,
-                LABELS.kernel,
-                s.kernel,
-                total,
-                &["includes memory no app could be charged for".into()],
-            )
+            segment(SegmentKind::Kernel, LABELS.kernel, s.kernel, total, &[])
         },
         segment(
             SegmentKind::Cache,
@@ -1462,7 +1378,7 @@ fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         .iter()
         .map(|app| {
             let c = series[app.key.as_str()];
-            app_segment(app, c, app.swap, total, "in swap", Vec::new())
+            app_segment(app, c, app.swap, total, Vec::new())
         })
         .collect();
     let used = swap_used(s);
@@ -1470,13 +1386,7 @@ fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         segments.push(segment(SegmentKind::Other, "Used swap", used, total, &[]));
     }
     segments.extend(others(&s.apps, named, |a| a.swap, total));
-    segments.extend(closed_segment(
-        &s.closed,
-        s.closed.swap,
-        total,
-        "in swap",
-        None,
-    ));
+    segments.extend(closed_segment(&s.closed, s.closed.swap, total));
     segments.push(segment(
         SegmentKind::Free,
         "Free swap",
@@ -1527,38 +1437,39 @@ fn swap_label(app: &App) -> String {
     }
 }
 
-/// The Swap title's popup, "Memory pressure and swap"; `most` is the swap bar's apps, most swap
-/// first. Wording approved in the mockup of #11.
+/// The Swap title's popup, "Memory pressure and swap": pressure, swap and where it is, then the
+/// apps with the most swap (`most`, most first) with the RAM and swap closing each would free.
 fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
     let used = swap_used(s);
-    let (level, waited) = match s.pressure {
-        None => ("", String::new()),
-        Some(p) => match pressure(p) {
-            Pressure::High => (
-                "High:",
-                format!(
-                    "apps spent {p:.0}% of the last 10 s waiting for memory, so they feel slow."
-                ),
-            ),
-            Pressure::Some => (
-                "Some:",
-                format!("apps spent {p:.0}% of the last 10 s waiting for memory."),
-            ),
-            Pressure::None => ("None:", "no app waited for memory in the last 10 s.".into()),
-        },
+    let row = |key: &str, strong: &str, value: String| InfoRow {
+        key: key.into(),
+        strong: strong.into(),
+        value: value.into(),
     };
-    let zswap = match &s.zswap {
-        _ if used == 0 => String::new(),
-        Some(z) => format!(
-            "Holds {} of it compressed in {} of RAM, saving {}. The other {} is in the swapfile on disk, slower to bring back.",
-            bytes(z.stored),
-            bytes(z.pool),
-            bytes(z.stored.saturating_sub(z.pool)),
-            bytes(used.saturating_sub(z.stored)),
-        ),
-        None => "All of it is in the swapfile on disk, slow to bring back.".into(),
-    };
-    let top: Vec<Segment> = most
+    let mut rows = Vec::new();
+    if let Some(p) = s.pressure {
+        let level = match pressure(p) {
+            Pressure::High => "High",
+            Pressure::Some => "Some",
+            Pressure::None => "None",
+        };
+        rows.push(row("Pressure", level, format!("· {p:.0}% waiting")));
+    }
+    rows.push(row(
+        "Swap",
+        "",
+        format!("{} of {}", bytes(used), bytes(s.swap_total)),
+    ));
+    if used > 0 {
+        let stored = s.zswap.as_ref().map_or(0, |z| z.stored);
+        if let Some(z) = &s.zswap {
+            let zswap = format!("{} in {} of RAM", bytes(z.stored), bytes(z.pool));
+            rows.push(row("zswap", "", zswap));
+        }
+        rows.push(row("On disk", "", bytes(used.saturating_sub(stored))));
+    }
+    // RAM in use and swap, not file cache: the kernel frees that anyway when it needs to.
+    let top: Vec<SwapHolder> = most
         .iter()
         .take(MOST_IN_SWAP)
         .map(|app| {
@@ -1566,37 +1477,20 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
                 Some(&c) => (SegmentKind::App, c as i32),
                 None => (SegmentKind::Other, 0),
             };
-            Segment {
+            SwapHolder {
                 kind,
                 series: colour,
                 name: swap_label(app).into(),
-                size: bytes(app.swap).into(),
-                ..Default::default()
+                ram: bytes(app.ram).into(),
+                swap: bytes(app.swap).into(),
             }
         })
         .collect();
-    // RAM in use and swap, not file cache: the kernel frees that anyway when it needs to.
-    let closing = most.first().map_or(String::new(), |app| {
-        format!(
-            "Closing {} would free {} of RAM and {} of swap.",
-            swap_label(app),
-            bytes(app.ram),
-            bytes(app.swap)
-        )
-    });
     SwapInfo {
+        title: "Memory pressure and swap".into(),
         high: s.pressure.is_some_and(|p| pressure(p) == Pressure::High),
-        level: level.into(),
-        pressure: waited.into(),
-        swap: format!(
-            "{} of {} used. When RAM runs short, Linux moves memory that apps haven't used lately out of RAM.",
-            bytes(used),
-            bytes(s.swap_total)
-        )
-        .into(),
-        zswap: zswap.into(),
+        rows: ModelRc::from(Rc::new(VecModel::from(rows))),
         top: ModelRc::from(Rc::new(VecModel::from(top))),
-        closing: closing.into(),
     }
 }
 
@@ -1618,17 +1512,10 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
         .map(|app| {
             let notes: Vec<String> = app
                 .gpu_percent
-                .map(|p| format!("{} of the GPU's time", percent(p)))
+                .map(|p| format!("GPU {}", percent(p)))
                 .into_iter()
                 .collect();
-            app_segment(
-                app,
-                series[app.key.as_str()],
-                vram(app),
-                total,
-                "in VRAM",
-                notes,
-            )
+            app_segment(app, series[app.key.as_str()], vram(app), total, notes)
         })
         .collect();
     segments.extend(others(&s.apps, named, vram, total));
@@ -1644,7 +1531,7 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
             },
             unattributed,
             total,
-            &["used, but by no app's process".into()],
+            &[],
         ));
     }
     segments.push(segment(
@@ -1675,22 +1562,10 @@ fn igpu_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
         .map(|app| {
             let notes: Vec<String> = app
                 .igpu_percent
-                .map(|p| format!("{} of the GPU's time", percent(p)))
+                .map(|p| format!("GPU {}", percent(p)))
                 .into_iter()
                 .collect();
-            let place = if igpu.dedicated > 0 {
-                "held for the GPU"
-            } else {
-                "of RAM held for the GPU"
-            };
-            app_segment(
-                app,
-                series[app.key.as_str()],
-                memory(app),
-                total,
-                place,
-                notes,
-            )
+            app_segment(app, series[app.key.as_str()], memory(app), total, notes)
         })
         .collect();
     segments.extend(others(&s.apps, named, memory, total));
@@ -1736,14 +1611,6 @@ fn tile(name: &str, value: String, unit: String, graph: Option<(&History, Measur
         graphed: graph.is_some(),
         line: line.into(),
         area: area.into(),
-        about: match name {
-            "CPU" => "Cores busy over the last 2 s; the line shows the last minute.",
-            "GPU" => "How busy each GPU was over the last 2 s.",
-            "VRAM" => "Dedicated GPU memory in use by apps and the driver.",
-            "Disk" => "Data read and written per second on all disks.",
-            other => unreachable!("no tile named {other}"),
-        }
-        .into(),
         ..Tile::default()
     }
 }
@@ -1785,17 +1652,10 @@ fn tiles(s: &Snapshot, history: &History) -> Vec<Tile> {
                 (percent(nvidia), "NVIDIA")
             };
             let graph = (!s.gpu_asleep).then_some((history, Measure::Gpu));
-            let mut gpu = match &s.igpu {
+            let gpu = match &s.igpu {
                 Some(igpu) => igpu_tile(igpu, history, tile("GPU", value, unit.into(), graph)),
                 None => tile("GPU", value, unit.into(), graph),
             };
-            if s.gpu_asleep {
-                gpu.about = format!(
-                    "{}\nAsleep: powered down, and SebWatch doesn't wake it.",
-                    gpu.about
-                )
-                .into();
-            }
             tiles.push(gpu);
         } else if let Some(igpu) = &s.igpu {
             tiles.push(igpu_tile(igpu, history, Tile::default()));
@@ -1879,15 +1739,13 @@ fn cores(n: f32) -> String {
 
 /// Why an app's Intel or AMD GPU figure is "n/a": its processes run with extra privileges (KWin),
 /// so the kernel keeps their GPU clients from other programs.
-fn igpu_hidden(name: &str, tile_counts_it: bool) -> String {
+fn igpu_hidden(tile_counts_it: bool) -> String {
     let tile = if tile_counts_it {
-        " The GPU tile still counts it."
+        "\nIn the GPU tile"
     } else {
         ""
     };
-    format!(
-        "{name} hides its GPU use: it runs with extra privileges, so its GPU figures can't be read.{tile}"
-    )
+    format!("Privileged: unreadable{tile}")
 }
 
 fn percent(n: f32) -> String {
@@ -1976,11 +1834,6 @@ mod tests {
             ),
             ("", "GPU asleep")
         );
-        // The GPU tile's explanation adds what asleep means (#41).
-        assert_eq!(
-            asleep.tiles[1].about,
-            "How busy each GPU was over the last 2 s.\nAsleep: powered down, and SebWatch doesn't wake it."
-        );
         // Its graphs go (the Intel GPU's stays); CPU and Disk keep theirs.
         let graphed: Vec<_> = asleep.tiles.iter().map(|t| t.graphed).collect();
         assert_eq!(graphed, [true, true, false, true]);
@@ -2017,8 +1870,7 @@ mod tests {
         // KWin's clients can't be read: unknown, not none, and the cell says why.
         assert_eq!(cell(&shown, "KWin"), (NA.into(), "1%".into()));
         let kwin = shown.rows.iter().find(|r| r.name == "KWin").unwrap();
-        assert!(kwin.igpu_tip.starts_with("KWin hides its GPU use"));
-        assert!(kwin.igpu_tip.ends_with("The GPU tile still counts it."));
+        assert_eq!(kwin.igpu_tip, "Privileged: unreadable\nIn the GPU tile");
         let zen = shown.rows.iter().find(|r| r.name == "Zen Browser").unwrap();
         assert_eq!(zen.igpu_tip, "");
         assert_eq!(cell(&shown, "Discord"), (NONE.into(), NONE.into()));
@@ -2144,51 +1996,53 @@ mod tests {
         s.pressure = Some(18.0);
         let info = View::default().update(s).swap_info;
         assert!(info.high);
-        assert_eq!(info.level, "High:");
-        assert_eq!(
-            info.pressure,
-            "apps spent 18% of the last 10 s waiting for memory, so they feel slow."
-        );
+        assert_eq!(popup_lines(&info)[0], "Pressure: High · 18% waiting");
+    }
+
+    fn popup_lines(info: &SwapInfo) -> Vec<String> {
+        slint::Model::iter(&info.rows)
+            .map(|r| match r.strong.as_str() {
+                "" => format!("{}: {}", r.key, r.value),
+                strong => format!("{}: {strong} {}", r.key, r.value),
+            })
+            .collect()
     }
 
     #[test]
-    fn swap_popup_names_the_app_with_most_swap_and_what_closing_it_frees() {
-        // Claude agents has the most RAM, the emulator the most swap.
+    fn swap_popup_says_where_swap_is_and_what_closing_its_holders_frees() {
+        // 15.6 GB in swap: 6.1 GB of it in zswap, the rest on disk.
         let info = View::default().update(crate::sample::snapshot()).swap_info;
+        assert_eq!(info.title, "Memory pressure and swap");
         assert!(!info.high);
+        assert_eq!(
+            popup_lines(&info),
+            [
+                "Pressure: None · 0% waiting",
+                "Swap: 15.6 GB of 32.0 GB",
+                "zswap: 6.1 GB in 1.9 GB of RAM",
+                "On disk: 9.5 GB"
+            ]
+        );
+        // Claude agents has the most RAM, the emulator the most swap. Each with its RAM in use
+        // (zswap share included) and swap; the emulator's 26 MB of file cache left out.
         let top: Vec<_> = slint::Model::iter(&info.top)
-            .map(|s| format!("{} {}", s.name, s.size))
+            .map(|s| format!("{} {} {}", s.name, s.ram, s.swap))
             .collect();
         assert_eq!(
             top,
             [
-                "Android emulator · guide35 2.9 GB",
-                "Claude agents 1.8 GB",
-                "Steam 1.6 GB"
+                "Android emulator · guide35 2.6 GB 2.9 GB",
+                "Claude agents 3.2 GB 1.8 GB",
+                "Steam 432 MB 1.6 GB"
             ]
         );
-        // Its RAM in use (zswap share included) and swap; its 26 MB of file cache left out.
-        assert_eq!(
-            info.closing,
-            "Closing Android emulator · guide35 would free 2.6 GB of RAM and 2.9 GB of swap."
-        );
-        assert_eq!(
-            info.zswap,
-            "Holds 6.1 GB of it compressed in 1.9 GB of RAM, saving 4.2 GB. The other 9.5 GB is in the swapfile on disk, slower to bring back."
-        );
-        // Nothing in swap: no app to close.
+        // Nothing in swap: no apps, no zswap, nothing on disk.
         let mut s = crate::sample::snapshot();
         s.apps.iter_mut().for_each(|a| a.swap = 0);
         s.closed.swap = 0;
         let info = View::default().update(s).swap_info;
-        assert_eq!(
-            (
-                slint::Model::row_count(&info.top),
-                info.closing.as_str(),
-                info.zswap.as_str()
-            ),
-            (0, "", "")
-        );
+        assert_eq!(slint::Model::row_count(&info.top), 0);
+        assert_eq!(&popup_lines(&info)[1..], ["Swap: 0 of 32.0 GB"]);
     }
 
     #[test]
@@ -2646,17 +2500,13 @@ mod tests {
                 closed.size.as_str(),
                 closed.tip.as_str()
             ),
-            (CLOSED_APPS, "276 MB", "276 MB in RAM, 2% of 15.3 GB")
+            (CLOSED_APPS, "276 MB", "276 MB · 2%")
         );
-        // Each part with what frees it; zswap, holding none, left out.
+        // Each part; zswap, holding none, left out.
         assert_eq!(
             closed.description,
-            "276 MB in RAM, 2% of 15.3 GB; still charged to 3 apps that have exited; \
-             doesn't free itself when memory runs low; \
-             RAM-backed files and shared memory: 96 MB, freed by deleting it, or closing its program; \
-             Kernel memory: 168 MB, freed by the kernel, in time; \
-             In use by running programs: 12 MB, freed by closing them; \
-             plus 534 MB counted in File cache"
+            "276 MB · 2%; 3 apps; Shared memory: 96 MB; Kernel: 168 MB; In use: 12 MB; \
+             +534 MB in File cache"
         );
         // The apps' and closed apps' kernel caches moved into File cache; Kernel is as it was.
         let sizes = |i: usize| {
@@ -2666,11 +2516,11 @@ mod tests {
             )
         };
         let (cache, kernel) = (memory.len() - 2, memory.len() - 3);
-        assert_eq!(sizes(cache), ("2.5 GB".to_string(), 2));
+        assert_eq!(sizes(cache), ("2.5 GB".to_string(), 1));
         assert_eq!(sizes(kernel).0, "640 MB");
         assert_eq!(
-            slint::Model::row_data(&memory[cache].notes, 1).unwrap(),
-            "includes 380 MB of kernel caches of file names and details"
+            slint::Model::row_data(&memory[cache].notes, 0).unwrap(),
+            "incl. kernel caches 380 MB"
         );
 
         view.toggle(CLOSED);
@@ -2723,11 +2573,7 @@ mod tests {
         let none = leftover(|a| a.unreadable.clear());
         assert_eq!(none.name, "Not attributed to processes");
         assert_eq!(none.ram, "1.2 GB");
-        assert_eq!(
-            none.tip,
-            "Memory charged to Android emulator but to none of its processes: kernel memory and \
-             zswap for the app."
-        );
+        assert_eq!(none.tip, "Kernel memory and zswap");
 
         let some = leftover(|a| {
             a.unreadable.push(Unreadable {
@@ -2739,9 +2585,7 @@ mod tests {
         assert_eq!(some.name, "Not attributed to processes · 2 unreadable");
         assert_eq!(
             some.tip,
-            "Memory charged to Android emulator but to none of its processes it could read: \
-             kernel memory and zswap for the app, and adb (4130302), which runs as another user \
-             so SebWatch may not read it, and helper (7), whose memory could not be read."
+            "Kernel memory and zswap\nOther user: adb (4130302)\nUnreadable: helper (7)"
         );
 
         let over = leftover(|a| {
@@ -2754,11 +2598,15 @@ mod tests {
             "Not attributed to processes · processes show 12 MB more"
         );
         assert_eq!(over.ram, "0");
-        assert!(over.tip.ends_with(
-            "Its processes add up to 12 MB more than Android emulator is charged for: they \
-             share pages with other apps' processes, and the kernel charges each shared page to \
-             one app."
-        ));
+        assert_eq!(over.tip, "Kernel memory and zswap\nShared pages: +12 MB");
+
+        let shared_only = leftover(|a| {
+            a.unreadable.clear();
+            a.unattributed_ram = 0;
+            a.unattributed_swap = 0;
+            a.over_charge = 12 * 1024 * 1024;
+        });
+        assert_eq!(shared_only.tip, "Shared pages: +12 MB");
     }
 
     fn tile_texts(shown: &Shown) -> Vec<(String, String, bool)> {
@@ -2815,10 +2663,9 @@ mod tests {
         assert_eq!(rates("zen"), pair("1.9 MB/s", "9.8 KB/s"));
         // The app's traffic its processes don't account for.
         assert_eq!(rates("Not attributed"), pair("504 KB/s", "51 KB/s"));
-        assert!(
-            row("Not attributed")
-                .2
-                .starts_with("Memory charged to Zen Browser")
+        assert_eq!(
+            row("Not attributed").2,
+            "Kernel memory and zswap\nNetwork: exited processes"
         );
 
         // Traffic alone doesn't add the row: it would come and go with the rates.
