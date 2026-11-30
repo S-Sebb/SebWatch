@@ -144,6 +144,55 @@ fn find(pixels: &[Rgb8Pixel], width: u32, colour: slint::Color) -> (f32, f32) {
 
 /// End and Kill on the sample: its processes in a /proc of their own, so selecting one offers
 /// End and Kill, and nothing on this PC can be ended.
+/// The GPU page's bars and their legends: each bar's top and height, then its legend's top and
+/// bottom, the first bar's from the page's top and the rest from its bottom, as the gap between
+/// gives way to a short SebChat window (#134). Panics should a legend run past the page.
+fn gpu_page(ui: &MainWindow) -> Vec<(String, f32)> {
+    let panel = ElementHandle::find_by_accessible_label(ui, "GPU")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::TabPanel))
+        .unwrap();
+    let (top, height) = (panel.absolute_position().y, panel.size().height);
+    let span = |e: &ElementHandle| (e.absolute_position().y - top, e.size().height);
+    let bars: Vec<_> = panel
+        .query_descendants()
+        .match_accessible_role(AccessibleRole::List)
+        .find_all();
+    let texts: Vec<_> = panel
+        .query_descendants()
+        .match_accessible_role(AccessibleRole::Text)
+        .find_all()
+        .iter()
+        .map(span)
+        .collect();
+    let mut out = vec![];
+    for (i, bar) in bars.iter().enumerate() {
+        let name = bar.accessible_label().unwrap_or_default();
+        let name = name.split(',').next().unwrap_or_default().to_string();
+        let (y, h) = span(bar);
+        let next = bars.get(i + 1).map_or(f32::INFINITY, |b| span(b).0);
+        // The legend: the text below the bar, above the next bar's title.
+        let legend: Vec<_> = texts
+            .iter()
+            .filter(|(t, _)| *t >= y + h && *t < next - 24.0)
+            .collect();
+        let start = legend.iter().map(|(t, _)| *t).fold(f32::INFINITY, f32::min);
+        let end = legend.iter().map(|(t, h)| t + h).fold(0.0, f32::max);
+        assert!(
+            end <= height,
+            "{name}'s legend runs {} px past the GPU page",
+            end - height
+        );
+        let from = |at: f32| if i == 0 { at } else { height - at };
+        out.extend([
+            (format!("{name} bar's top"), from(y)),
+            (format!("{name} bar's height"), h),
+            (format!("{name} legend's top"), from(start)),
+            (format!("{name} legend's bottom"), from(end)),
+        ]);
+    }
+    out
+}
+
 fn sample_system() -> crate::ending::System {
     let root = std::env::temp_dir().join(format!("sebwatch-shots-{}", std::process::id()));
     for pid in [4130176, 4130291, 4130195] {
@@ -1386,11 +1435,19 @@ fn sebchat_lines_up_with_breeze() {
                         height as f32 - f.absolute_position().y - f.size().height
                     }),
                 ));
+                if page == 1 {
+                    down.extend(
+                        gpu_page(&ui)
+                            .into_iter()
+                            .map(|(what, at)| (format!("GPU page, {width}×{height}: {what}"), at)),
+                    );
+                }
             }
             ui.set_page(0);
         }
         // The GPU page the tallest, just past the pages' floor: its bars the RAM page's, the
-        // first with a legend row more; its gap gives way too.
+        // first with a legend row more. Measured on the RAM page, as switching pages moves
+        // nothing.
         let short = Shot {
             width: 1600 + drop,
             height: 480 + drop,
@@ -1414,6 +1471,12 @@ fn sebchat_lines_up_with_breeze() {
         ui.set_vram(long);
         ui.set_igpu_memory(swap.clone());
         ui.set_has_igpu(true);
+        // Where it is tallest, SebChat's GPU page gives up its gap and bar height instead, so
+        // only nothing past its end is checked.
+        ui.set_page(1);
+        short.render();
+        gpu_page(&ui);
+        ui.set_page(0);
         short.render();
         let field =
             ElementHandle::find_by_accessible_label(&ui, "Search apps, groups or PIDs").next();

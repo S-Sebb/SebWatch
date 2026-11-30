@@ -72,11 +72,12 @@ export global Theme {
     out property <color> kernel: self.picnic ? #5B331C : self.dark ? #c8cdd2 : #404850;
     out property <color> kernel-ink: self.picnic ? #FFF7E8 : self.dark ? #232629 : #ffffff;
 
-    // Breeze: the desktop's 10 pt sans. SebChat: Nunito Bold (marked 600) at 13 px.
+    // Breeze: the desktop's 10 pt sans. SebChat: Nunito Bold (marked 600) at 13.5 px
+    // (small text 12.4 px): its smaller x-height reads like Breeze's at the same line heights.
     out property <string> font: self.picnic ? "Nunito" : "";
     out property <int> weight: self.picnic ? 600 : 400;
-    out property <length> font-size: self.picnic ? 13px : 13.33px;
-    out property <length> small: 12px;
+    out property <length> font-size: self.picnic ? 13.5px : 13.33px;
+    out property <length> small: self.picnic ? 12.4px : 12px;
     // Section titles: Breeze bold body text, SebChat Jersey 10 at twice its pixel grid, which keeps
     // it crisp; its line is cut to Breeze's (`title-line`), as its leading is empty (#132).
     out property <string> title-font: self.picnic ? "Jersey 10" : "";
