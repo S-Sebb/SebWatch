@@ -1,10 +1,25 @@
-//! The arithmetic every platform shares: rates from two samples one refresh apart, and the
-//! drill-down rows that add up to their app.
+//! The arithmetic every platform shares: rates from two samples one refresh apart, the
+//! drill-down rows that add up to their app, and memory parts fitted to total RAM.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use crate::model::{CpuIoSample, DrillDown, GroupKey, GroupRows, ProcessRow, ProcessSample, Rates};
+
+/// Memory parts read moments apart can claim more than `total`: the excess comes off `free`,
+/// then `cache`, so the parts sum to `total` again. Returns `free` and `cache` fitted, and the
+/// remainder of `total` after every part (0 where they claimed more).
+pub fn fit_to_total(total: u64, free: u64, cache: u64, rest: u64) -> (u64, u64, u64) {
+    let claimed = free + cache + rest;
+    let excess = claimed.saturating_sub(total);
+    let off_free = excess.min(free);
+    let off_cache = (excess - off_free).min(cache);
+    (
+        free - off_free,
+        cache - off_cache,
+        total.saturating_sub(claimed),
+    )
+}
 
 /// Rates per group over `elapsed`, for the groups in `cur`. A group that is new since `prev`
 /// shows zero this round (disk unknown without counters): its counters hold its whole

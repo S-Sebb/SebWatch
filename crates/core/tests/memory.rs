@@ -123,6 +123,45 @@ fn fixture_sums_exactly_to_mem_total() {
 }
 
 #[test]
+fn parts_that_claim_more_than_mem_total_take_it_off_free_then_file_cache() {
+    // MemFree and the charges are read moments apart (#147). The apps hold 26_050 of RAM in use
+    // and the closed-apps entry's cache, zswap 848 and running apps' file cache 4_150.
+    let over = |total_kb: u64, free_kb: u64| {
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures = escaped_fixture(dir.path());
+        let meminfo = fixtures.join("proc/meminfo");
+        let text = std::fs::read_to_string(&meminfo)
+            .unwrap()
+            .replace(
+                "MemTotal:            100 kB",
+                &format!("MemTotal: {total_kb} kB"),
+            )
+            .replace(
+                "MemFree:              50 kB",
+                &format!("MemFree: {free_kb} kB"),
+            );
+        std::fs::write(&meminfo, text).unwrap();
+        let m = read(&fixtures.join("cgroup"), &fixtures.join("proc")).unwrap();
+        let apps: u64 = m.apps.iter().map(|a| a.ram + a.file_cache).sum();
+        let parts = apps + m.free + m.zswap_pool + m.system_caches + m.kernel_and_drivers;
+        assert_eq!(parts, m.total);
+        assert_eq!((m.kernel_and_drivers, m.system_caches), (0, 0));
+        let caches: Vec<u64> = m.apps.iter().map(|a| a.file_cache).collect();
+        (m.free, caches)
+    };
+    // Free covers the excess.
+    let excess = 80 * 1024 + 26_050 + 848 + 4_150 - 102_400;
+    assert_eq!(
+        over(100, 80),
+        (80 * 1024 - excess, vec![2_000, 0, 450, 1_700, 3_800])
+    );
+    // It doesn't: the rest comes off the biggest file cache; the closed apps keep theirs.
+    let excess = 10 * 1024 + 26_050 + 848 + 4_150 - 30 * 1024;
+    let cut = excess - 10 * 1024;
+    assert_eq!(over(30, 10), (0, vec![2_000 - cut, 0, 450, 1_700, 3_800]));
+}
+
+#[test]
 fn reclaimable_slab_is_file_cache_without_a_kernel_total() {
     // Linux 5.15's memory.stat lists slab_reclaimable but no kernel total.
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory-5.15");

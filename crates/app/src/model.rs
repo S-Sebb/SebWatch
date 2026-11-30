@@ -18,7 +18,7 @@ use sebwatch_core::host::{Host, Native};
 use sebwatch_core::model::{Capabilities, GroupKey, Labels, Zswap};
 
 /// The names of the rows whose sources differ by platform.
-const LABELS: Labels = <Native as Host>::LABELS;
+pub(crate) const LABELS: Labels = <Native as Host>::LABELS;
 
 /// Apps each bar names; the rest are its "Other apps".
 const NAMED: usize = 5;
@@ -1293,10 +1293,15 @@ fn app_segment(app: &App, series: usize, size: u64, total: u64, notes: Vec<Strin
     }
 }
 
-/// Each segment starts where the ones before it end.
-fn stack(segments: &mut [Segment]) {
+/// Each segment starts where the ones before it end; empty ones are left out, bar and legend.
+/// Parts read moments apart can claim more than the bar's total: their shares then shrink to
+/// fit, so the bar never runs past its card.
+fn stack(segments: &mut Vec<Segment>) {
+    segments.retain(|s| s.fraction > 0.0);
+    let scale = 1.0 / segments.iter().map(|s| s.fraction).sum::<f32>().max(1.0);
     let mut start = 0.0;
     for segment in segments {
+        segment.fraction *= scale;
         segment.start = start;
         segment.description = describe(segment);
         start += segment.fraction;
@@ -1850,6 +1855,22 @@ mod tests {
             .map(|seg| seg.fraction)
             .sum();
         assert!((sum - 1.0).abs() < 1e-4, "swap bar sums to {sum}");
+
+        // #147: parts that claim more than total RAM shrink to fit, and an empty part leaves
+        // the bar and its legend.
+        let mut s = crate::sample::snapshot();
+        s.free = s.ram_total;
+        s.kernel = 0;
+        let shown = View::default().update(s);
+        let segments: Vec<_> = slint::Model::iter(&shown.memory.segments).collect();
+        let sum: f32 = segments.iter().map(|seg| seg.fraction).sum();
+        assert!((sum - 1.0).abs() < 1e-4, "RAM bar sums to {sum}");
+        assert!(segments.iter().all(|seg| seg.kind != SegmentKind::Kernel));
+        let free = segments.last().unwrap();
+        assert_eq!(
+            (free.name.as_str(), free.size.as_str()),
+            ("Free", "15.3 GB")
+        );
     }
 
     #[test]

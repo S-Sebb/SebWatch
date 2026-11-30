@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io;
 
 use super::ntprocess::NtProcess;
+use crate::accounting::fit_to_total;
 use crate::model::{AppMemory, GroupKey, MemorySnapshot};
 
 /// The system-wide figures, in bytes.
@@ -68,18 +69,19 @@ pub fn snapshot(
         .collect();
     apps.sort_by(|a, b| b.ram.cmp(&a.ram).then_with(|| a.name.cmp(&b.name)));
     let apps_ram: u64 = apps.iter().map(|a| a.ram).sum();
-    // The lists and the working sets are read moments apart and can claim more than there is:
-    // the excess comes off Free, then File cache, so the parts still sum to the total.
-    let claimed = system.free + system.standby + compressed + apps_ram;
-    let excess = claimed.saturating_sub(system.total);
-    let free = system.free.saturating_sub(excess);
-    let standby = system.standby - excess.saturating_sub(system.free).min(system.standby);
+    // The lists and the working sets are read moments apart and can claim more than there is.
+    let (free, standby, kernel_and_drivers) = fit_to_total(
+        system.total,
+        system.free,
+        system.standby,
+        compressed + apps_ram,
+    );
     MemorySnapshot {
         total: system.total,
         apps,
         free,
         zswap_pool: compressed,
-        kernel_and_drivers: system.total.saturating_sub(claimed),
+        kernel_and_drivers,
         system_caches: standby,
         kernel_caches: 0,
         available: system.available,
