@@ -1305,16 +1305,16 @@ fn sebchat_lines_up_with_breeze() {
         )
     };
     // #134: the ☰ menu's fill, its left and right edges within the 2 px SebChat's thicker
-    // frame takes, also maximised; the swap popup's muted keys' left edge (within SebChat's
-    // fonts) and its width. Then, in short windows (as `scripts/screenshots` draws them, the
-    // page scrolling) with each page shown, how far the search field's bottom lies above the
-    // window's bottom edge: compared below with the heights, as it depends on the font.
+    // frame takes, also maximised; the swap popup's left edge and its width. Then, in short
+    // windows (as `scripts/screenshots` draws them, the page scrolling) with each page shown,
+    // how far the search field's bottom lies above the window's bottom edge: compared below
+    // with the heights, as it depends on the font.
     type Checks = Vec<(String, f32, f32)>;
     let popups = |shot: &Shot, drop: u32| -> (Checks, Vec<(String, f32)>) {
-        // Where the pixels that turn this colour when a popup opens lie across: the menu's fill,
-        // or the swap popup's muted keys (its fill is the card's colour in SebChat). Elements in
-        // a popup report positions within the popup, not the window.
-        let bounds = |at: &Shot, button: &str, colour: slint::Color| {
+        // Where the pixels that a popup's opening changes lie across, or only those it turns this
+        // colour: the menu's fill. Elements in a popup report positions within the popup, not
+        // the window.
+        let bounds = |at: &Shot, button: &str, colour: Option<slint::Color>| {
             let closed = at.render();
             let e = ElementHandle::find_by_accessible_label(&ui, button)
                 .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
@@ -1328,7 +1328,10 @@ fn sebchat_lines_up_with_breeze() {
                 .map_or(0.0, |e| e.size().width);
             at.tap(Key::Escape);
             let xs: Vec<u32> = (0..open.len())
-                .filter(|&i| same(open[i], colour) && !same(closed[i], colour))
+                .filter(|&i| match colour {
+                    Some(c) => same(open[i], c) && !same(closed[i], c),
+                    None => open[i] != closed[i],
+                })
                 .map(|i| i as u32 % at.width)
                 .collect();
             let (left, right) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
@@ -1336,9 +1339,8 @@ fn sebchat_lines_up_with_breeze() {
         };
         let theme = ui.global::<Theme>();
         let frame = ui.global::<WindowFrame>();
-        let [menu_left, menu_right, _] = bounds(shot, "Menu", theme.get_popup());
-        let [swap_left, _, swap_width] =
-            bounds(shot, "Memory pressure and swap", theme.get_muted());
+        let [menu_left, menu_right, _] = bounds(shot, "Menu", Some(theme.get_popup()));
+        let [swap_left, _, swap_width] = bounds(shot, "Memory pressure and swap", None);
         // Maximised: no shadow, so the window is the size it is seen at.
         frame.set_maximized(true);
         let full = Shot {
@@ -1349,14 +1351,14 @@ fn sebchat_lines_up_with_breeze() {
         };
         full.window
             .set_size(PhysicalSize::new(full.width, full.height));
-        let [max_left, max_right, _] = bounds(&full, "Menu", theme.get_popup());
+        let [max_left, max_right, _] = bounds(&full, "Menu", Some(theme.get_popup()));
         frame.set_maximized(false);
         let across: Checks = vec![
             ("menu's left".into(), menu_left, 3.0),
             ("menu's right".into(), menu_right, 3.0),
             ("maximised menu's left".into(), max_left, 3.0),
             ("maximised menu's right".into(), max_right, 3.0),
-            ("swap popup's keys' left".into(), swap_left, 3.0),
+            ("swap popup's left".into(), swap_left, 0.0),
             ("swap popup's width".into(), swap_width, 0.0),
         ];
         let mut down = vec![];

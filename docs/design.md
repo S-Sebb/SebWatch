@@ -159,9 +159,10 @@ message in place of the table (#38).
 
 **Keyboard and screen readers.** Tab goes from the menu button to the tiles, the search field, End,
 Kill and Pause, the column headers and the table. The tiles are one Tab stop and the headers
-another: the arrows move inside each, and Enter or Space on a header sorts by it. Every tile and
-column header says in one sentence what its number measures (#41): in the bars' tooltip style on
-hover, at once when it has the keyboard focus, and as its accessible description. In the table, Up
+another: the arrows move inside each, and Enter or Space on a header sorts by it. A column header
+whose figure needs it has a short note ("incl. kernel memory and zswap" on RAM in use, "1.00 = one
+core" on CPU (cores); #41, #134): in the bars' tooltip style on hover, at once when it has the
+keyboard focus, and as its accessible description. In the table, Up
 and Down move the focus, Home and End go to the ends, Right and Left (or Enter and Space) expand
 and fold apps, the fold and Closed apps; the focus follows its row when a refresh reorders the rows
 or a search narrows them. A focused row with a tooltip (an app's "Not attributed to processes" row)

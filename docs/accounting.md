@@ -267,10 +267,9 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
     (`kwin_wayland` holds `CAP_SYS_NICE`) is one, so its compositing, usually most of the
     iGPU's work, is not in its row. An app with an unreadable process whose readable clients
     were idle shows "n/a" rather than "—" or "0" (KWin); hovering the cell, and its row's
-    accessible text, say why: "KWin hides its GPU use: it runs with extra privileges, so its
-    GPU figures can't be read. The GPU tile still counts it." (the last sentence only where the
-    tile's figure comes from the driver). Other users'
-    processes (system services) aren't looked at and show "—".
+    accessible text, say why: "Privileged: unreadable", then "In the GPU tile" where the tile's
+    figure comes from the driver. Other users' processes (system services) aren't looked at and
+    show "—".
   - **The tile and the apps don't add up.** The tile is the whole GPU, so it includes KWin and
     any other unreadable process; the apps' cells are each one app's busiest engine, from
     fdinfo. The tile is usually well above the apps' sum: on Seb's PC with a window animating it
@@ -373,35 +372,31 @@ its PID. Only the user's own processes; SebWatch has no root.
   biggest apps in their own colours, Other apps (the rest's RAM in use), Left by closed apps
   (its RAM in use; solid, its own colour), Zswap pool, Kernel, drivers and unattributed, File
   cache (every app's file cache plus the system kernel caches, hatched) and Free; the shares
-  add up to `MemTotal`. File cache's popup adds how much of it is kernel caches of file names
-  and details (the apps' `slab_reclaimable` plus the system kernel caches, or `SReclaimable` on
-  a system that can't split by app).
+  add up to `MemTotal`. Each segment's tooltip is its name, size and share of the bar; an app's
+  adds its zswap ("incl. zswap N") and swap, and File cache's how much of it is kernel caches of
+  file names and details ("incl. kernel caches N": the apps' `slab_reclaimable` plus the system
+  kernel caches, or `SReclaimable` on a system that can't split by app).
 - **Left by closed apps** is not an app: it is never among a bar's named apps or Other apps,
-  and its row is the table's last, whatever the sort. Its popup says it doesn't free itself
-  when memory runs low and splits it into RAM-backed files and shared memory (`shmem`: tmpfs
-  files, memfd and SysV shared memory), kernel memory (unreclaimable), compressed in zswap and
-  in use by running programs (the rest), as a grid of sizes, each with what frees it under a
-  "freed by" heading ("deleting it, or closing its program", "the kernel, in time", "freeing
-  the pages it holds", "closing them") and left out at zero; its file cache counts in File cache,
-  which the popup's last line says ("plus N counted in File cache"). Expanded, it lists the exited
+  and its row is the table's last, whatever the sort. Its tooltip gives how many apps it holds
+  and splits it into Shared memory (`shmem`: tmpfs files, memfd and SysV shared memory), Kernel
+  (unreclaimable kernel memory), zswap and In use (the rest, by running programs), as a grid of
+  sizes left out at zero; its file cache counts in File cache, which the tooltip's last line
+  says ("+N in File cache"). Expanded, it lists the exited
   groups it holds, each with its RAM, swap and file cache. Its swap, when
   it has some, is its own segment in the swap bar too.
 - **Swap bar**: the five biggest apps by swap, Other apps, and free swap (`SwapTotal` minus every
   app's swap).
 - **Memory pressure and swap** (popup of the ⓘ button after the Swap title):
   - Pressure: `some avg10` of `/proc/pressure/memory`, the share of the last 10 s some task
-    waited for memory. High from 10%, Some from 1%, else None; High also shows the "Memory
-    pressure high" chip. Left out when the kernel doesn't track pressure (no file).
+    waited for memory ("Some · 3% waiting"). High from 10%, Some from 1%, else None; High also
+    shows the "Memory pressure high" chip. Left out when the kernel doesn't track pressure (no
+    file).
   - Swap: used and total as the swap bar's title (every app's swap plus Closed apps', of
     `SwapTotal`).
-  - zswap: `Zswapped` (the pages zswap holds) compressed in `Zswap` (its pool in RAM), saving
-    their difference; the rest of the used swap is on disk. zswap counts as on when
-    `/sys/module/zswap/parameters/enabled` is `Y` or it holds pages; off, the line says all of
-    it is on disk. Left out while nothing is in swap.
-  - Most in swap: the three apps with the most `memory.swap.current`, in their bar colours
-    (Closed apps left out: there's nothing to close).
-  - Closing it: the first of those apps, its RAM in use and its swap; not its file cache, which
-    the kernel drops anyway when it needs the RAM.
+  - zswap: `Zswapped` (the pages zswap holds) in `Zswap` (its pool in RAM). zswap counts as on
+    when `/sys/module/zswap/parameters/enabled` is `Y` or it holds pages; left out when it is
+    off or nothing is in swap.
+  - On disk: the used swap less `Zswapped`. Left out while nothing is in swap.
 - **VRAM bar** (NVIDIA only, from NVML, `nvidia.rs`): the five biggest apps by VRAM (each app's
   processes summed over its groups), Other apps, Driver and other (used VRAM minus every app's:
   the driver, contexts and processes NVML doesn't list) and Free (total minus used). Apps without
@@ -451,7 +446,10 @@ its PID. Only the user's own processes; SebWatch has no root.
 - An expanded app reads its processes (`processes.rs`) only while expanded; its rows plus
   "Not attributed to processes" sum to its RAM in use. That row's swap is the app's swap minus
   its processes' swap. It adds " · N unreadable" when N processes couldn't be read, and
-  " · processes show X more" when their RAM exceeds the app's (its RAM is 0 then); hovering it
-  explains what it holds and names the unreadable processes and why. An app of several groups lists each group, then its
+  " · processes show X more" when their RAM exceeds the app's (its RAM is 0 then). Its tooltip
+  lists what it holds: "Kernel memory and zswap", the processes another user runs ("Other user:
+  adb (4130302)") and those whose memory couldn't be read ("Unreadable: …"), "Network: exited
+  processes" when it has traffic, and "Shared pages: +X" (processes share pages with other
+  apps', and the kernel charges each shared page to one app). An app of several groups lists each group, then its
   processes; disk is known per group, so a process shows none. Download and Upload are known
   per process (see Network); "Not attributed to processes" shows the rest of the app's traffic.

@@ -6,12 +6,10 @@ export { WindowFrame, ResizeEdge } from "frame.slint";
 
 export { Theme, ThemeChoice, Art, SegmentKind }
 
-// One line of a bar section's tooltip that breaks it down: "Kernel memory", "168 MB", and
-// what frees it ("the kernel, in time"). A first line with only a hint heads the column.
+// One line of a bar section's tooltip that breaks it down: "Kernel", "168 MB".
 export struct SegmentPart {
     label: string,
     size: string,
-    hint: string,
 }
 
 // One part of the RAM or swap bar.
@@ -71,8 +69,6 @@ export struct DiskRow {
     hovered: bool,
     // A click zooms into it.
     zoomable: bool,
-    // What it holds, on hover; empty for a folder.
-    tip: string,
     // Shows Scan as admin: Other used space, a share of the drive worth it.
     admin: bool,
 }
@@ -117,14 +113,15 @@ export struct DiskView {
 export struct SwapInfo {
     // Pressure is high: the warning chip shows.
     high: bool,
-    // "High:", "Some:" or "None:"; empty where the kernel doesn't track pressure.
+    // "High", "Some" or "None"; empty where the kernel doesn't track pressure.
     level: string,
+    // "· 3% waiting": of the last 10 s.
     pressure: string,
     swap: string,
     zswap: string,
+    on-disk: string,
     // The apps with the most swap, as the swap bar's segments (name and size).
     top: [Segment],
-    closing: string,
 }
 
 export struct Tile {
@@ -142,8 +139,6 @@ export struct Tile {
     value2: string,
     unit2: string,
     line2: string,
-    // What the figure measures, in the tooltip; a second line after a newline.
-    about: string,
 }
 
 // A tooltip opened by the keyboard focus, drawn over the window: where, and what it says.
@@ -441,10 +436,6 @@ component HoverCard inherits TipCard {
                 text: p.size;
                 font-size: Theme.small;
                 horizontal-alignment: right;
-            }
-            Muted {
-                text: p.hint;
-                font-size: Theme.small;
             }
         }
     }
@@ -792,8 +783,8 @@ component SwapExplain {
         // only inside the whole window, SebChat's shadow included (#134).
         x: min(-root.x, WindowFrame.seen-width - 8px - self.width - root.absolute-position.x);
         y: root.height + 8px;
-        // The same width in every theme, its lines wrapped inside it (#134).
-        width: 560px;
+        // The same width in every theme (#134).
+        width: 300px;
         close-policy: close-on-click-outside;
         TipCard {
             width: 100%;
@@ -853,7 +844,7 @@ component SwapExplain {
                             horizontal-stretch: 1;
                         }
                     }
-                    if root.info.top.length > 0: InfoLine {
+                    if false: InfoLine {
                         key: "Most in swap";
                         text: "";
                         VerticalLayout {
@@ -878,11 +869,11 @@ component SwapExplain {
                             }
                         }
                     }
-                    if root.info.closing != "": InfoLine {
-                        key: "Closing it";
-                        text: root.info.closing;
+                    if root.info.on-disk != "": InfoLine {
+                        key: "On disk";
+                        text: root.info.on-disk;
                         Label {
-                            text: root.info.closing;
+                            text: root.info.on-disk;
                             wrap: word-wrap;
                             horizontal-stretch: 1;
                         }
@@ -1001,7 +992,7 @@ component TileView inherits Card {
     // AT-SPI (AccessKit 0.24) passes on no text values, so the values start the description.
     accessible-role: list-item;
     accessible-label: self.tile.name;
-    accessible-description: (self.tile.value == "" ? self.tile.unit : self.tile.value + " " + self.tile.unit) + (self.tile.unit2 == "" ? "" : self.tile.value2 == "" ? ", " + self.tile.unit2 : ", " + self.tile.value2 + " " + self.tile.unit2) + ". " + self.tile.about;
+    accessible-description: (self.tile.value == "" ? self.tile.unit : self.tile.value + " " + self.tile.unit) + (self.tile.unit2 == "" ? "" : self.tile.value2 == "" ? ", " + self.tile.unit2 : ", " + self.tile.value2 + " " + self.tile.unit2);
     accessible-item-index: self.index;
     // Every tile the same size, graph or not, sharing out the bars' height.
     vertical-stretch: 1;
@@ -1080,27 +1071,12 @@ component TileView inherits Card {
                 width: 100%;
                 height: 100%;
             }
-            tile-touch := TouchArea { }
-            // The focused tile's tooltip is already open.
-            HoverArea {
-                x: tile-touch.x;
-                y: tile-touch.y;
-                hovered: tile-touch.has-hover && !root.focused;
-                pointer-x: tile-touch.mouse-x;
-                pointer-y: tile-touch.mouse-y;
-                area-width: tile-touch.width;
-                area-height: tile-touch.height;
-                content: {
-                    title: root.tile.name,
-                    notes: [root.tile.about],
-                };
-            }
         }
     }
 }
 
-// The tiles, one Tab stop: the arrows move between them, and the focused one says what it
-// measures. Clicks leave the focus where it is, as on the headers.
+// The tiles, one Tab stop: the arrows move between them. Clicks leave the focus where it is, as
+// on the headers.
 component TileStrip inherits FocusScope {
     in property <[Tile]> tiles;
     // Two by two.
@@ -1114,18 +1090,7 @@ component TileStrip inherits FocusScope {
     // The tile the keyboard is on, should the tiles grow fewer.
     property <int> at: min(self.current, self.tiles.length - 1);
     property <int> columns: self.wide ? 2 : 1;
-    // Every tile is as high: they share the height evenly.
     property <int> rows: ceil(self.tiles.length / self.columns);
-    property <length> tile-height: (self.height - (self.rows - 1) * self.gap) / self.rows;
-    // To the right of the tile, level with its top.
-    out property <KeyTip> tip: {
-        shown: self.has-focus && self.at >= 0,
-        x: self.absolute-position.x + mod(self.at, self.columns) * (180px + self.gap) + 180px + 10px,
-        y: self.absolute-position.y + floor(self.at / self.columns) * (self.tile-height + self.gap),
-        right: false,
-        title: self.at >= 0 ? self.tiles[self.at].name : "",
-        about: self.at >= 0 ? self.tiles[self.at].about : "",
-    };
     focus-on-click: false;
     accessible-role: list;
     accessible-label: "Totals";
@@ -2422,14 +2387,6 @@ component DiskPage {
     // chart doesn't change size on a zoom or with the theme's font.
     property <length> column: 352px;
     property <length> size: Math.max(120px, Math.min(270px, root.height, root.width - Math.max(root.column, side.min-width) - 18px));
-    // The list row under the pointer that says what it holds, and its top: none once the rows
-    // change under a still pointer, as on a zoom.
-    property <int> tip-row: -1;
-    property <length> tip-y;
-    property <string> rows-shown: root.disk.crumbs.length + "/" + root.disk.rows.length;
-    changed rows-shown => {
-        root.tip-row = -1;
-    }
     property <length> hole: root.size * 0.135;
     // Whether the centre's size fits across the hole.
     property <bool> size-fits: size-probe.preferred-width <= 2 * root.hole - 12px;
@@ -2614,14 +2571,6 @@ component DiskPage {
                     clicked => {
                         root.row-clicked(i);
                     }
-                    changed has-hover => {
-                        if self.has-hover {
-                            root.tip-row = i;
-                            root.tip-y = parent.absolute-position.y - root.absolute-position.y;
-                        } else if root.tip-row == i {
-                            root.tip-row = -1;
-                        }
-                    }
                 }
                 HorizontalLayout {
                     padding-left: 4px;
@@ -2730,23 +2679,6 @@ component DiskPage {
             vertical-stretch: 1;
         }
     }
-    // What a row holds, beside it over the chart's column: every row's figures stay in sight.
-    if root.tip-row >= 0 && root.tip-row < root.disk.rows.length && root.disk.rows[root.tip-row].tip != "": TipCard {
-        width: Math.min(280px, side.x - 8px);
-        height: self.preferred-height;
-        x: side.x - self.width - 8px;
-        y: Math.max(0, Math.min(root.height - self.height, root.tip-y + 10px - self.height / 2));
-        Label {
-            text: root.disk.rows[root.tip-row].name + " · " + root.disk.rows[root.tip-row].size;
-            font-size: Theme.small;
-            font-weight: Theme.picnic ? 800 : 700;
-        }
-        Muted {
-            text: root.disk.rows[root.tip-row].tip;
-            font-size: Theme.small;
-            wrap: word-wrap;
-        }
-    }
 }
 
 // A line above the rows, as KDE's inline messages: paused, End's news, or a failure.
@@ -2841,19 +2773,8 @@ export global Columns {
     // The widths from each column to the table's right end, then none.
     out property <[length]> tails: [self.total, self.total - 110px, self.total - 222px, self.total - 312px, self.total - 406px, self.total - 490px, self.total - 490px - self.widths[5], self.total - 490px - self.widths[5] - self.widths[6], 60px + self.widths[8], 60px, 0];
     // What each column measures, on its header (Seb's wording, #41).
-    out property <string> name-about: "An app and everything it started; the arrow shows its processes.";
-    out property <[string]> abouts: [
-        "RAM the app holds, counting its kernel memory and zswap.",
-        "The app's memory moved out of RAM to swap.",
-        "Files kept in RAM for speed, freed when memory runs short.",
-        "How busy the app kept the CPU; 1.00 is one full core.",
-        "Data the app reads and writes per second.",
-        "Data the app receives from the network per second.",
-        "Data the app sends to the network per second.",
-        "How busy the app kept the " + self.igpu + " GPU.",
-        self.igpu == "" ? "How busy the app kept the GPU." : "How busy the app kept the NVIDIA GPU.",
-        "Dedicated GPU memory the app holds.",
-    ];
+    out property <string> name-about: "";
+    out property <[string]> abouts: ["incl. kernel memory and zswap", "", "", "1.00 = one core", "", "", "", "", "", ""];
 }
 
 // A column's header: a click or Enter sorts by it (not the name column), and it says what the
@@ -2932,7 +2853,7 @@ component HeaderCell inherits Rectangle {
         HoverArea {
             x: head-touch.x;
             y: head-touch.y;
-            hovered: head-touch.has-hover && !root.focused;
+            hovered: head-touch.has-hover && !root.focused && root.about != "";
             pointer-x: head-touch.mouse-x;
             pointer-y: head-touch.mouse-y;
             area-width: head-touch.width;
@@ -3216,7 +3137,7 @@ component RowView inherits Rectangle {
         area-height: root.line;
         content: {
             text: root.entry.igpu-tip,
-            width: 320px,
+            width: 160px,
         };
     }
     HoverArea {
@@ -3229,7 +3150,7 @@ component RowView inherits Rectangle {
         area-height: row-touch.height;
         content: {
             text: root.entry.tip,
-            width: 420px,
+            width: 260px,
         };
     }
 }
@@ -4427,10 +4348,6 @@ export component MainWindow inherits Window {
         tip: Hover.tip;
         room-width: body.visible-width;
         room-height: body.height - WindowFrame.drop;
-    }
-    if tiles.tip.shown: FocusTip {
-        tip: tiles.tip;
-        room: body.inner-x + body.inner-width;
     }
     if table.tip.shown: FocusTip {
         tip: table.tip;

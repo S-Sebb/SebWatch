@@ -811,7 +811,6 @@ impl Disk {
                 .collect(),
         );
         let hovered_row = hovered.map(|i| self.pieces[i].row);
-        let uncounted = uncounted(scan.admin);
         let admin_worth = !view.scanning && !scan.admin;
         view.rows = model(
             self.pieces
@@ -826,10 +825,6 @@ impl Disk {
                     share: share(p.size, base).into(),
                     series: series(p),
                     kind: segment_kind(p.kind),
-                    tip: match p.kind {
-                        Kind::Uncounted => uncounted.into(),
-                        _ => "".into(),
-                    },
                     admin: p.kind == Kind::Uncounted
                         && admin_worth
                         && p.size as f64 >= ADMIN_WORTH * scan.total as f64,
@@ -845,10 +840,11 @@ impl Disk {
                 Kind::Folder => (format!("{} · {size}", full(&p.trail)), String::new()),
                 Kind::Other => (
                     format!("Other folders in {} · {size}", full(&p.trail)),
-                    folded(&p.folded, &names[names.len() - 1]),
+                    folded(&p.folded),
                 ),
-                Kind::Uncounted => (format!("{} · {size}", name(p.kind)), uncounted.into()),
-                Kind::Free => (format!("Free · {size}"), String::new()),
+                Kind::Uncounted | Kind::Free => {
+                    (format!("{} · {size}", name(p.kind)), String::new())
+                }
             };
             (view.tip_title, view.tip_detail) = (title.into(), detail.into());
         } else if view.centre_hovered {
@@ -1061,14 +1057,11 @@ fn name(kind: Kind) -> &'static str {
 }
 
 /// What "Other folders" holds, as its tooltip's second line.
-fn folded(names: &[String], centre: &str) -> String {
+fn folded(names: &[String]) -> String {
     match names {
         [] => "Files only".into(),
-        [one] => format!("{one}, under 5% of {centre}, and files"),
-        [first, rest @ ..] => format!(
-            "{first} and {} more, each under 5% of {centre}, and files",
-            rest.len()
-        ),
+        [one] => format!("{one} + files"),
+        [first, rest @ ..] => format!("{first} + {} more + files", rest.len()),
     }
 }
 
@@ -1078,16 +1071,6 @@ fn share(part: u64, whole: u64) -> String {
         "<1%".into()
     } else {
         format!("{p:.0}%")
-    }
-}
-
-/// What Other used space holds: in folders this account can't open, unless scanned as admin.
-fn uncounted(admin: bool) -> &'static str {
-    if admin {
-        "Used, but not in a folder: other subvolumes and the filesystem's own records."
-    } else {
-        "Used, but in folders this account can't open (root's, other users'), other subvolumes \
-         and the filesystem's own records."
     }
 }
 
@@ -1269,11 +1252,6 @@ pub mod tests {
                 .to_string()
         };
         assert_eq!((share("home"), share("Free")), ("29%".into(), "55%".into()));
-        assert!(
-            rows[5]
-                .tip
-                .starts_with("Used, but in folders this account can't open")
-        );
 
         // The drive fills up after the scan: the chart still adds up to the drive, as scanned.
         let (mut mount, _) = sample();
