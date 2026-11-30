@@ -30,6 +30,7 @@ const MAP_GET_NEXT_KEY: u32 = 4;
 const PROG_LOAD: u32 = 5;
 const OBJ_PIN: u32 = 6;
 const OBJ_GET: u32 = 7;
+const OBJ_GET_INFO_BY_FD: u32 = 15;
 const BTF_LOAD: u32 = 18;
 const LINK_CREATE: u32 = 28;
 
@@ -470,6 +471,19 @@ impl Counter {
             .into_iter()
             .map(|(k, b)| (u64::from_ne_bytes(k), b))
             .collect())
+    }
+
+    /// The kernel's id of the counter maps (the groups'), new whenever they are made anew and
+    /// their counters start over.
+    pub fn generation(&self) -> io::Result<u64> {
+        // bpf_map_info: type, then id.
+        let mut info = [0u8; 80];
+        let mut attr = [0; 128];
+        put32(&mut attr, 0, self.groups.as_raw_fd() as u32);
+        put32(&mut attr, 4, info.len() as u32);
+        put64(&mut attr, 8, info.as_mut_ptr() as u64);
+        bpf(OBJ_GET_INFO_BY_FD, &mut attr)?;
+        Ok(u32::from_ne_bytes(info[4..8].try_into().unwrap()).into())
     }
 
     /// Per (socket's cgroup id, PID). Processes that have exited are dropped from the map.

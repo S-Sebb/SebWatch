@@ -146,9 +146,16 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
   made it; a socket a listener accepts takes its listener's. Each packet adds to its socket's
   (cgroup, PID), and a process row shows the pair of the group it is listed under, so a process
   moved to another group keeps its older sockets' traffic in the first. Traffic on sockets whose
-  maker has exited, or handed over from another app, goes to "Not attributed to processes", so
-  an expanded app's rows still sum to its total. The helper drops processes that have exited
-  from its counters each time it answers.
+  maker has exited, or handed over from another app, shows on "Not attributed to processes"
+  when the app has that row for its memory; traffic alone doesn't add the row, which would come
+  and go with the rates. The helper drops processes that have exited from its counters each
+  time it answers. The helper reads the process counters, then the cgroups', and the app shows
+  a cgroup as at least the sum of its processes, so packets counted between the two reads
+  can't make the processes add up to more than their app.
+- **PID reuse**: the tag is the PID alone (its start time isn't readable from these programs
+  without kernel-version-specific offsets). When a process exits while a child still uses a
+  socket it made, and a new process in the same cgroup gets its PID, that socket's traffic
+  shows on the new process. Rare: PIDs are reused only after the kernel's PID range wraps.
 - **Connections older than the helper**: sockets made before its first start have no PID tag,
   so their traffic counts for their app but goes to "Not attributed to processes" until they
   close. The programs and counters are pinned in `/sys/fs/bpf/sebwatch-net-<n>`, so they stay
@@ -158,9 +165,13 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
   traffic with no socket of a process (forwarded packets, NFS and WireGuard's outer packets in
   the kernel). A userspace VPN (Zscaler) shows the traffic under the app and again, encrypted,
   under the VPN client.
-- A key new since the last read shows zero for one refresh; a counter that went down (the
-  programs reattached, or an entry evicted from its maps of 8192 groups and 8192 processes)
-  counts as zero.
+- **Rates**: the first answer is the baseline and shows zero. After that a key new since the
+  last answer counts from zero, so a transfer that started and ended between two refreshes still
+  shows. Each answer names its counters' generation (the counter map's kernel id); when it
+  changes (the programs were attached anew) the answer is a new baseline. An answer must end in
+  its `end` line, so one cut off mid-write is dropped rather than read as counters that went
+  down. A counter that went down anyway (an entry evicted from its maps of 8192 groups and 8192
+  processes, then made anew) counts as zero.
 - **Without the helper** (not installed, or its programs failed to load): the Download and
   Upload columns are hidden. Where the helper sits beside the app (the AppImage, `scripts/install`)
   a chip by the search field offers **Enable…**, which asks for the admin password (`pkexec`) and

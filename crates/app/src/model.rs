@@ -978,11 +978,11 @@ impl View {
                 ..empty_row()
             });
         }
-        let net = unattributed_net(app);
+        // Only memory adds the row: traffic alone would make it come and go with the rates.
         if app.unattributed_ram + app.unattributed_swap + app.over_charge > 0
             || !app.unreadable.is_empty()
-            || net.is_some_and(|(rx, tx)| rx + tx > 0)
         {
+            let net = unattributed_net(app);
             let key = format!("{}\u{1}leftover", app.key);
             let why = Endable::Nothing("Nothing to end: no process owns this memory.".into());
             self.node(&key, Some(&app.key), false, "", why);
@@ -1010,12 +1010,45 @@ fn unattributed_net(app: &App) -> Option<(u64, u64)> {
 
 fn leftover_row(app: &App, net: Option<(u64, u64)>) -> Row {
     let mut name = "Not attributed to processes".to_string();
+    if !app.unreadable.is_empty() {
+        name += &format!(" · {} unreadable", app.unreadable.len());
+    }
+    let mut tip = String::new();
+    if app.unattributed_ram + app.unattributed_swap > 0 || !app.unreadable.is_empty() {
+        tip += &memory_left(app);
+    }
+    if net.is_some_and(|(rx, tx)| rx + tx > 0) {
+        tip += " Its network traffic here is on connections no running process of the app made.";
+    }
+    if app.over_charge > 0 {
+        name += &format!(" · processes show {} more", bytes(app.over_charge));
+        tip += &format!(
+            " Its processes add up to {} more than {} is charged for: they share pages with \
+             other apps' processes, and the kernel charges each shared page to one app.",
+            bytes(app.over_charge),
+            app.name
+        );
+    }
+    Row {
+        kind: RowKind::Kernel,
+        depth: 1,
+        name: name.into(),
+        ram: bytes(app.unattributed_ram).into(),
+        swap: bytes(app.unattributed_swap).into(),
+        down: net.map_or(NONE.into(), |n| rate(n.0)).into(),
+        up: net.map_or(NONE.into(), |n| rate(n.1)).into(),
+        tip: tip.trim_start().into(),
+        ..empty_row()
+    }
+}
+
+/// The leftover row's sentence on memory: what it holds and whose memory couldn't be read.
+fn memory_left(app: &App) -> String {
     let mut tip = format!(
         "Memory charged to {} but to none of its processes",
         app.name
     );
     if !app.unreadable.is_empty() {
-        name += &format!(" · {} unreadable", app.unreadable.len());
         tip += " it could read";
     }
     tip += ": kernel memory and zswap for the app";
@@ -1041,30 +1074,7 @@ fn leftover_row(app: &App, net: Option<(u64, u64)>) -> Row {
     if !failed.is_empty() {
         tip += &format!(", and {}, whose memory could not be read", list(&failed));
     }
-    tip += ".";
-    if net.is_some_and(|(rx, tx)| rx + tx > 0) {
-        tip += " Its network traffic here is on connections no running process of the app made.";
-    }
-    if app.over_charge > 0 {
-        name += &format!(" · processes show {} more", bytes(app.over_charge));
-        tip += &format!(
-            " Its processes add up to {} more than {} is charged for: they share pages with \
-             other apps' processes, and the kernel charges each shared page to one app.",
-            bytes(app.over_charge),
-            app.name
-        );
-    }
-    Row {
-        kind: RowKind::Kernel,
-        depth: 1,
-        name: name.into(),
-        ram: bytes(app.unattributed_ram).into(),
-        swap: bytes(app.unattributed_swap).into(),
-        down: net.map_or(NONE.into(), |n| rate(n.0)).into(),
-        up: net.map_or(NONE.into(), |n| rate(n.1)).into(),
-        tip: tip.into(),
-        ..empty_row()
-    }
+    tip + "."
 }
 
 /// A figure that doesn't apply ("0" is zero, "n/a" a reading that failed).
@@ -2536,19 +2546,25 @@ mod tests {
 
     #[test]
     fn network_columns_follow_the_helper_and_processes_leave_a_remainder() {
-        let mut s = crate::sample::snapshot();
-        let zen = s.apps.iter_mut().find(|a| a.name == "Zen Browser").unwrap();
-        zen.parts = vec![Part {
-            group: false,
-            name: "zen".into(),
-            detail: "100".into(),
-            ram: Some(1),
-            swap: Some(0),
-            cpu: 0.0,
-            disk_per_s: None,
-            net_per_s: Some((2_000_000, 10_000)),
-        }];
-        let key = zen.key.clone();
+        // Zen with one process, the rest of its traffic unattributed, and `unattributed_ram`.
+        let zen_with = |unattributed_ram| {
+            let mut s = crate::sample::snapshot();
+            let zen = s.apps.iter_mut().find(|a| a.name == "Zen Browser").unwrap();
+            zen.unattributed_ram = unattributed_ram;
+            zen.parts = vec![Part {
+                group: false,
+                name: "zen".into(),
+                detail: "100".into(),
+                about: String::new(),
+                ram: Some(1),
+                swap: Some(0),
+                cpu: 0.0,
+                disk_per_s: None,
+                net_per_s: Some((2_000_000, 10_000)),
+            }];
+            (zen.key.clone(), s)
+        };
+        let (key, s) = zen_with(1 << 20);
         let mut view = View::default();
         view.toggle(&key);
         let shown = view.update(s);
@@ -2559,13 +2575,31 @@ mod tests {
                 .iter()
                 .find(|r| r.name.starts_with(name))
                 .unwrap();
-            (row.down.to_string(), row.up.to_string())
+            (
+                row.down.to_string(),
+                row.up.to_string(),
+                row.tip.to_string(),
+            )
         };
         let pair = |down: &str, up: &str| (down.to_string(), up.to_string());
-        assert_eq!(row("Zen Browser"), pair("2.4 MB/s", "61 KB/s"));
-        assert_eq!(row("zen"), pair("1.9 MB/s", "9.8 KB/s"));
+        let rates = |name| {
+            let (down, up, _) = row(name);
+            (down, up)
+        };
+        assert_eq!(rates("Zen Browser"), pair("2.4 MB/s", "61 KB/s"));
+        assert_eq!(rates("zen"), pair("1.9 MB/s", "9.8 KB/s"));
         // The app's traffic its processes don't account for.
-        assert_eq!(row("Not attributed"), pair("504 KB/s", "51 KB/s"));
+        assert_eq!(rates("Not attributed"), pair("504 KB/s", "51 KB/s"));
+        assert!(
+            row("Not attributed")
+                .2
+                .starts_with("Memory charged to Zen Browser")
+        );
+
+        // Traffic alone doesn't add the row: it would come and go with the rates.
+        let shown = view.update(zen_with(0).1);
+        let leftover = |r: &Row| r.name.starts_with("Not attributed");
+        assert!(!shown.rows.iter().any(leftover));
 
         let mut s = crate::sample::snapshot();
         s.net = false;

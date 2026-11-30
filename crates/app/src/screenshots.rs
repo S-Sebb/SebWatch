@@ -938,6 +938,7 @@ fn bar_section_hover_and_click() {
                 swap: Some(0),
                 cpu: 0.0,
                 disk_per_s: None,
+                net_per_s: Some((0, 0)),
             })
             .collect()
     };

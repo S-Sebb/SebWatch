@@ -4,8 +4,8 @@
 # local address goes over loopback, which is not counted), and checks it is charged to the scope
 # and to the process; loopback traffic isn't; a connection opened before the helper's first
 # start counts for its scope; the programs stay attached and keep counting while the helper is
-# stopped; --detach removes them; --install starts it from systemd's socket and --uninstall
-# removes it again.
+# stopped, under the same counter generation; --detach removes them; --install starts it from
+# systemd's socket and --uninstall removes it again.
 # Run as root through sudo from the desktop user's session, after `cargo build -p sebwatch-net`:
 #   sudo scripts/test-net [path to sebwatch-net]
 # One line per check; logs in target/logs/test-net/. Exit 0 only when every check passes.
@@ -103,21 +103,32 @@ start_helper() {
     for _ in $(seq 50); do [ -S "$sock" ] && break; sleep 0.1; done
 }
 
+# The generation line of the helper's answer, when the answer is whole (ends in "end").
+generation() {
+    python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1])
+data = b""
+while chunk := s.recv(65536): data += chunk
+lines = data.decode().splitlines()
+print(next((l for l in lines if l.startswith("generation ")), "none") if lines[-1:] == ["end"] else "cut off")' "$1"
+}
+
 attached() { bpftool cgroup show /sys/fs/cgroup 2>&1 | grep -c sebwatch; }
 
 # The server: a namespace behind a veth pair, serving a 20 MB file and swallowing uploads.
 # Any failure here stops the run.
 setup() {
-    set -e
-    chmod 1777 "$work"
-    ip netns add "$ns" && made_ns=1
-    ip link add "$host_if" type veth peer name "$ns_if" && made_if=1
-    ip link set "$ns_if" netns "$ns"
-    ip addr add 10.70.0.1/24 dev "$host_if" && ip link set "$host_if" up
-    ip -n "$ns" addr add 10.70.0.2/24 dev "$ns_if" && ip -n "$ns" link set "$ns_if" up
-    ip -n "$ns" link set lo up
-    head -c 20000000 /dev/urandom >"$work/blob"
-    set +e
+    chmod 1777 "$work" || return 1
+    ip netns add "$ns" || return 1
+    made_ns=1
+    ip link add "$host_if" type veth peer name "$ns_if" || return 1
+    made_if=1
+    ip link set "$ns_if" netns "$ns" &&
+        ip addr add 10.70.0.1/24 dev "$host_if" && ip link set "$host_if" up &&
+        ip -n "$ns" addr add 10.70.0.2/24 dev "$ns_if" && ip -n "$ns" link set "$ns_if" up &&
+        ip -n "$ns" link set lo up &&
+        head -c 20000000 /dev/urandom >"$work/blob"
 }
 setup || { echo "FAIL setup: the test network couldn't be made"; exit 1; }
 ip netns exec "$ns" python3 -I -m http.server 8070 --bind 10.70.0.2 --directory "$work" >"$logs/server.log" 2>&1 &
@@ -163,11 +174,11 @@ cg=$(sed -n 1p <<<"$out")
 read -r rx tx < <(counters "$sock" group "$cg")
 result "upload charged to its scope" "$([ "$tx" -ge 10000000 ] && [ "$tx" -le 11000000 ] && echo 1)" "cgroup $cg received $rx sent $tx"
 
-# Loopback: 20 MB from 127.0.0.1 isn't network traffic.
-out=$(in_scope 'curl -s -o /dev/null http://127.0.0.1:8072/blob' 2>"$logs/loopback.log")
-cg=$(sed -n 1p <<<"$out")
+# Loopback: 20 MB from 127.0.0.1 isn't network traffic (once curl got them all).
+out=$(in_scope 'curl -sf -o /dev/null -w "%{size_download}\n" http://127.0.0.1:8072/blob' 2>"$logs/loopback.log")
+cg=$(sed -n 1p <<<"$out") got=$(sed -n 2p <<<"$out")
 read -r rx tx < <(counters "$sock" group "$cg")
-result "loopback not counted" "$([ "$rx" -lt 100000 ] && echo 1)" "cgroup $cg received $rx"
+result "loopback not counted" "$([ "$got" = 20000000 ] && [ "$rx" -lt 100000 ] && echo 1)" "cgroup $cg received $rx, curl got ${got:-nothing}"
 
 # The connection from before the start: its scope gets the traffic (its process can't).
 send early 1
@@ -178,10 +189,13 @@ result "connection older than the helper: charged to its scope" "$([ "$tx" -ge 1
 # A connection made while it runs, sending while it is stopped (as between SebWatch's runs).
 sender later
 send later 1
+before=$(generation "$sock")
 kill "$helper_pid"; wait "$helper_pid" 2>/dev/null
 result "programs stay attached after the helper exits" "$([ "$(attached)" -ge 3 ] && echo 1)" "$(attached) attached"
 send later 2
 start_helper
+after=$(generation "$sock")
+result "a restarted helper keeps its counters' generation" "$([[ $before == "generation "* ]] && [ "$before" = "$after" ] && echo 1)" "before: $before, after: $after"
 send later 3
 cg=$(sed -n 1p "$work/later") pid=$(sed -n 2p "$work/later")
 read -r ptx_rx ptx < <(counters "$sock" process "$pid" "$cg")

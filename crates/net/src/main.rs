@@ -91,11 +91,18 @@ fn serve(listener: UnixListener) -> io::Result<()> {
             }
             return Err(e);
         }
-        let (mut stream, _) = listener.accept()?;
+        // One failed connection (the client gave up, or no descriptors to spare) doesn't end it.
+        let Ok((mut stream, _)) = listener.accept() else {
+            continue;
+        };
+        // Processes first: a packet counted in between then shows in its group, not only its
+        // process (the app raises a group to its processes' sum for what still slips through).
+        let processes = counter.processes()?.into_iter().collect();
         let counters = Counters {
             version: Some(env!("CARGO_PKG_VERSION").into()),
+            generation: Some(counter.generation()?),
             groups: counter.groups()?.into_iter().collect::<HashMap<_, _>>(),
-            processes: counter.processes()?.into_iter().collect(),
+            processes,
         };
         // The socket is open to every user: one that stops reading mustn't stall the others.
         // A client that went away is no reason to stop either.

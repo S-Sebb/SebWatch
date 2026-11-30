@@ -47,16 +47,15 @@ struct NetRates {
 }
 
 impl NetRates {
-    fn group(&self, dir: &Path) -> (u64, u64) {
-        net::cgroup_id(dir)
-            .and_then(|id| self.cgroups.get(&id))
+    /// A cgroup's traffic, by its id (`net::cgroup_id`).
+    fn group(&self, id: Option<u64>) -> (u64, u64) {
+        id.and_then(|id| self.cgroups.get(&id))
             .map_or((0, 0), |&(rx, tx)| (rx as u64, tx as u64))
     }
 
-    /// A process's traffic on its sockets in `group` (the one it is listed under).
-    fn process(&self, group: &Path, pid: u32) -> (u64, u64) {
-        net::cgroup_id(group)
-            .and_then(|id| self.processes.get(&(id, pid)))
+    /// A process's traffic on its sockets in the cgroup `id` (the one it is listed under).
+    fn process(&self, id: Option<u64>, pid: u32) -> (u64, u64) {
+        id.and_then(|id| self.processes.get(&(id, pid)))
             .map_or((0, 0), |&(rx, tx)| (rx as u64, tx as u64))
     }
 }
@@ -188,7 +187,7 @@ impl Reader {
     }
 
     /// Rates from the network helper, None when it isn't installed or doesn't answer. The first
-    /// answer shows no traffic: rates need two.
+    /// answer, and the first after the counters restarted, is the baseline and shows no traffic.
     fn read_net(&mut self) -> Option<NetRates> {
         let Ok(counters) = net::read(Path::new(net::SOCKET)) else {
             self.net = None;
@@ -196,13 +195,26 @@ impl Reader {
         };
         let now = Instant::now();
         let (prev, secs) = match &self.net {
-            Some((then, prev)) => (prev, (now - *then).as_secs_f64()),
-            None => (&counters, 0.0),
+            Some((then, prev)) if prev.generation == counters.generation => {
+                (prev, (now - *then).as_secs_f64())
+            }
+            _ => (&counters, 0.0),
         };
-        let rates = NetRates {
+        let mut rates = NetRates {
             cgroups: net::rates(&prev.groups, &counters.groups, secs),
             processes: net::rates(&prev.processes, &counters.processes, secs),
         };
+        // The helper reads the two maps one after the other, so packets in between can show in
+        // a process but not yet its cgroup: a cgroup shows at least what its processes do.
+        let mut sums: HashMap<u64, (f64, f64)> = HashMap::new();
+        for (&(id, _), &(rx, tx)) in &rates.processes {
+            let sum = sums.entry(id).or_default();
+            *sum = (sum.0 + rx, sum.1 + tx);
+        }
+        for (id, (rx, tx)) in sums {
+            let group = rates.cgroups.entry(id).or_default();
+            *group = (group.0.max(rx), group.1.max(tx));
+        }
         self.net = Some((now, counters));
         Some(rates)
     }
@@ -296,6 +308,16 @@ impl Reader {
             let pids: Vec<Vec<u32>> = app.cgroups.iter().map(|g| pids(&root.join(g))).collect();
             let main = pids[0].first().and_then(|&pid| main_process(pid));
             let named = self.naming.name(&app.cgroups[0], main.as_deref()).clone();
+            // Network counters are keyed by cgroup id: one stat per group.
+            let net_ids: HashMap<&PathBuf, Option<u64>> = match traffic {
+                Some(_) => app
+                    .cgroups
+                    .iter()
+                    .map(|g| (g, net::cgroup_id(&root.join(g))))
+                    .collect(),
+                None => HashMap::new(),
+            };
+            let net_id = |g: &PathBuf| net_ids.get(g).copied().flatten();
             let usage = |f: fn(&nvidia::AppUsage) -> f64| {
                 let gpu = gpu.as_ref()?;
                 let used: Vec<_> = app.cgroups.iter().filter_map(|g| gpu.apps.get(g)).collect();
@@ -344,7 +366,7 @@ impl Reader {
                             swap: Some(group.swap),
                             cpu: group.cpu_cores as f32,
                             disk_per_s: disk(&rate(&group.path)),
-                            net_per_s: traffic.as_ref().map(|t| t.group(&root.join(&group.path))),
+                            net_per_s: traffic.as_ref().map(|t| t.group(net_id(&group.path))),
                         });
                     }
                     parts.extend(group.processes.iter().map(|p| {
@@ -360,7 +382,7 @@ impl Reader {
                             disk_per_s: None,
                             net_per_s: traffic
                                 .as_ref()
-                                .map(|t| t.process(&root.join(&group.path), p.pid)),
+                                .map(|t| t.process(net_id(&group.path), p.pid)),
                         }
                     }));
                 }
@@ -403,7 +425,7 @@ impl Reader {
                 net_per_s: traffic.as_ref().map(|t| {
                     app.cgroups
                         .iter()
-                        .map(|g| t.group(&root.join(g)))
+                        .map(|g| t.group(net_id(g)))
                         .fold((0, 0), add)
                 }),
                 gpu_percent: usage(|u| u.sm_percent).map(|p| p as f32),

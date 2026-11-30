@@ -11,7 +11,7 @@ pub fn bundled() -> Option<PathBuf> {
 }
 
 /// Asks for the admin password (polkit) and installs the helper as a system service; a
-/// cancelled dialog is no error. Blocks until the dialog closes.
+/// dismissed dialog is no error. Blocks until the dialog closes.
 pub fn enable() -> Result<(), String> {
     let helper = bundled().ok_or("the helper is missing")?;
     // Root can't read the AppImage's FUSE mount: it runs a copy in this user's runtime folder.
@@ -21,8 +21,9 @@ pub fn enable() -> Result<(), String> {
     let status = Command::new("pkexec").arg(&copy).arg("--install").status();
     let _ = std::fs::remove_file(&copy);
     match status.map_err(|e| format!("pkexec: {e}"))?.code() {
-        // pkexec: 126 and 127 for a dismissed dialog or refused authorisation.
-        Some(0 | 126 | 127) => Ok(()),
+        // pkexec: 126 for a dismissed dialog, 127 for refused authorisation or its own error.
+        Some(0 | 126) => Ok(()),
+        Some(127) => Err("authorisation failed".into()),
         _ => Err("installing it failed".into()),
     }
 }
