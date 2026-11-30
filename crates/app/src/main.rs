@@ -508,4 +508,31 @@ mod tests {
             assert_eq!(model.iter().collect::<Vec<_>>(), items);
         }
     }
+
+    /// A screen reader walking the header row hears Name first, then the figures in their
+    /// visual order (#82).
+    #[test]
+    fn header_reads_name_first() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = crate::MainWindow::new().unwrap();
+        let header = ElementHandle::find_by_accessible_label(&ui, "Columns")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::List))
+            .unwrap();
+        let cells: Vec<_> = header
+            .query_descendants()
+            .match_accessible_role(AccessibleRole::ListItem)
+            .find_all()
+            .into_iter()
+            .map(|e| {
+                (
+                    e.accessible_item_index().unwrap(),
+                    e.accessible_label().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(cells[0], (0, "Name".into()));
+        // Hidden columns (here the integrated GPU and VRAM) are left out.
+        assert!(cells.len() > 5 && cells.windows(2).all(|w| w[0].0 < w[1].0));
+    }
 }

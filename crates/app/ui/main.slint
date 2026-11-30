@@ -2154,26 +2154,7 @@ component Table {
                     height: Theme.picnic ? 3px : 1px;
                     background: Theme.line;
                 }
-                // Scrolls sideways with the rows. Its columns end 8 px right of the rows' cells, so
-                // the titles, padded 8 px, end where the figures do.
-                HorizontalLayout {
-                    x: view.content-x + root.content-width - Columns.total;
-                    width: Columns.total;
-                    for title[i] in Columns.titles: HeaderCell {
-                        width: Columns.widths[i];
-                        visible: self.width > 0;
-                        title: title;
-                        about: Columns.abouts[i];
-                        index: i + 1;
-                        sorted: i == root.sort-column;
-                        ascending: root.sort-ascending;
-                        focused: header.has-focus && root.column == i + 1;
-                        clicked => {
-                            root.sort(i);
-                        }
-                    }
-                }
-                // Stays put over the figures, opaque between the header's lines once they scroll.
+                // Stays put, opaque between the header's lines once the figures scroll.
                 if root.scrolled: Rectangle {
                     x: 0;
                     y: Theme.picnic ? 0 : 1px;
@@ -2189,6 +2170,33 @@ component Table {
                     about: Columns.name-about;
                     index: 0;
                     focused: header.has-focus && root.column == 0;
+                }
+                // The figures' headers, cut off at the name column rather than drawn under it:
+                // Slint gives screen readers the elements in drawing order, so Name, drawn first,
+                // is read first (#82).
+                Rectangle {
+                    x: root.name-width;
+                    width: parent.width - self.x;
+                    clip: true;
+                    // Scrolls sideways with the rows. Its columns end 8 px right of the rows'
+                    // cells, so the titles, padded 8 px, end where the figures do.
+                    HorizontalLayout {
+                        x: view.content-x + 8px;
+                        width: Columns.total;
+                        for title[i] in Columns.titles: HeaderCell {
+                            width: Columns.widths[i];
+                            visible: self.width > 0;
+                            title: title;
+                            about: Columns.abouts[i];
+                            index: i + 1;
+                            sorted: i == root.sort-column;
+                            ascending: root.sort-ascending;
+                            focused: header.has-focus && root.column == i + 1;
+                            clicked => {
+                                root.sort(i);
+                            }
+                        }
+                    }
                 }
                 NameEdge {
                     x: root.name-width;
