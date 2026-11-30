@@ -84,3 +84,7 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   full-width push buttons stacked under their section's status line, the next action framed in
   the accent with a dot; plain menu rows didn't look clickable (variant B of
   scratch/97/buttons). Check for updates stays while an update is out. Seb, 2026-11-30.
+- **SebChat changes colours, fonts and frames, not components, shapes or layout:** every
+  element has the component, shape, size and layout it has in Breeze Light and Dark (mockup
+  approved, #128). The exception is the title bar, deliberately SebChat's own 44 px bar (#98).
+  Seb, 2026-11-30.

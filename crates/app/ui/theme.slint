@@ -29,7 +29,7 @@ export global Theme {
 
     out property <color> bg: self.picnic ? #FBE9D6 : self.dark ? #202326 : #eff0f1;
     out property <color> view: self.picnic ? #FFF7E8 : self.dark ? #141618 : #ffffff;
-    out property <color> alt: self.picnic ? #FFF7E8 : self.dark ? #1d1f22 : #f7f7f7;
+    out property <color> alt: self.picnic ? #FCEFDC : self.dark ? #1d1f22 : #f7f7f7;
     out property <color> fg: self.picnic ? #4A2F22 : self.dark ? #fcfcfc : #232629;
     out property <color> muted: self.picnic ? #73533F : self.dark ? #a1a9b1 : #5f6b77; // Breeze's #707d8a is 3.7:1 on the window colour, short of 4.5:1
     // Muted text on a selected row or menu item: 4.5:1 on the drawn selection (#c7e1ef in Light,
@@ -309,7 +309,7 @@ export component Card {
     }
 }
 
-// The expand arrow: a thin Breeze chevron, or a pixel triangle in SebChat.
+// The expand arrow and the sort mark: a thin chevron, a little heavier in SebChat.
 export component Chevron {
     in property <bool> open;
     // Points up: a column sorted smallest first.
@@ -317,25 +317,13 @@ export component Chevron {
     in property <color> color: Theme.picnic ? Theme.fg : Theme.muted;
     width: 16px;
     height: 16px;
-    if !Theme.picnic: Path {
+    Path {
         width: 16px;
         height: 16px;
         viewbox-width: 16;
         viewbox-height: 16;
         commands: root.up ? "M 4 10 L 8 6 L 12 10" : root.open ? "M 4 6 L 8 10 L 12 6" : "M 6 4 L 10 8 L 6 12";
         stroke: root.color;
-        stroke-width: 1px;
-    }
-    // Five art pixels at 2 px each.
-    if Theme.picnic: Rectangle {
-        width: 10px;
-        height: 10px;
-        for r in 3: Rectangle {
-            x: root.open || root.up ? r * 2px : (r + 1) * 2px;
-            y: root.up ? (3 - r) * 2px : root.open ? (r + 1) * 2px : r * 2px;
-            width: root.open || root.up ? (5 - 2 * r) * 2px : 2px;
-            height: root.open || root.up ? 2px : (5 - 2 * r) * 2px;
-            background: root.color;
-        }
+        stroke-width: Theme.picnic ? 1.6px : 1px;
     }
 }
