@@ -252,6 +252,16 @@ fn toggle(ui: &MainWindow, key: &str) {
     });
 }
 
+/// Each theme: its choice, whether on Windows, its files' name and the window's size, which in
+/// SebChat adds its 9 px shadow (#132).
+const THEMES: [(ThemeChoice, bool, &str, u32, u32); 5] = [
+    (ThemeChoice::Light, false, "light", 1000, 844),
+    (ThemeChoice::Dark, false, "dark", 1000, 844),
+    (ThemeChoice::Light, true, "windows-light", 1000, 844),
+    (ThemeChoice::Dark, true, "windows-dark", 1000, 844),
+    (ThemeChoice::Sebchat, false, "sebchat", 1009, 853),
+];
+
 #[test]
 #[ignore = "writes PNG files; run through scripts/screenshots"]
 fn screenshots() {
@@ -267,16 +277,12 @@ fn screenshots() {
     }))
     .unwrap();
 
-    // The same window as seen in each theme, as SebWatch restores it; SebChat's size adds its
-    // 9 px shadow (#132).
-    for (choice, name, width, height) in [
-        (ThemeChoice::Light, "light", 1000, 844),
-        (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
-    ] {
+    // The same window as seen in each theme, as SebWatch restores it.
+    for (choice, windows, name, width, height) in THEMES {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.global::<Theme>().set_choice(choice);
+        ui.global::<Theme>().set_windows(windows);
         crate::setup(
             &ui,
             crate::sample::snapshot(),
@@ -610,7 +616,7 @@ fn screenshots() {
         window.set_size(PhysicalSize::new(shot.width, shot.height));
         ui.set_page(2);
         shot.render();
-        if choice == ThemeChoice::Light {
+        if name == "light" {
             // Back out, over the Other used space row: what it holds.
             ui.invoke_disk_crumb(0);
             shot.render();
@@ -641,7 +647,7 @@ fn screenshots() {
         shot.pointer(4.0, 4.0, false);
         ui.set_page(0);
 
-        if choice == ThemeChoice::Light {
+        if name == "light" {
             // The menu button, left of the title bar's three 24 px buttons.
             shot.pointer(1000.0 - 110.0, 15.0, true);
             shot.save(&shot.render(), &dir.join("app-light-menu.png"));
@@ -805,14 +811,11 @@ fn screenshots() {
     // header, table): the swap popup, the tiles and the header with their tooltips open at once,
     // the Android emulator's row, its leftover row with the tooltip, the search field, then the
     // menu.
-    for (choice, name, width, height) in [
-        (ThemeChoice::Light, "light", 1000, 844),
-        (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
-    ] {
+    for (choice, windows, name, width, height) in THEMES {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.global::<Theme>().set_choice(choice);
+        ui.global::<Theme>().set_windows(windows);
         crate::setup(
             &ui,
             crate::sample::snapshot(),
@@ -934,7 +937,7 @@ fn screenshots() {
         for _ in 0..5 {
             shot.tap(Key::Backtab);
         }
-        if choice == ThemeChoice::Light {
+        if name == "light" {
             shot.save(&shot.render(), &dir.join("focus-search-light.png"));
         }
         let button = ElementHandle::find_by_accessible_label(&ui, "Menu")
@@ -967,14 +970,11 @@ fn screenshots() {
     // #42 and #63: the qemu process selected, with End and Kill beside the search field; its
     // menu from the menu key; Kill asked from Shift+Delete; End's strip 5 s on; the app selected
     // in a narrow window; then paused, with netsimd ended. Nothing is ended or killed.
-    for (choice, name, width, height) in [
-        (ThemeChoice::Light, "light", 1000, 844),
-        (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
-    ] {
+    for (choice, windows, name, width, height) in THEMES {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.global::<Theme>().set_choice(choice);
+        ui.global::<Theme>().set_windows(windows);
         crate::setup(
             &ui,
             crate::sample::snapshot(),
@@ -1437,7 +1437,7 @@ fn bars_stay_inside_their_cards() {
 
 /// #132: in a window of the same size, SebChat's tiles, bars and table sit where Breeze Light's
 /// do: its 3 px outline and its own title bar take their room from the margins, not from the
-/// contents. Across, exactly; down, within 1 px, and only with the desktop's Noto Sans, which
+/// contents. Windows Light's too (#114), with its smaller Segoe UI. Across, exactly; down, within 1 px, and only with the desktop's Noto Sans, which
 /// SebChat was matched to: Breeze's heights follow the system's font.
 #[test]
 fn sebchat_lines_up_with_breeze() {
@@ -1635,6 +1635,12 @@ fn sebchat_lines_up_with_breeze() {
     shot.render();
     let (light_across, light_down) = measure(&ui);
     let (light_popups, light_short) = popups(&shot, 0);
+    ui.global::<Theme>().set_windows(true);
+    shot.render();
+    let (windows_across, windows_down) = measure(&ui);
+    assert_eq!(windows_across, light_across, "Windows Light across");
+    let (windows_popups, windows_short) = popups(&shot, 0);
+    ui.global::<Theme>().set_windows(false);
     ui.global::<Theme>().set_choice(ThemeChoice::Sebchat);
     let drop = ui.global::<WindowFrame>().get_drop() as u32;
     let sebchat = Shot {
@@ -1685,11 +1691,16 @@ fn sebchat_lines_up_with_breeze() {
         "a tooltip at the right edge stays off the shadow"
     );
     sebchat.pointer(4.0, 4.0, false);
-    for ((name, a, tolerance), (_, b, _)) in sebchat_popups.iter().zip(&light_popups) {
-        assert!(
-            (a - b).abs() <= *tolerance,
-            "{name}: SebChat {a}, Breeze Light {b}"
-        );
+    for (theme, popups) in [
+        ("SebChat", &sebchat_popups),
+        ("Windows Light", &windows_popups),
+    ] {
+        for ((name, a, tolerance), (_, b, _)) in popups.iter().zip(&light_popups) {
+            assert!(
+                (a - b).abs() <= *tolerance,
+                "{name}: {theme} {a}, Breeze Light {b}"
+            );
+        }
     }
     let sans = std::process::Command::new("fc-match")
         .args(["-f", "%{family}", "sans-serif"])
@@ -1704,19 +1715,26 @@ fn sebchat_lines_up_with_breeze() {
             "header below the tile",
             "rows' height",
         ];
-        let sebchat_down = names
-            .iter()
-            .map(|n| n.to_string())
-            .zip(down)
-            .chain(sebchat_short);
-        let light_down = light_down
+        let light_down: Vec<f32> = light_down
             .into_iter()
-            .chain(light_short.into_iter().map(|(_, b)| b));
-        for ((name, a), b) in sebchat_down.zip(light_down) {
-            assert!(
-                (a - b).abs() <= 1.0,
-                "{name}: SebChat {a}, Breeze Light {b}"
-            );
+            .chain(light_short.into_iter().map(|(_, b)| b))
+            .collect();
+        for (theme, down, short) in [
+            ("SebChat", down, sebchat_short),
+            ("Windows Light", windows_down, windows_short),
+        ] {
+            let down = names.iter().map(|n| n.to_string()).zip(down).chain(short);
+            for ((name, a), b) in down.zip(&light_down) {
+                // Segoe UI's narrower words fit the long legend in fewer lines, so that page
+                // isn't the tallest in Windows Light.
+                if theme == "Windows Light" && name.ends_with("the GPU page the tallest") {
+                    continue;
+                }
+                assert!(
+                    (a - b).abs() <= 1.0,
+                    "{name}: {theme} {a}, Breeze Light {b}"
+                );
+            }
         }
     } else {
         // CI installs Noto Sans, so the check that guards merges never skips.

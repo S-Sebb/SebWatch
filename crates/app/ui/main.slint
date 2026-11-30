@@ -205,7 +205,19 @@ export struct Row {
     ended: bool,
 }
 
+// One line of text. Segoe UI's lines are shorter than Noto Sans's: in Windows Light and Dark a
+// line takes Breeze's height, so the containers keep Breeze's sizes. Elsewhere the font's line
+// (`ascent - descent`, which is Slint's own height for a line in a font without line gap). A
+// Text without its own size reads 0, the window's default.
 component Label inherits Text {
+    color: Theme.fg;
+    vertical-alignment: center;
+    min-height: Theme.fluent && self.font-size == Theme.small ? Theme.breeze-small-line : Theme.fluent && (self.font-size == 0 || self.font-size == Theme.font-size) ? Theme.breeze-line : ceil((self.font-metrics.ascent - self.font-metrics.descent) / 1px) * 1px;
+    preferred-height: self.min-height;
+}
+
+// Text that wraps, at its own height.
+component Paragraph inherits Text {
     color: Theme.fg;
     vertical-alignment: center;
 }
@@ -218,9 +230,10 @@ component SectionTitle inherits Label {
     font-family: Theme.title-font;
     font-size: Theme.title-size;
     font-weight: Theme.title-weight;
-    // SebChat's line cut to Breeze's (`Theme.title-line`); Breeze's left to its font. No
-    // maximum, which would cap a taller row it sits in (the swap bar's, with its ⓘ button).
-    preferred-height: Theme.picnic ? Theme.title-line : ceil((self.font-metrics.ascent - self.font-metrics.descent) / 1px) * 1px;
+    // SebChat's and Segoe UI's line set to Breeze's (`Theme.title-line`); Breeze's left to its
+    // font. No maximum, which would cap a taller row it sits in (the swap bar's, with its ⓘ
+    // button).
+    preferred-height: Theme.picnic || Theme.fluent ? Theme.title-line : ceil((self.font-metrics.ascent - self.font-metrics.descent) / 1px) * 1px;
     min-height: self.preferred-height;
 }
 
@@ -454,7 +467,7 @@ component HoverCard inherits TipCard {
         text: note;
         font-size: Theme.small;
     }
-    if root.tip.text != "": Label {
+    if root.tip.text != "": Paragraph {
         width: root.tip.width;
         text: root.tip.text;
         font-size: Theme.small;
@@ -970,7 +983,7 @@ component TileFigure inherits VerticalLayout {
     // No value while the GPU sleeps (the unit says so), but the same room for it.
     Label {
         text: root.value;
-        font-family: Theme.picnic ? "Jersey 10" : "";
+        font-family: Theme.title-font;
         font-size: Theme.picnic ? 28px : 22px;
         // Without the font's full leading, leaving the graph more room.
         height: 26px;
@@ -1285,7 +1298,7 @@ component MenuAction inherits Rectangle {
 
 component MenuButton {
     property <[{choice: ThemeChoice, name: string, note: string}]> choices: [
-        { choice: ThemeChoice.system, name: "System", note: "(follows the desktop)" },
+        { choice: ThemeChoice.system, name: "System", note: Theme.windows ? "(follows Windows)" : "(follows the desktop)" },
         { choice: ThemeChoice.light, name: "Light", note: "" },
         { choice: ThemeChoice.dark, name: "Dark", note: "" },
         { choice: ThemeChoice.sebchat, name: "SebChat", note: "" },
@@ -1647,7 +1660,8 @@ component MenuButton {
                             color: Updates.state == UpdateState.failed || Updates.state == UpdateState.check-failed || Updates.state == UpdateState.available ? Theme.fg : Theme.muted;
                         }
                     }
-                    if Updates.detail != "": Muted {
+                    if Updates.detail != "": Paragraph {
+                        color: Theme.muted;
                         text: Updates.detail;
                         font-size: Theme.small;
                         wrap: word-wrap;
@@ -2020,7 +2034,8 @@ component NoteList inherits VerticalLayout {
     padding-right: 14px;
     padding-bottom: 10px;
     spacing: 5px;
-    if root.lines.length == 0: Muted {
+    if root.lines.length == 0: Paragraph {
+        color: Theme.muted;
         text: root.empty;
         wrap: word-wrap;
     }
@@ -2474,7 +2489,8 @@ component DiskPage {
                 width: parent.width - 24px;
                 height: self.preferred-height;
                 spacing: 8px;
-                Muted {
+                Paragraph {
+                    color: Theme.muted;
                     text: root.disk.progress-text;
                     font-size: Theme.small;
                     horizontal-alignment: center;
@@ -2678,14 +2694,15 @@ component DiskPage {
         height: Math.min(self.preferred-height, self.above ? self.hole-top : root.height - self.hole-bottom);
         x: Math.max(0, Math.min(chart.width - self.width, touch.mouse-x + 14px));
         y: self.above ? Math.max(0, Math.min(chart.y + touch.mouse-y - self.height - 12px, self.hole-top - self.height)) : Math.min(root.height - self.height, Math.max(chart.y + touch.mouse-y + 18px, self.hole-bottom));
-        Label {
+        Paragraph {
             text: root.disk.tip-title;
             font-size: Theme.small;
             font-weight: Theme.picnic ? 800 : 700;
             wrap: word-wrap;
             overflow: elide;
         }
-        if root.disk.tip-detail != "": Muted {
+        if root.disk.tip-detail != "": Paragraph {
+            color: Theme.muted;
             text: root.disk.tip-detail;
             font-size: Theme.small;
             wrap: word-wrap;
@@ -2720,7 +2737,7 @@ component Strip inherits Rectangle {
                 glyph: root.glyph;
             }
         }
-        Label {
+        Paragraph {
             min-height: 26px;
             text: root.message;
             wrap: word-wrap;
@@ -3120,7 +3137,7 @@ component RowView inherits Rectangle {
         accessible-role: none;
     }
 
-    tip := Label {
+    tip := Paragraph {
         x: root.pin + 8px + 74px;
         y: root.lines - 2px;
         width: root.visible-width - 8px - 74px - 16px;
@@ -3709,7 +3726,8 @@ component Table {
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
-                Muted {
+                Paragraph {
+                    color: Theme.muted;
                     text: "It needs cgroup v2 memory accounting and the per-app groups a systemd user session creates; this system has neither. The bars above still show the totals.";
                     horizontal-alignment: center;
                     wrap: word-wrap;
@@ -4204,7 +4222,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                Label {
+                                Paragraph {
                                     text: root.warning;
                                     wrap: word-wrap;
                                     horizontal-stretch: 1;
@@ -4457,12 +4475,12 @@ export component MainWindow inherits Window {
                     }
                     VerticalLayout {
                         spacing: 4px;
-                        title := Label {
+                        title := Paragraph {
                             text: (root.asking == root.asking-kill ? "Kill " : "End ") + root.end-full + "?";
                             font-weight: Theme.picnic ? 800 : 700;
                             wrap: word-wrap;
                         }
-                        Label {
+                        Paragraph {
                             text: root.asking == root.asking-kill ? "It stops at once. Unsaved work is lost." : "It is part of the desktop: ending it can close your session or leave the screen blank.";
                             wrap: word-wrap;
                         }

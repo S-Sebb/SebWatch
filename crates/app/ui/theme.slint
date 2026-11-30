@@ -1,6 +1,9 @@
-// The three looks: Breeze Light and Breeze Dark, drawn to sit beside the KDE apps, and SebChat's
-// Picnic pixel look (cream cards in notched brown frames on a checkered cloth).
-// Fonts: Breeze uses the desktop's sans (Noto Sans on Plasma); SebChat bundles Nunito and Jersey 10.
+// The looks: Breeze Light and Breeze Dark, drawn to sit beside the KDE apps; on Windows, Windows
+// Light and Windows Dark in their place, Breeze's components and sizes in Windows 11's colours
+// (mockup approved, #111); and SebChat's Picnic pixel look (cream cards in notched brown frames on
+// a checkered cloth).
+// Fonts: Breeze uses the desktop's sans (Noto Sans on Plasma), Windows Segoe UI; SebChat bundles
+// Nunito and Jersey 10.
 // The bundled Nunito Bold is marked weight 600 and ExtraBold 700 (OS/2 usWeightClass, one step
 // down), so styled text's bold, which is always 700, sets ExtraBold off from SebChat's Bold body
 // text; 800 still finds ExtraBold.
@@ -23,37 +26,42 @@ export global Theme {
     in-out property <ThemeChoice> choice;
     // The desktop's light/dark preference, from the freedesktop portal.
     in property <bool> desktop-dark;
+    // Light and Dark are Windows Light and Windows Dark.
+    in property <bool> windows;
 
     out property <bool> picnic: self.choice == ThemeChoice.sebchat;
     out property <bool> dark: !self.picnic && (self.choice == ThemeChoice.dark || (self.choice == ThemeChoice.system && self.desktop-dark));
+    out property <bool> fluent: self.windows && !self.picnic;
 
-    out property <color> bg: self.picnic ? #FBE9D6 : self.dark ? #202326 : #eff0f1;
-    out property <color> view: self.picnic ? #FFF7E8 : self.dark ? #141618 : #ffffff;
-    out property <color> alt: self.picnic ? #FCEFDC : self.dark ? #1d1f22 : #f7f7f7;
-    out property <color> fg: self.picnic ? #4A2F22 : self.dark ? #fcfcfc : #232629;
-    out property <color> muted: self.picnic ? #73533F : self.dark ? #a1a9b1 : #5f6b77; // Breeze's #707d8a is 3.7:1 on the window colour, short of 4.5:1
+    out property <color> bg: self.picnic ? #FBE9D6 : self.fluent ? (self.dark ? #202020 : #f3f3f3) : self.dark ? #202326 : #eff0f1;
+    out property <color> view: self.picnic ? #FFF7E8 : self.fluent ? (self.dark ? #2b2b2b : #ffffff) : self.dark ? #141618 : #ffffff;
+    out property <color> alt: self.picnic ? #FCEFDC : self.fluent ? (self.dark ? #2f2f2f : #f9f9f9) : self.dark ? #1d1f22 : #f7f7f7;
+    out property <color> fg: self.picnic ? #4A2F22 : self.fluent ? (self.dark ? #ffffff : #1b1b1b) : self.dark ? #fcfcfc : #232629;
+    out property <color> muted: self.picnic ? #73533F : self.fluent ? (self.dark ? #ababab : #5d5d5d) : self.dark ? #a1a9b1 : #5f6b77; // Breeze's #707d8a is 3.7:1 on the window colour, short of 4.5:1
     // Muted text on a selected row or menu item: 4.5:1 on the drawn selection (#c7e1ef in Light,
     // #27495b in Dark, as rendered), where the plain muted colour is 4.0:1.
-    out property <color> selected-muted: self.picnic ? self.muted : self.dark ? #b0b7be : #57626d;
-    out property <color> line: self.picnic ? #ECD0AE : self.dark ? #3a3f45 : #cdd0d3;
-    out property <color> selection: self.picnic ? #FDE0E6 : self.dark ? #3daee947 : #3daee938;
-    out property <color> accent: self.picnic ? #B8445F : #3daee9;
+    out property <color> selected-muted: self.picnic ? self.muted : self.fluent ? (self.dark ? #bdbdbd : #5d5d5d) : self.dark ? #b0b7be : #57626d;
+    out property <color> line: self.picnic ? #ECD0AE : self.fluent ? (self.dark ? #3a3a3a : #e5e5e5) : self.dark ? #3a3f45 : #cdd0d3;
+    out property <color> selection: self.picnic ? #FDE0E6 : self.fluent ? (self.dark ? #354b55 : #e0ecf6) : self.dark ? #3daee947 : #3daee938;
+    out property <color> accent: self.picnic ? #B8445F : self.fluent ? (self.dark ? #60cdff : #005fb8) : #3daee9;
     // Links: the accent, darker where it would read under 4.5:1 on the view.
-    out property <color> link: self.picnic ? #B8445F : self.dark ? #3daee9 : #1d6fa8;
-    out property <color> track: self.picnic ? #ECD0AE : self.dark ? #33383d : #d4d7da;
-    out property <color> popup: self.picnic ? #FFF7E8 : self.dark ? #292c30 : #fcfcfc;
-    out property <color> hover: self.picnic ? #FDE0E6 : self.dark ? #3daee926 : #3daee91f;
+    out property <color> link: self.picnic ? #B8445F : self.fluent ? (self.dark ? #60cdff : #005fb8) : self.dark ? #3daee9 : #1d6fa8;
+    out property <color> track: self.picnic ? #ECD0AE : self.fluent ? (self.dark ? #454545 : #e0e0e0) : self.dark ? #33383d : #d4d7da;
+    out property <color> popup: self.picnic ? #FFF7E8 : self.fluent ? (self.dark ? #2c2c2c : #f9f9f9) : self.dark ? #292c30 : #fcfcfc;
+    out property <color> hover: self.picnic ? #FDE0E6 : self.fluent ? (self.dark ? #ffffff0f : #00000009) : self.dark ? #3daee926 : #3daee91f;
     out property <color> outline: #5B331C;
+    // A card's frame: the lines, but darker than the window in Windows Dark.
+    out property <color> card-line: self.fluent && self.dark ? #1c1c1c : self.line;
     // KMessageWidget's warning colours (Breeze "neutral").
-    out property <color> warning: self.picnic ? #C77A1E : #f67400;
-    out property <color> warning-bg: self.picnic ? #FCE3BF : self.dark ? #f6740033 : #f6740026;
+    out property <color> warning: self.picnic ? #C77A1E : self.fluent ? (self.dark ? #fce100 : #9d5d00) : #f67400;
+    out property <color> warning-bg: self.picnic ? #FCE3BF : self.fluent ? (self.dark ? #433519 : #fff4ce) : self.dark ? #f6740033 : #f6740026;
     // Breeze's negative text colour: Kill, and a failed End.
-    out property <color> negative: self.picnic ? #B8445F : #da4453;
-    out property <color> negative-bg: self.picnic ? #FDE0E6 : self.dark ? #da445333 : #da445326;
-    out property <color> info-bg: self.picnic ? #FCE3BF : self.dark ? #3daee933 : #3daee926;
+    out property <color> negative: self.picnic ? #B8445F : self.fluent ? (self.dark ? #ff99a4 : #c42b1c) : #da4453;
+    out property <color> negative-bg: self.picnic ? #FDE0E6 : self.fluent ? (self.dark ? #442726 : #fde7e9) : self.dark ? #da445333 : #da445326;
+    out property <color> info-bg: self.picnic ? #FCE3BF : self.fluent ? (self.dark ? #60cdff26 : #005fb81a) : self.dark ? #3daee933 : #3daee926;
     // Push buttons: Breeze's button face and frame, SebChat's cream with a brown outline.
-    out property <color> button: self.picnic ? #FFF7E8 : self.dark ? #2a2e32 : #fcfcfc;
-    out property <color> button-line: self.picnic ? #5B331C : self.dark ? #4d5257 : #b4b8bc;
+    out property <color> button: self.picnic ? #FFF7E8 : self.fluent ? (self.dark ? #2d2d2d : #fdfdfd) : self.dark ? #2a2e32 : #fcfcfc;
+    out property <color> button-line: self.picnic ? #5B331C : self.fluent ? (self.dark ? #454545 : #d1d1d1) : self.dark ? #4d5257 : #b4b8bc;
 
     // Bar segments: the apps' series colours (five for RAM's top five, three more so the swap,
     // VRAM and Intel or AMD GPU bars' own top apps keep one colour in every bar), then the fixed
@@ -72,17 +80,21 @@ export global Theme {
     out property <color> kernel: self.picnic ? #5B331C : self.dark ? #c8cdd2 : #404850;
     out property <color> kernel-ink: self.picnic ? #FFF7E8 : self.dark ? #232629 : #ffffff;
 
-    // Breeze: the desktop's 10 pt sans. SebChat: Nunito Bold (marked 600) at 13.5 px
-    // (small text 12.4 px): its smaller x-height reads like Breeze's at the same line heights.
-    out property <string> font: self.picnic ? "Nunito" : "";
+    // Breeze: the desktop's 10 pt sans. Windows: Segoe UI at 9 pt (small 11 px). SebChat: Nunito
+    // Bold (marked 600) at 13.5 px (small text 12.4 px): its smaller x-height reads like Breeze's
+    // at the same line heights.
+    out property <string> font: self.picnic ? "Nunito" : self.fluent ? "Segoe UI" : "";
     out property <int> weight: self.picnic ? 600 : 400;
-    out property <length> font-size: self.picnic ? 13.5px : 13.33px;
-    out property <length> small: self.picnic ? 12.4px : 12px;
+    out property <length> font-size: self.picnic ? 13.5px : self.fluent ? 12px : 13.33px;
+    out property <length> small: self.picnic ? 12.4px : self.fluent ? 11px : 12px;
     // Section titles: Breeze bold body text, SebChat Jersey 10 at twice its pixel grid, which keeps
     // it crisp; its line is cut to Breeze's (`title-line`), as its leading is empty (#132).
-    out property <string> title-font: self.picnic ? "Jersey 10" : "";
+    out property <string> title-font: self.picnic ? "Jersey 10" : self.font;
     out property <length> title-size: self.picnic ? 20px : self.font-size;
-    // The line of Breeze's bold 10 pt title, the height a SebChat title takes.
+    // A line of Breeze's text and small text in Noto Sans, Plasma's sans.
+    out property <length> breeze-line: 19px;
+    out property <length> breeze-small-line: 17px;
+    // The line of Breeze's bold 10 pt title, the height a SebChat or Windows title takes.
     out property <length> title-line: 19px;
     out property <int> title-weight: self.picnic ? 400 : 700;
     // Square corners in SebChat.
@@ -316,7 +328,7 @@ export component Card {
     }
     if !Theme.picnic: Rectangle {
         border-width: 1px;
-        border-color: Theme.line;
+        border-color: Theme.card-line;
         border-radius: 5px;
     }
 }
