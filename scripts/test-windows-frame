@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# SebWatch's own title bar on Windows (#121), on TCSBackEnd in a Remote Desktop session of a user
+# made for this run, as scripts/test-windows-renderer does it (same build, cleanup and device
+# lock), with scripts/test-windows-frame.ps1's checks: Windows' hit test finds the Maximise button
+# (Snap layouts; Windows Server 2022 shows no flyout, so the test asks the hit test), and it lights
+# up and clicks; double click, drag, resizing down to 760 × 480, the window menu; SebChat's
+# Maximise button too. Captures of Windows Light, Windows Dark and SebChat with the desktop round
+# them (DWM's shadow) land in target/logs/windows-frame/.
+# Usage: scripts/test-windows-frame   SCALE=125 or SCALE=150 sets the session's scaling.
+CHECKS=test-windows-frame REQUIRED='snap button:
+snap button edges
+maximise hover
+maximise click
+double click
+drag
+minimum size
+window menu
+snap button (SebChat)' exec "$(dirname "$0")/test-windows-renderer"

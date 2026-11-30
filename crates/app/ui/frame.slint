@@ -17,6 +17,19 @@ export global WindowFrame {
     // The window as seen, without the shadow's room: hover tooltips keep inside it.
     in-out property <length> seen-width;
     in-out property <length> seen-height;
+    // The resize edges' depth inside the window.
+    out property <length> edge: 6px;
+    // Windows (#121): Windows tracks the pointer over the Maximise button itself, for Snap
+    // layouts, so it says when the button is under the pointer or pressed; the button says where
+    // it lies, short of the top resize edge.
+    in property <bool> maximize-hover;
+    in property <bool> maximize-pressed;
+    callback maximize-button(length, length, length, length);
+    // Whether the system draws the window's shadow (Windows: not round SebChat's own).
+    callback system-shadow(bool);
+    // Windows 11's caption buttons under the pointer and pressed.
+    out property <color> caption-hover: Theme.dark ? #ffffff0f : #0000000f;
+    out property <color> caption-pressed: Theme.dark ? #ffffff0a : #0000000a;
     callback drag();
     callback resize(ResizeEdge);
     callback minimize();
@@ -28,15 +41,42 @@ export global WindowFrame {
 
 enum WindowAction { minimize, maximize, close }
 
-// KWin Breeze's round buttons, or SebChat's notched pixel buttons. Not in the Tab order, as a
-// system frame's buttons aren't; screen readers can press them.
+// KWin Breeze's round buttons, Windows 11's 46 by 32 px caption buttons, or SebChat's notched
+// pixel buttons. Not in the Tab order, as a system frame's buttons aren't; screen readers can
+// press them.
 component WindowButton {
     in property <WindowAction> action;
     property <bool> danger: self.action == WindowAction.close;
-    property <bool> hovered: touch.has-hover;
-    property <bool> on-fill: self.danger && (self.hovered || touch.pressed);
-    width: Theme.picnic ? 34px : 24px;
-    height: Theme.picnic ? 28px : 24px;
+    property <bool> snaps: self.action == WindowAction.maximize;
+    property <bool> hovered: touch.has-hover || (self.snaps && WindowFrame.maximize-hover);
+    property <bool> pressed: touch.pressed || (self.snaps && WindowFrame.maximize-pressed);
+    property <bool> on-fill: self.danger && (self.hovered || self.pressed);
+    width: Theme.picnic ? 34px : Theme.fluent ? 46px : 24px;
+    height: Theme.picnic ? 28px : Theme.fluent ? 32px : 24px;
+    property <length> left: self.absolute-position.x;
+    property <length> top: max(self.absolute-position.y, WindowFrame.maximized ? 0 : WindowFrame.edge);
+    property <length> right: self.left + self.width;
+    property <length> bottom: self.absolute-position.y + self.height;
+    function place() {
+        if root.snaps {
+            WindowFrame.maximize-button(root.left, root.top, root.right - root.left, root.bottom - root.top);
+        }
+    }
+    init => {
+        root.place();
+    }
+    changed left => {
+        root.place();
+    }
+    changed top => {
+        root.place();
+    }
+    changed right => {
+        root.place();
+    }
+    changed bottom => {
+        root.place();
+    }
     accessible-role: button;
     accessible-label: self.action == WindowAction.minimize ? "Minimise" : self.action == WindowAction.close ? "Close" : WindowFrame.maximized ? "Restore" : "Maximise";
     accessible-action-default => {
@@ -53,11 +93,11 @@ component WindowButton {
         }
     }
 
-    if !Theme.picnic: Rectangle {
+    if !Theme.picnic && !Theme.fluent: Rectangle {
         width: 18px;
         height: 18px;
         border-radius: 9px;
-        background: root.danger ? (touch.pressed ? Theme.negative.darker(20%) : root.hovered ? Theme.negative : transparent) : touch.pressed ? Theme.fg.with-alpha(0.3) : root.hovered ? Theme.fg.with-alpha(0.15) : transparent;
+        background: root.danger ? (root.pressed ? Theme.negative.darker(20%) : root.hovered ? Theme.negative : transparent) : root.pressed ? Theme.fg.with-alpha(0.3) : root.hovered ? Theme.fg.with-alpha(0.15) : transparent;
         Path {
             width: 18px;
             height: 18px;
@@ -68,13 +108,26 @@ component WindowButton {
             stroke-width: 1.3px;
         }
     }
+    // Windows 11's 10 px glyphs, close on its red.
+    if Theme.fluent: Rectangle {
+        background: root.danger ? (root.pressed ? #c42b1ce6 : root.hovered ? #c42b1c : transparent) : root.pressed ? WindowFrame.caption-pressed : root.hovered ? WindowFrame.caption-hover : transparent;
+        Path {
+            width: 10px;
+            height: 10px;
+            viewbox-width: 10;
+            viewbox-height: 10;
+            commands: root.action == WindowAction.minimize ? "M 0 5.5 L 10 5.5" : root.action == WindowAction.close ? "M 0 0 L 10 10 M 10 0 L 0 10" : WindowFrame.maximized ? "M 0.5 2.5 H 7.5 V 9.5 H 0.5 Z M 2.5 2.5 V 0.5 H 9.5 V 7.5 H 7.5" : "M 0.5 0.5 H 9.5 V 9.5 H 0.5 Z";
+            stroke: root.on-fill ? #ffffff : Theme.fg;
+            stroke-width: 1px;
+        }
+    }
     if Theme.picnic: Card {
         width: 100%;
         height: 100%;
         inset: 0;
-        fill: root.hovered || touch.pressed ? (root.danger ? Theme.negative : Theme.selection) : Theme.view;
-        high: touch.pressed ? #ECD0AE : #ffffff;
-        low: touch.pressed ? #ffffff : #ECD0AE;
+        fill: root.hovered || root.pressed ? (root.danger ? Theme.negative : Theme.selection) : Theme.view;
+        high: root.pressed ? #ECD0AE : #ffffff;
+        low: root.pressed ? #ffffff : #ECD0AE;
     }
     // SebChat's 7 by 7 pixel art at 2 px a pixel.
     if Theme.picnic: Path {
@@ -94,14 +147,15 @@ component WindowButton {
     }
 }
 
-// Breeze: 29 px in Breeze's header colour over a 1 px separator, the title centred; Windows Light
-// and Dark draw it, separator too, in the window's colour, as Windows 11 apps do. SebChat: 44 px
-// of cream like SebChat's own title bar, over its shaded base and a 3 px brown line. The children
-// (the menu button) go left of minimise; in SebChat they sit in a pixel button's frame.
+// Breeze: 29 px in Breeze's header colour over a 1 px separator, the title centred. Windows Light
+// and Dark: Windows 11's 32 px in the window's colour, the icon and title at the left, the
+// caption buttons at the right edge. SebChat: 44 px of cream like SebChat's own title bar, over
+// its shaded base and a 3 px brown line. The children (the menu button) go left of minimise; in
+// SebChat they sit in a pixel button's frame, in Windows Light and Dark they are a caption button.
 export component TitleBar inherits Rectangle {
     in property <string> version;
-    property <length> base: Theme.picnic ? 3px : 1px;
-    height: (Theme.picnic ? 44px : 29px) + self.base;
+    property <length> base: Theme.picnic ? 3px : Theme.fluent ? 0 : 1px;
+    height: (Theme.picnic ? 44px : Theme.fluent ? 32px : 29px) + self.base;
     background: Theme.picnic ? Theme.view : Theme.fluent ? Theme.bg : Theme.dark ? #292c30 : #dee0e2;
 
     // Beneath the rest: dragging anywhere else on the bar moves the window. The move starts once
@@ -127,7 +181,7 @@ export component TitleBar inherits Rectangle {
         }
     }
 
-    if !Theme.picnic: Text {
+    if !Theme.picnic && !Theme.fluent: Text {
         width: 100%;
         height: root.height - root.base;
         text: "SebWatch " + root.version;
@@ -140,9 +194,9 @@ export component TitleBar inherits Rectangle {
     HorizontalLayout {
         height: root.height - root.base - (Theme.picnic ? 3px : 0);
         y: 0;
-        padding-left: 8px;
-        padding-right: Theme.picnic ? 8px : 4px;
-        spacing: 8px;
+        padding-left: Theme.fluent ? 12px : 8px;
+        padding-right: Theme.picnic ? 8px : Theme.fluent ? 0 : 4px;
+        spacing: Theme.fluent ? 0 : 8px;
         VerticalLayout {
             alignment: center;
             Image {
@@ -150,6 +204,16 @@ export component TitleBar inherits Rectangle {
                 width: Theme.picnic ? 32px : 16px;
                 height: self.width;
                 image-rendering: Theme.picnic ? pixelated : smooth;
+            }
+        }
+        // 10 px from the icon.
+        if Theme.fluent: HorizontalLayout {
+            padding-left: 10px;
+            Text {
+                text: "SebWatch " + root.version;
+                color: Theme.fg;
+                vertical-alignment: center;
+                overflow: elide;
             }
         }
         if Theme.picnic: Text {
@@ -172,8 +236,8 @@ export component TitleBar inherits Rectangle {
         VerticalLayout {
             alignment: center;
             Rectangle {
-                width: Theme.picnic ? 34px : 28px;
-                height: Theme.picnic ? 28px : 26px;
+                width: Theme.picnic ? 34px : Theme.fluent ? 46px : 28px;
+                height: Theme.picnic ? 28px : Theme.fluent ? 32px : 26px;
                 if Theme.picnic: Card {
                     width: 100%;
                     height: 100%;
@@ -189,7 +253,7 @@ export component TitleBar inherits Rectangle {
             }
         }
         Rectangle {
-            width: Theme.picnic ? 0 : 2px;
+            width: Theme.picnic || Theme.fluent ? 0 : 2px;
         }
         VerticalLayout {
             alignment: center;
@@ -216,7 +280,7 @@ export component TitleBar inherits Rectangle {
     Rectangle {
         y: root.height - root.base;
         height: root.base;
-        background: Theme.picnic ? Theme.outline : Theme.fluent ? Theme.bg : Theme.line;
+        background: Theme.picnic ? Theme.outline : Theme.line;
     }
 }
 
@@ -244,12 +308,17 @@ export component WindowBody {
     out property <length> inner-width: self.width - self.drop - 2 * self.line;
     out property <length> inner-height: self.height - self.drop - 2 * self.line;
     property <length> visible-height: self.height - self.drop;
+    property <bool> system-shadow: !Theme.picnic;
+    changed system-shadow => {
+        WindowFrame.system-shadow(self.system-shadow);
+    }
     function seen() {
         WindowFrame.seen-width = self.visible-width;
         WindowFrame.seen-height = self.visible-height;
     }
     init => {
         root.seen();
+        WindowFrame.system-shadow(self.system-shadow);
     }
     changed visible-width => {
         root.seen();
@@ -310,7 +379,7 @@ export component WindowEdges {
     property <length> inside: self.drop > 0 ? 2px : 4px;
     property <length> w: self.width - self.drop;
     property <length> h: self.height - self.drop;
-    property <length> edge: 6px;
+    property <length> edge: WindowFrame.edge;
     property <bool> framed: !WindowFrame.maximized;
 
     if root.framed: Edge {

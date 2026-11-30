@@ -34,7 +34,7 @@ Android emulators never appear.
   itself, so the Breeze look is ours to draw and keep close.
   On Windows, Windows Light and Windows Dark take Breeze's place: the same components and
   layout in Windows 11's colours and Segoe UI (approved mockup: `docs/mockups/windows.png`,
-  #111); the Windows caption buttons are still to come with the Windows title bar (#121).
+  #111), with Windows 11's title bar (#121).
 - Charts are custom-painted (a few bars), not a charting library.
 - NVIDIA data through NVML loaded at runtime with `libloading`, never by spawning `nvidia-smi`.
   No NVIDIA driver means no NVIDIA section, not an error.
@@ -125,7 +125,9 @@ neighbours, and the bars card and the Apps card line up on both sides.
 **Title bar** (#98). SebWatch draws its own frame, so the window looks of a piece: Breeze Light and
 Dark get a 29 px bar in Breeze's header colour over its separator line, the icon at the left,
 "SebWatch <version>" centred and KWin Breeze's round buttons (red under the pointer for close), and
-a 1 px outline; SebChat gets a 44 px cream bar like SebChat's own (the name in Jersey 10, notched
+a 1 px outline; Windows Light and Dark get Windows 11's 32 px bar in the window's colour, the icon
+and "SebWatch <version>" at the left and 46 × 32 px caption buttons at the right edge (the menu
+button first, close red under the pointer), with a 1 px outline and the system's shadow; SebChat gets a 44 px cream bar like SebChat's own (the name in Jersey 10, notched
 pixel buttons, a brown base line) and a 3 px brown outline. The menu button sits in the bar, left
 of minimise. In SebChat the window casts SebChat's hard drop shadow, 9 px right of and below it;
 Breeze has none. The bar behaves as KWin's: dragging it moves the window, a double click maximises
@@ -134,7 +136,12 @@ and the edges and corners resize (in SebChat the right and bottom ones lie on th
 don't cover the scroll bar; in Breeze they are the window's last 4 px). Maximised, by any means,
 the window drops its shadow, outline and edges. Without KWin's decoration the window has no KWin
 shading or button layout of the user's choosing. `scripts/test-frame` checks it on a kde-emu Plasma
-desktop, on Wayland and X11.
+desktop, on Wayland and X11. On Windows the Maximise button is Windows' own maximise button to
+its hit test (`WM_NCHITTEST`, `HTMAXBUTTON`, through a subclass of winit's window), so hovering
+it and Win+Z open Windows 11's Snap layouts; Windows then sends that button's pointer messages to
+the frame, so SebWatch tracks its hover and click itself. The system's shadow round Windows Light
+and Dark comes from DWM (the frame extended 1 px into the window), not round SebChat, whose own
+shadow lies on the see-through margin. `scripts/test-windows-frame` checks it on TCSBackEnd.
 
 **Selecting, pausing, End and Kill** (#42, #63). A click selects a row (the theme's selection
 colour); only its arrow, or Right and Left, Enter and Space, expands it. The selection follows
