@@ -87,6 +87,12 @@ pub struct Labels {
 pub struct Capabilities {
     /// Memory can be split by app; else only the whole system's figures show.
     pub splits_by_app: bool,
+    /// Each app's swap and file cache are known; else their columns and splits are hidden.
+    pub app_swap_and_cache: bool,
+    /// Each app's CPU and disk use are read; else their columns are hidden.
+    pub cpu_io: bool,
+    /// An app's processes can be listed; else apps don't expand.
+    pub processes: bool,
 }
 
 /// The entry for memory still charged to groups whose processes all exited, outside any
@@ -114,12 +120,16 @@ pub struct MemorySnapshot {
     pub zswap_pool: u64,
     /// RAM no app is charged for: the remainder that makes the parts sum to `total`.
     pub kernel_and_drivers: u64,
-    /// Reclaimable kernel caches (file names and details) no app is charged for.
+    /// File cache no app is charged for: on Linux the reclaimable kernel caches (file names and
+    /// details), on Windows all of it.
     pub system_caches: u64,
     /// Every reclaimable kernel cache counted as file cache: the apps' and `system_caches`.
     pub kernel_caches: u64,
     /// What can be had without swapping, for the summary sentence.
     pub available: u64,
+    /// Parts of `kernel_and_drivers` the system can name, for its tooltip; empty where it
+    /// can't.
+    pub kernel_parts: Vec<(&'static str, u64)>,
 }
 
 /// One app: every group with processes that shares a name, plus the charges left in groups

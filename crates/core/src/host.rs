@@ -27,8 +27,12 @@ pub trait Host {
     /// The whole system's memory, where it can't be split by app.
     fn totals(&mut self) -> io::Result<Totals>;
 
-    /// Swap's size and its free part in bytes; 0 without swap.
-    fn swap(&mut self) -> (u64, u64);
+    /// Swap's size and its free part in bytes, 0 without swap; None when it can't be read.
+    fn swap(&mut self) -> Option<(u64, u64)>;
+
+    /// Commit charge and commit limit in bytes: Windows' hard limit on memory. None where
+    /// memory isn't limited so.
+    fn commit(&mut self) -> Option<(u64, u64)>;
 
     /// None while memory isn't compressed.
     fn zswap(&mut self) -> Option<Zswap>;

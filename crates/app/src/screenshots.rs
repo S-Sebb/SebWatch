@@ -2,7 +2,7 @@
 //! emulator's bar segment hovered and its row expanded, then with the NVIDIA GPU asleep, then
 //! sorted by swap both ways, then searched for "k" from the keyboard, then with memory pressure
 //! high and the swap popup open, the menu's Version and Network sections in each state and the
-//! patch notes, plus Breeze Light with the menu open, and one of this PC's live reading. Also
+//! patch notes, memory as Windows reads it, plus Breeze Light with the menu open, and one of this PC's live reading. Also
 //! `bench_refresh`, the window side of `scripts/bench processes`.
 //! Nothing shows on the screen. Run with `scripts/screenshots <dir>`.
 
@@ -775,6 +775,13 @@ fn screenshots() {
         shot.tap(Key::Return);
         shot.save(&shot.render(), &dir.join(format!("focus-popup-{name}.png")));
         shot.tap(Key::Escape);
+        // #116: Windows' figures (this build's labels): no Swapped out or File cache columns,
+        // the page file's use, and the popup with the commit charge.
+        crate::present(&ui, crate::sample::windows());
+        shot.tap(Key::Return);
+        shot.save(&shot.render(), &dir.join(format!("windows-{name}.png")));
+        shot.tap(Key::Escape);
+        crate::present(&ui, crate::sample::snapshot());
         // On to the tiles.
         shot.tap(Key::Tab);
         shot.save(&shot.render(), &dir.join(format!("focus-tile-{name}.png")));

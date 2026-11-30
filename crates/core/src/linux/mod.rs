@@ -80,6 +80,9 @@ impl Host for Linux {
             naming: Naming::from_env(),
             capabilities: Capabilities {
                 splits_by_app: memory::splits_by_app(cgroup_root()),
+                app_swap_and_cache: true,
+                cpu_io: true,
+                processes: true,
             },
             igpu: IgpuReader::new(),
             boot_time: processes::boot_time(proc_root()),
@@ -102,8 +105,8 @@ impl Host for Linux {
     }
 
     /// `SwapTotal` and `SwapFree` from /proc/meminfo.
-    fn swap(&mut self) -> (u64, u64) {
-        let meminfo = fs::read_to_string(proc_root().join("meminfo")).unwrap_or_default();
+    fn swap(&mut self) -> Option<(u64, u64)> {
+        let meminfo = fs::read_to_string(proc_root().join("meminfo")).ok()?;
         let get = |key: &str| {
             meminfo
                 .lines()
@@ -111,7 +114,11 @@ impl Host for Linux {
                 .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
                 .map_or(0, |kb| kb * 1024)
         };
-        (get("SwapTotal:"), get("SwapFree:"))
+        Some((get("SwapTotal:"), get("SwapFree:")))
+    }
+
+    fn commit(&mut self) -> Option<(u64, u64)> {
+        None
     }
 
     fn zswap(&mut self) -> Option<Zswap> {

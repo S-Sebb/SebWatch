@@ -40,6 +40,9 @@ jobs:
       - name: Check
         shell: bash
         run: scripts/check
+      # The memory split on a real Windows: the parts sum to total RAM.
+      - name: Memory accounting
+        run: cargo run -p sebwatch-core --example windows_memory
       - name: Logs
         if: failure()
         shell: bash

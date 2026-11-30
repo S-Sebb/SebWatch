@@ -2779,19 +2779,37 @@ component MenuItem inherits Rectangle {
 
 // Table column widths after the stretching name column.
 // With an Intel or AMD GPU (`igpu` names it) the GPU column becomes two, that GPU's and NVIDIA's.
-// Download and Upload show only while the network helper answers (`net`).
+// Download and Upload show only while the network helper answers (`net`); Swapped out and File
+// cache only where the system splits them by app (`swap-and-cache`), CPU (cores) and Disk only
+// where it reads them by app (`cpu-and-disk`): neither yet on Windows.
 export global Columns {
     in property <string> igpu;
     in property <bool> net;
-    out property <[length]> widths: [110px, 112px, 90px, 94px, 84px, self.net ? 92px : 0, self.net ? 84px : 0, self.igpu == "" ? 0 : 52px, self.igpu == "" ? 46px : 62px, 60px];
+    in property <bool> swap-and-cache: true;
+    in property <bool> cpu-and-disk: true;
+    // An app's row opens to its processes where they can be listed.
+    in property <bool> apps-open: true;
+    out property <[length]> widths: [110px, self.swap-and-cache ? 112px : 0, self.swap-and-cache ? 90px : 0, self.cpu-and-disk ? 94px : 0, self.cpu-and-disk ? 84px : 0, self.net ? 92px : 0, self.net ? 84px : 0, self.igpu == "" ? 0 : 52px, self.igpu == "" ? 46px : 62px, 60px];
     out property <[string]> titles: ["RAM in use", "Swapped out", "File cache", "CPU (cores)", "Disk", "Download", "Upload", self.igpu, self.igpu == "" ? "GPU" : "NVIDIA", "VRAM"];
     // The widths' sum.
-    out property <length> total: 490px + (self.net ? 176px : 0) + (self.igpu == "" ? 106px : 174px);
+    out property <length> total: self.tails[0];
     // The widths from each column to the table's right end, then none.
-    out property <[length]> tails: [self.total, self.total - 110px, self.total - 222px, self.total - 312px, self.total - 406px, self.total - 490px, self.total - 490px - self.widths[5], self.total - 490px - self.widths[5] - self.widths[6], 60px + self.widths[8], 60px, 0];
+    out property <[length]> tails: [
+        self.widths[0] + self.widths[1] + self.widths[2] + self.widths[3] + self.widths[4] + self.widths[5] + self.widths[6] + self.widths[7] + self.widths[8] + self.widths[9],
+        self.widths[1] + self.widths[2] + self.widths[3] + self.widths[4] + self.widths[5] + self.widths[6] + self.widths[7] + self.widths[8] + self.widths[9],
+        self.widths[2] + self.widths[3] + self.widths[4] + self.widths[5] + self.widths[6] + self.widths[7] + self.widths[8] + self.widths[9],
+        self.widths[3] + self.widths[4] + self.widths[5] + self.widths[6] + self.widths[7] + self.widths[8] + self.widths[9],
+        self.widths[4] + self.widths[5] + self.widths[6] + self.widths[7] + self.widths[8] + self.widths[9],
+        self.widths[5] + self.widths[6] + self.widths[7] + self.widths[8] + self.widths[9],
+        self.widths[6] + self.widths[7] + self.widths[8] + self.widths[9],
+        self.widths[7] + self.widths[8] + self.widths[9],
+        self.widths[8] + self.widths[9],
+        self.widths[9],
+        0,
+    ];
     // What each column measures, on its header (Seb's wording, #41).
     out property <string> name-about: "";
-    out property <[string]> abouts: ["incl. kernel memory and zswap", "", "", "1.00 = one core", "", "", "", "", "", ""];
+    out property <[string]> abouts: [self.swap-and-cache ? "incl. kernel memory and zswap" : "", "", "", "1.00 = one core", "", "", "", "", "", ""];
 }
 
 // A column's header: a click or Enter sorts by it (not the name column), and it says what the
@@ -2901,6 +2919,8 @@ component RowView inherits Rectangle {
     // A right click, at the pointer in window coordinates.
     callback menu(length, length);
     property <bool> top: self.entry.kind == RowKind.app || self.entry.kind == RowKind.more;
+    // Apps open where their processes can be listed (`Columns.apps-open`); the fold always.
+    property <bool> opens: self.entry.kind == RowKind.more || (self.entry.kind == RowKind.app && Columns.apps-open);
     property <length> small: Theme.picnic && !self.top ? Theme.small : Theme.font-size;
     property <color> muted: self.selected ? Theme.selected-muted : Theme.muted;
     // The focused remainder row holds its explanation as a second line, below the figures.
@@ -2921,8 +2941,8 @@ component RowView inherits Rectangle {
     accessible-label: self.entry.detail == "" ? self.entry.name : self.entry.name + " " + self.entry.detail;
     // AT-SPI (AccessKit 0.24) passes on neither text values nor the expanded state, so the
     // description says both, then the tooltip.
-    accessible-description: (!self.top ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + (self.entry.about == "" ? "" : self.entry.about + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " + Columns.titles[3] + " " + self.entry.cpu + ", " + Columns.titles[4] + " " + self.entry.disk + ", " + (Columns.net ? "Download " + self.entry.down + ", Upload " + self.entry.up + ", " : "") + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[9] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
-    accessible-expandable: self.top;
+    accessible-description: (!self.opens ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + (self.entry.about == "" ? "" : self.entry.about + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + (Columns.swap-and-cache ? Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " : "") + (Columns.cpu-and-disk ? Columns.titles[3] + " " + self.entry.cpu + ", " + Columns.titles[4] + " " + self.entry.disk + ", " : "") + (Columns.net ? "Download " + self.entry.down + ", Upload " + self.entry.up + ", " : "") + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[9] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
+    accessible-expandable: self.opens;
     accessible-expanded: self.entry.expanded;
     accessible-item-selectable: true;
     accessible-item-selected: self.selected;
@@ -2932,7 +2952,7 @@ component RowView inherits Rectangle {
     }
     // Expands or folds it.
     accessible-action-expand => {
-        if self.top {
+        if self.opens {
             self.expand-clicked();
         }
     }
@@ -2954,25 +2974,25 @@ component RowView inherits Rectangle {
         Cell {
             column: 1;
             muted: root.muted;
-            text: root.entry.swap;
+            text: Columns.swap-and-cache ? root.entry.swap : "";
             font-size: root.small;
         }
         Cell {
             column: 2;
             muted: root.muted;
-            text: root.entry.cache;
+            text: Columns.swap-and-cache ? root.entry.cache : "";
             font-size: root.small;
         }
         Cell {
             column: 3;
             muted: root.muted;
-            text: root.entry.cpu;
+            text: Columns.cpu-and-disk ? root.entry.cpu : "";
             font-size: root.small;
         }
         Cell {
             column: 4;
             muted: root.muted;
-            text: root.entry.disk;
+            text: Columns.cpu-and-disk ? root.entry.disk : "";
             font-size: root.small;
         }
         Cell {
@@ -3026,7 +3046,7 @@ component RowView inherits Rectangle {
             width: 20px;
             height: 20px;
             border-radius: Theme.picnic ? 0 : 3px;
-            visible: root.top && arrow.has-hover;
+            visible: root.opens && arrow.has-hover;
             background: Theme.hover;
             border-width: 1px;
             border-color: Theme.accent;
@@ -3040,6 +3060,7 @@ component RowView inherits Rectangle {
                 alignment: center;
                 Chevron {
                     open: root.entry.expanded;
+                    visible: root.opens;
                 }
             }
             if root.top: VerticalLayout {
@@ -3131,10 +3152,10 @@ component RowView inherits Rectangle {
     }
     arrow := TouchArea {
         x: root.pin + 4px;
-        width: root.top ? 24px : 0;
+        width: root.opens ? 24px : 0;
         height: root.line;
         y: 0;
-        enabled: root.top;
+        enabled: root.opens;
         mouse-cursor: pointer;
         clicked => {
             root.expand-clicked();
