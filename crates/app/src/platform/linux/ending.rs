@@ -28,6 +28,13 @@ pub struct Plan {
     pub desktop: bool,
 }
 
+impl Plan {
+    /// Why Kill can't where End can: never on Linux.
+    pub fn kill_refused(&self) -> Option<&str> {
+        None
+    }
+}
+
 /// This PC, or a test's stand-in for it.
 pub struct System {
     pub cgroup_root: PathBuf,

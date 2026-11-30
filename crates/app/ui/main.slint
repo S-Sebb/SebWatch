@@ -3311,6 +3311,8 @@ component Table {
     in property <string> end-full;
     // Why the selected row has nothing to end, for its menu.
     in property <string> nothing;
+    // Why it can't be killed where it can be ended, for its menu; empty when it can.
+    in property <string> kill-refused;
     in property <bool> paused;
     in property <string> paused-at;
     // End's news ("Still running 5 s after End.") or a failure; empty for none.
@@ -3444,7 +3446,9 @@ component Table {
     function menu-choose(kill: bool) {
         menu.close();
         if kill {
-            root.ask-kill();
+            if root.kill-refused == "" {
+                root.ask-kill();
+            }
         } else {
             root.ask-end();
         }
@@ -3490,7 +3494,7 @@ component Table {
                         root.ask-end();
                     }
                 }
-                PushButton {
+                if root.kill-refused == "": PushButton {
                     max-width: 260px;
                     glyph: Glyph.kill;
                     text: "Kill " + root.end-name;
@@ -3549,7 +3553,7 @@ component Table {
                 tone: root.strip-error ? Theme.negative : Theme.warning;
                 background: root.strip-error ? Theme.negative-bg : Theme.warning-bg;
                 message: root.strip;
-                if !root.strip-error && root.can-end: VerticalLayout {
+                if !root.strip-error && root.can-end && root.kill-refused == "": VerticalLayout {
                     alignment: center;
                     PushButton {
                         max-width: 260px;
@@ -3718,7 +3722,9 @@ component Table {
                 if event.text == Key.Delete {
                     if root.can-end {
                         if event.modifiers.shift {
-                            root.ask-kill();
+                            if root.kill-refused == "" {
+                                root.ask-kill();
+                            }
                         } else {
                             root.ask-end();
                         }
@@ -3838,7 +3844,7 @@ component Table {
                         menu.close();
                         scope.focus();
                     } else if event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.Tab {
-                        root.menu-current = root.menu-current == 0 ? 1 : 0;
+                        root.menu-current = root.menu-current == 0 && root.kill-refused == "" ? 1 : 0;
                     } else if event.text == Key.Return || event.text == " " {
                         if root.can-end && root.menu-current >= 0 {
                             root.menu-choose(root.menu-current == 1);
@@ -3859,13 +3865,23 @@ component Table {
                             root.menu-choose(false);
                         }
                     }
-                    if root.can-end: MenuItem {
+                    if root.can-end && root.kill-refused == "": MenuItem {
                         glyph: Glyph.kill;
                         text: "Kill " + root.end-name;
                         keys: "Shift+Delete";
                         current: root.menu-current == 1;
                         clicked => {
                             root.menu-choose(true);
+                        }
+                    }
+                    if root.can-end && root.kill-refused != "": HorizontalLayout {
+                        padding: 6px;
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Muted {
+                            text: "Kill: " + root.kill-refused;
+                            accessible-role: text;
+                            accessible-label: self.text;
                         }
                     }
                     if !root.can-end: HorizontalLayout {
@@ -3922,6 +3938,8 @@ export component MainWindow inherits Window {
     in property <string> end-full;
     in property <bool> end-asks;
     in property <string> nothing;
+    // See `Table.kill-refused`.
+    in property <string> kill-refused;
     in property <bool> paused;
     in property <string> paused-at;
     in property <string> strip;
@@ -4328,6 +4346,7 @@ export component MainWindow inherits Window {
                             end-name: root.end-name;
                             end-full: root.end-full;
                             nothing: root.nothing;
+                            kill-refused: root.kill-refused;
                             paused: root.paused;
                             paused-at: root.paused-at;
                             strip: root.strip;

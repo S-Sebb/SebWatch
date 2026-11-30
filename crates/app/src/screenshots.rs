@@ -905,7 +905,27 @@ fn screenshots() {
             &shot.render(),
             &dir.join(format!("kill-confirm-{name}.png")),
         );
+        let question = format!("Kill {}?", ui.get_end_full());
+        let asked = || ElementHandle::find_by_accessible_label(&ui, &question).count();
+        assert!(asked() > 0, "Shift+Delete asks to kill");
         shot.tap(Key::Escape);
+
+        // #119: a row End can stop but Kill can't (a Windows service): its reason in the menu,
+        // no Kill button, and Shift+Delete asks nothing. Set once the menu is open: the key
+        // that opens it offers the row again.
+        shot.tap(Key::Menu);
+        ui.set_kill_refused("Another user's".into());
+        shot.save(
+            &shot.render(),
+            &dir.join(format!("kill-refused-menu-{name}.png")),
+        );
+        shot.tap(Key::Escape);
+        shot.key(Key::Shift, true);
+        shot.tap(Key::Delete);
+        shot.key(Key::Shift, false);
+        shot.render();
+        assert_eq!(asked(), 0, "Shift+Delete asked to kill");
+        ui.set_kill_refused("".into());
 
         // The leftover row: no buttons.
         ui.invoke_pick(6);

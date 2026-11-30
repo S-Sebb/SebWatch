@@ -91,6 +91,13 @@ struct Process {
     handle: OwnedHandle,
 }
 
+impl Plan {
+    /// Why Kill can't where End can, for the menu.
+    pub fn kill_refused(&self) -> Option<&str> {
+        self.kill_refused
+    }
+}
+
 impl Process {
     fn running(&self) -> bool {
         // SAFETY: a handle opened with SYNCHRONIZE; a 0 ms wait only checks.

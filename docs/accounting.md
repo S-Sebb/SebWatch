@@ -388,7 +388,9 @@ opened then and held, so a PID reused later is never touched.
   Windows restarts ("System process"); processes whose token's user isn't this one, or which
   can't be read and are outside this session ("Another user's"); this user's that can't be opened
   to terminate (elevated: "Needs admin"); a service this user may not stop ("Needs admin"). Kill
-  on a service row, whose process is the system's: "Another user's".
+  on a service row, whose process is the system's, is refused while End stays: the menu shows
+  "Kill: Another user's" in place of Kill, the Kill button is hidden and Shift+Delete does
+  nothing.
 - **Asks first** before End: `explorer`, `sihost` and `ShellExperienceHost`.
 - Failures in a few words: "Access denied", "Other services need it", "Busy", else "Error N".
 - After End or Kill: every 250 ms, a 0 ms wait on each held process; a service row has ended when

@@ -76,6 +76,10 @@ fn offer(window: &MainWindow, selected: Option<model::Selected>) {
     window.set_end_full(full.into());
     window.set_can_end(matches!(plan, Some(Ok(_))));
     window.set_end_asks(matches!(plan, Some(Ok(ref p)) if p.desktop));
+    window.set_kill_refused(match plan {
+        Some(Ok(ref p)) => p.kill_refused().unwrap_or_default().into(),
+        _ => "".into(),
+    });
     window.set_nothing(match plan {
         Some(Err(why)) => why.into(),
         _ => "".into(),
