@@ -1066,17 +1066,18 @@ fn leftover_row(app: &App, net: Option<(u64, u64)>) -> Row {
     if !app.unreadable.is_empty() {
         name += &format!(" · {} unreadable", app.unreadable.len());
     }
-    let mut tip = String::new();
+    let mut lines = Vec::new();
     if app.unattributed_ram + app.unattributed_swap > 0 || !app.unreadable.is_empty() {
-        tip += &memory_left(app);
+        lines.extend(memory_left(app));
     }
     if net.is_some_and(|(rx, tx)| rx + tx > 0) {
-        tip += "\nNetwork: exited processes";
+        lines.push("Network: exited processes".to_string());
     }
     if app.over_charge > 0 {
         name += &format!(" · processes show {} more", bytes(app.over_charge));
-        tip += &format!("\nShared pages: +{}", bytes(app.over_charge));
+        lines.push(format!("Shared pages: +{}", bytes(app.over_charge)));
     }
+    let tip = lines.join("\n");
     Row {
         kind: RowKind::Kernel,
         depth: 1,
@@ -1091,8 +1092,8 @@ fn leftover_row(app: &App, net: Option<(u64, u64)>) -> Row {
 }
 
 /// The leftover row's lines on memory: what it holds and whose memory couldn't be read.
-fn memory_left(app: &App) -> String {
-    let mut tip = "Kernel memory and zswap".to_string();
+fn memory_left(app: &App) -> Vec<String> {
+    let mut lines = vec!["Kernel memory and zswap".to_string()];
     let (denied, failed): (Vec<_>, Vec<_>) = app.unreadable.iter().partition(|u| u.denied);
     let list = |procs: &[&Unreadable]| {
         procs
@@ -1102,12 +1103,12 @@ fn memory_left(app: &App) -> String {
             .join(", ")
     };
     if !denied.is_empty() {
-        tip += &format!("\nOther user: {}", list(&denied));
+        lines.push(format!("Other user: {}", list(&denied)));
     }
     if !failed.is_empty() {
-        tip += &format!("\nUnreadable: {}", list(&failed));
+        lines.push(format!("Unreadable: {}", list(&failed)));
     }
-    tip
+    lines
 }
 
 /// A figure that doesn't apply ("0" is zero, "n/a" a reading that failed).
@@ -1486,6 +1487,7 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
         })
         .collect();
     SwapInfo {
+        title: "Memory pressure and swap".into(),
         high: s.pressure.is_some_and(|p| pressure(p) == Pressure::High),
         rows: ModelRc::from(Rc::new(VecModel::from(rows))),
         top: ModelRc::from(Rc::new(VecModel::from(top))),
@@ -2010,6 +2012,7 @@ mod tests {
     fn swap_popup_says_where_swap_is_and_what_closing_its_holders_frees() {
         // 15.6 GB in swap: 6.1 GB of it in zswap, the rest on disk.
         let info = View::default().update(crate::sample::snapshot()).swap_info;
+        assert_eq!(info.title, "Memory pressure and swap");
         assert!(!info.high);
         assert_eq!(
             popup_lines(&info),
@@ -2596,6 +2599,14 @@ mod tests {
         );
         assert_eq!(over.ram, "0");
         assert_eq!(over.tip, "Kernel memory and zswap\nShared pages: +12 MB");
+
+        let shared_only = leftover(|a| {
+            a.unreadable.clear();
+            a.unattributed_ram = 0;
+            a.unattributed_swap = 0;
+            a.over_charge = 12 * 1024 * 1024;
+        });
+        assert_eq!(shared_only.tip, "Shared pages: +12 MB");
     }
 
     fn tile_texts(shown: &Shown) -> Vec<(String, String, bool)> {

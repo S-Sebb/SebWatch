@@ -125,9 +125,10 @@ export struct SwapHolder {
     swap: string,
 }
 
-// The Swap title's popup, "Memory pressure and swap": the platform's own lines, then the apps
-// with the most swap.
+// The Swap title's popup: the platform's own title and lines, then the apps with the most swap
+// (none hides the table).
 export struct SwapInfo {
+    title: string,
     // Pressure is high: the warning chip shows.
     high: bool,
     rows: [InfoRow],
@@ -693,7 +694,7 @@ component InfoTrigger {
 }
 
 // After the Swap title: the ⓘ button, then "Memory pressure high" while it is; either opens the
-// popup "Memory pressure and swap", below the title. It stays open until Escape, a click
+// popup (`SwapInfo.title`), below the title. It stays open until Escape, a click
 // outside or a second click on them (Slint closes it on that press and doesn't pass it on).
 component SwapExplain {
     in property <SwapInfo> info;
@@ -713,7 +714,7 @@ component SwapExplain {
                 width: 18px;
                 height: 18px;
                 keyboard: root.keyboard;
-                accessible-label: "Memory pressure and swap";
+                accessible-label: root.info.title;
                 open(keyboard) => {
                     root.open(keyboard);
                 }
@@ -792,14 +793,14 @@ component SwapExplain {
         // Under the title row's start, kept 8 px inside the window as seen: Slint keeps a popup
         // only inside the whole window, SebChat's shadow included (#134).
         x: min(-root.x, WindowFrame.seen-width - 8px - self.width - root.absolute-position.x);
-        y: root.height + 8px;
+        y: min(root.height + 8px, WindowFrame.seen-height - 8px - self.height - root.absolute-position.y);
         // The same width in every theme (#134).
         width: 340px;
         close-policy: close-on-click-outside;
         TipCard {
             width: 100%;
             accessible-role: groupbox;
-            accessible-label: "Memory pressure and swap";
+            accessible-label: root.info.title;
             FocusScope {
                 init => {
                     self.focus();
@@ -821,7 +822,7 @@ component SwapExplain {
                     padding-bottom: 4px;
                     spacing: 6px;
                     SectionTitle {
-                        text: "Memory pressure and swap";
+                        text: root.info.title;
                         accessible-role: none;
                     }
                     Rectangle {
@@ -3332,7 +3333,7 @@ component Table {
     property <int> column;
     // Below the header, under the name's left end or a figure's right end.
     out property <KeyTip> tip: {
-        shown: header.has-focus,
+        shown: header.has-focus && (self.column == 0 ? Columns.name-about : Columns.abouts[self.column - 1]) != "",
         x: header.absolute-position.x + (self.column == 0 ? 0 : view.content-x + self.content-width - Columns.tails[self.column]),
         y: header.absolute-position.y + header.height + 4px,
         right: self.column != 0,
