@@ -179,12 +179,12 @@ fn screenshots() {
     }))
     .unwrap();
 
-    // The same room for the window's contents in each theme; the sizes hold the title bar,
-    // outline and SebChat's shadow (#98, #128).
+    // The same window as seen in each theme, as SebWatch restores it; SebChat's size adds its
+    // 9 px shadow (#132).
     for (choice, name, width, height) in [
         (ThemeChoice::Light, "light", 1000, 844),
         (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1013, 874),
+        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -584,7 +584,7 @@ fn screenshots() {
     for (choice, name, width, height) in [
         (ThemeChoice::Light, "light", 1000, 844),
         (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1013, 874),
+        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -711,7 +711,7 @@ fn screenshots() {
     for (choice, name, width, height) in [
         (ThemeChoice::Light, "light", 1000, 844),
         (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1013, 874),
+        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -1075,6 +1075,42 @@ fn one_click_acts() {
         "Could not kill qemu-system-x86_64: Nothing to end: it has exited.",
         "one click on the question's Kill acts"
     );
+}
+
+/// #132: in a window of the same size, SebChat's tiles and table sit where Breeze's do: its 3 px
+/// outline and its own title bar take their room from the margins, not from the contents. Only
+/// across: down the page, Breeze's sizes follow the system's font.
+#[test]
+fn sebchat_lines_up_with_breeze() {
+    let (shot, ui) = sample_window();
+    let across = |ui: &MainWindow| {
+        ["CPU", "Columns"].map(|label| {
+            let e = ElementHandle::find_by_accessible_label(ui, label)
+                .find(|e| {
+                    matches!(
+                        e.accessible_role(),
+                        Some(AccessibleRole::ListItem | AccessibleRole::List)
+                    )
+                })
+                .unwrap_or_else(|| panic!("{label}"));
+            (e.absolute_position().x, e.size().width)
+        })
+    };
+    shot.render();
+    let breeze = across(&ui);
+    ui.global::<Theme>().set_choice(ThemeChoice::Sebchat);
+    let drop = ui.global::<WindowFrame>().get_drop() as u32;
+    let sebchat = Shot {
+        width: shot.width + drop,
+        height: shot.height + drop,
+        now: shot.now.clone(),
+        window: shot.window.clone(),
+    };
+    sebchat
+        .window
+        .set_size(PhysicalSize::new(sebchat.width, sebchat.height));
+    sebchat.render();
+    assert_eq!(across(&ui), breeze);
 }
 
 /// `scripts/bench processes`: the CPU one refresh costs, reading and showing it, with the app

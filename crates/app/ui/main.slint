@@ -149,6 +149,10 @@ component SectionTitle inherits Label {
     font-family: Theme.title-font;
     font-size: Theme.title-size;
     font-weight: Theme.title-weight;
+    // SebChat's line cut to Breeze's (`Theme.title-line`); Breeze's left to its font. No
+    // maximum, which would cap a taller row it sits in (the swap bar's, with its ⓘ button).
+    min-height: Theme.picnic ? Theme.title-line : 0;
+    preferred-height: Theme.picnic ? Theme.title-line : ceil((self.font-metrics.ascent - self.font-metrics.descent) / 1px) * 1px;
 }
 
 // A tooltip's box; its children are stacked. In a Tooltip, `inset` puts a clear margin around
@@ -609,7 +613,6 @@ component SwapExplain {
                     spacing: 6px;
                     SectionTitle {
                         text: "Memory pressure and swap";
-                        font-size: Theme.picnic ? 20px : Theme.font-size;
                         accessible-role: none;
                     }
                     Rectangle {
@@ -791,10 +794,11 @@ component TileView inherits Card {
     vertical-stretch: 1;
     Rectangle {
         VerticalLayout {
+            // With SebChat's inset, the words and the graph sit where they do in Breeze: the
+            // outline and bands take the room Breeze leaves round them, and a near-zero line
+            // stays 3 px clear of Breeze's border and on SebChat's lowlight band (#132).
             padding-top: Theme.picnic ? 4px : 7px;
-            // Keeps a near-zero line 3 px clear of the tile's border (SebChat's lowlight band
-            // lies inside the inset).
-            padding-bottom: Theme.picnic ? 6px : 3px;
+            padding-bottom: Theme.picnic ? 0 : 3px;
             spacing: 2px;
             VerticalLayout {
                 padding-left: Theme.picnic ? 7px : 10px;
@@ -3335,7 +3339,13 @@ export component MainWindow inherits Window {
             content := VerticalLayout {
                 width: page.visible-width;
                 height: page.content-height;
+                // SebChat's 3 px outline and its 44 px title bar take the room from this margin,
+                // so the cards keep Breeze's size in a window of the same size (#132).
                 padding: 16px;
+                padding-left: Theme.picnic ? 14px : 16px;
+                padding-right: self.padding-left;
+                padding-top: Theme.picnic ? 6px : 16px;
+                padding-bottom: self.padding-top;
                 spacing: root.gap;
                 // Readings failing: KDE's inline warning (KMessageWidget) above the bars.
                 if root.warning != "": HorizontalLayout {
@@ -3448,52 +3458,48 @@ export component MainWindow inherits Window {
                     inset: 0;
                     clip-content: true;
                     vertical-stretch: 1;
-                    VerticalLayout {
-                        // Inside SebChat's 3 px frame; Breeze's 1 px one is drawn over the edge.
-                        padding: Theme.picnic ? 3px : 0;
-                        table := Table {
-                            rows: root.rows;
-                            row-at(y, row-height, about-extra) => {
-                                root.row-at(y, row-height, about-extra)
-                            }
-                            unsplit: root.unsplit;
-                            current: root.current;
-                            sort-column: root.sort-column;
-                            sort-ascending: root.sort-ascending;
-                            pick(index) => {
-                                root.pick(index);
-                            }
-                            expand(index) => {
-                                root.expand(index);
-                            }
-                            can-end: root.can-end;
-                            end-name: root.end-name;
-                            end-full: root.end-full;
-                            nothing: root.nothing;
-                            paused: root.paused;
-                            paused-at: root.paused-at;
-                            strip: root.strip;
-                            strip-error: root.strip-error;
-                            ask-end => {
-                                root.ask-end();
-                            }
-                            ask-kill => {
-                                root.asking = root.asking-kill;
-                            }
-                            pause-clicked => {
-                                root.pause-clicked();
-                            }
-                            key(key) => {
-                                root.key(key);
-                            }
-                            sort(column) => {
-                                root.sort-clicked(column);
-                            }
-                            filtered: root.filtered;
-                            search <=> root.search;
-                            searched(text) => {
-                                root.searched(text);
-                            }
+                    table := Table {
+                        rows: root.rows;
+                        row-at(y, row-height, about-extra) => {
+                            root.row-at(y, row-height, about-extra)
+                        }
+                        unsplit: root.unsplit;
+                        current: root.current;
+                        sort-column: root.sort-column;
+                        sort-ascending: root.sort-ascending;
+                        pick(index) => {
+                            root.pick(index);
+                        }
+                        expand(index) => {
+                            root.expand(index);
+                        }
+                        can-end: root.can-end;
+                        end-name: root.end-name;
+                        end-full: root.end-full;
+                        nothing: root.nothing;
+                        paused: root.paused;
+                        paused-at: root.paused-at;
+                        strip: root.strip;
+                        strip-error: root.strip-error;
+                        ask-end => {
+                            root.ask-end();
+                        }
+                        ask-kill => {
+                            root.asking = root.asking-kill;
+                        }
+                        pause-clicked => {
+                            root.pause-clicked();
+                        }
+                        key(key) => {
+                            root.key(key);
+                        }
+                        sort(column) => {
+                            root.sort-clicked(column);
+                        }
+                        filtered: root.filtered;
+                        search <=> root.search;
+                        searched(text) => {
+                            root.searched(text);
                         }
                     }
                 }
