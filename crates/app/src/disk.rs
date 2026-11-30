@@ -438,8 +438,9 @@ pub struct Disk {
     /// they run, are cancelled or their drive goes.
     queued: Vec<(PathBuf, Ask)>,
     /// Drives whose last scan was cancelled (None) or failed (why), until their next: a drive
-    /// showing again doesn't start them, only Rescan does.
-    stopped: HashMap<PathBuf, Option<String>>,
+    /// showing again doesn't start them, only Rescan does. With the id of the filesystem it was
+    /// for: another one mounted there starts afresh.
+    stopped: HashMap<PathBuf, (u64, Option<String>)>,
     /// Indexes from the drive's top folder down to the centre.
     zoom: Vec<usize>,
     pieces: Vec<Piece>,
@@ -463,6 +464,8 @@ impl Disk {
         let drives = &self.drives;
         self.queued
             .retain(|(path, _)| drives.iter().any(|d| d.path == *path));
+        self.stopped
+            .retain(|path, (id, _)| drives.iter().any(|d| d.path == *path && d.id == *id));
     }
 
     /// Picks the drive at `path`, if it is mounted: as remembered, or chosen in the picker.
@@ -527,10 +530,24 @@ impl Disk {
     /// Showing `path` calls for a scan: none of it, or one over a day old, and its last scan
     /// wasn't cancelled and didn't fail.
     fn due(&self, path: &Path, now: SystemTime) -> bool {
-        !self.stopped.contains_key(path)
+        self.stopped_of(path).is_none()
             && self
                 .scan_of(path)
                 .is_none_or(|s| now.duration_since(s.at).unwrap_or_default() >= STALE)
+    }
+
+    /// How `path`'s last scan stopped, if it did on the filesystem mounted there now.
+    fn stopped_of(&self, path: &Path) -> Option<&Option<String>> {
+        let mounted = self.drives.iter().find(|d| d.path == path)?;
+        let (id, why) = self.stopped.get(path)?;
+        (*id == mounted.id).then_some(why)
+    }
+
+    /// `path`'s last scan was cancelled (None) or failed (why), on the filesystem there now.
+    fn stop(&mut self, path: PathBuf, why: Option<String>) {
+        if let Some(mounted) = self.drives.iter().find(|d| d.path == path) {
+            self.stopped.insert(path, (mounted.id, why));
+        }
     }
 
     /// `path`'s scan, if it is of the filesystem mounted there now.
@@ -565,7 +582,7 @@ impl Disk {
                 let before = self.queued.len();
                 self.queued.retain(|(p, _)| *p != chosen);
                 if self.queued.len() < before {
-                    self.stopped.insert(chosen, None);
+                    self.stop(chosen, None);
                 }
             }
         }
@@ -578,14 +595,14 @@ impl Disk {
         match ended {
             // The drive there now isn't the one scanned.
             Ended::Done(scan) if mounted.is_some_and(|id| id != scan.id) => {
-                self.stopped.insert(path, Some(CHANGED.into()));
+                self.stop(path, Some(CHANGED.into()));
             }
             Ended::Done(scan) => self.add(path, scan),
             Ended::Cancelled => {
-                self.stopped.insert(path, None);
+                self.stop(path, None);
             }
             Ended::Failed(error) => {
-                self.stopped.insert(path, Some(error));
+                self.stop(path, Some(error));
             }
         }
     }
@@ -708,7 +725,7 @@ impl Disk {
         };
         // The drive's space now; the chart keeps the space at its scan.
         let space = format!("{} used of {}", bytes(drive.used), bytes(drive.total));
-        view.error = match self.stopped.get(&drive.path) {
+        view.error = match self.stopped_of(&drive.path) {
             Some(Some(error)) => error.into(),
             _ => "".into(),
         };
@@ -1364,6 +1381,9 @@ pub mod tests {
         assert!(disk.tree().is_some());
         disk.set_drives(vec![Mount { id: 8, ..root }]);
         assert!(disk.tree().is_none());
+        // Nor does its failure stay: the drive there now shows unscanned, and scans.
+        assert_eq!(disk.render(now).error, "");
+        assert!(disk.start(Ask::IfOld, now).is_some());
     }
 
     #[test]

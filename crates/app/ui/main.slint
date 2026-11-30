@@ -2244,8 +2244,8 @@ component DrivePicker {
 }
 
 // The Disk page: the sunburst of the folder zoomed into, and beside it the drive picker, where
-// it is and the first ring as a list. The chart is as big as the page's height allows with a
-// clear margin above and below.
+// it is and the first ring as a list. The chart is 270 px, Breeze's size at its smallest page
+// height, smaller only when the window is too narrow for it beside the column's minimum.
 component DiskPage {
     in property <DiskView> disk;
     callback point(float, float);
@@ -2257,9 +2257,10 @@ component DiskPage {
     callback rescan();
     callback scan-as-admin();
     callback cancel();
-    // Breeze's size, fixed in every theme: the page is never shorter, and SebChat's title bar
-    // leaves its page less room in the same window, which mustn't change the chart.
-    property <length> size: 270px;
+    // Breeze's size in every theme, not the page's height: the page is never shorter, and
+    // SebChat's title bar leaves its page less room in the same window. Smaller only where the
+    // width runs out, which is the same in both.
+    property <length> size: Math.max(120px, Math.min(270px, root.width - side.min-width - 18px));
     // The list row under the pointer that says what it holds, and its top: none once the rows
     // change under a still pointer, as on a zoom.
     property <int> tip-row: -1;
@@ -2389,6 +2390,9 @@ component DiskPage {
                         }
                         Label {
                             text: c;
+                            // The path gives way first: Rescan and the sizes stay whole.
+                            overflow: elide;
+                            min-width: Math.min(self.preferred-width, 24px);
                             color: i < root.disk.crumbs.length - 1 ? Theme.link : Theme.fg;
                             font-weight: i < root.disk.crumbs.length - 1 ? Theme.weight : (Theme.picnic ? 800 : 700);
                             accessible-role: button;
@@ -2463,6 +2467,8 @@ component DiskPage {
                         font-weight: r.hovered ? (Theme.picnic ? 800 : 700) : Theme.weight;
                         horizontal-stretch: r.admin ? 0 : 1;
                         overflow: elide;
+                        // Names as long as "Other used space" stay whole; longer ones elide.
+                        min-width: Math.min(self.preferred-width, 110px);
                     }
                     if r.admin: VerticalLayout {
                         alignment: center;

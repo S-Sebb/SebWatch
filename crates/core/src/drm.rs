@@ -108,18 +108,23 @@ pub fn find_device(drm_root: &Path) -> Option<Device> {
             .to_owned();
         let boot = fs::read_to_string(dev.join("boot_vga")).is_ok_and(|s| s.trim() == "1");
         let whole = WholeSource::find(&card, driver);
-        let apu = driver == "amdgpu" && is_apu(&dev);
         Some((
             boot,
+            dev,
+            driver == "amdgpu",
             Device {
                 pdev,
                 vendor,
-                apu,
+                apu: false,
                 whole,
             },
         ))
     });
-    found.max_by_key(|(boot, _)| *boot).map(|(_, d)| d)
+    // The first boot_vga card, else the first. Only it is asked whether it's an APU: opening a
+    // card's render node can wake it from runtime suspend.
+    let (_, dev, amd, mut device) = found.min_by_key(|(boot, ..)| !*boot)?;
+    device.apu = amd && is_apu(&dev);
+    Some(device)
 }
 
 /// Whether the amdgpu card whose PCI device folder is `dev` (`/sys/class/drm/card1/device`) is

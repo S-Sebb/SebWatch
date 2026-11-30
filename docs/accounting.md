@@ -251,7 +251,12 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
     `vram` is a carve-out of RAM, not dedicated: an APU is a card whose driver sets
     `AMDGPU_IDS_FLAGS_FUSION`, asked on its render node (`DRM_IOCTL_AMDGPU_INFO`,
     `AMDGPU_INFO_DEV_INFO`). KFD's topology no longer tells: since 6.7 an APU's GPU node lists
-    no CPU cores.
+    no CPU cores. Only the card shown is asked (opening a render node can wake a suspended
+    card). The render node opens read-write, which needs the `render` group or the seat's
+    access: over SSH or xrdp, or as a user without either, the open fails, the card counts as
+    not an APU, and an APU's carve-out shows as its apps' dedicated memory. No file anyone can
+    read tells an APU reliably (sysfs has no such flag, and KFD's topology stopped), so there is
+    no fallback.
   - **Cost**: finding a process's DRM files means a `readlink` of every open fd, about 13 000 on
     a desktop (27 ms). `drm::Scanner` remembers each process's DRM fds and searches only new
     processes, and every process every 15th refresh (30 s), so a running process that opens the
