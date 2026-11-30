@@ -121,6 +121,9 @@ export struct Row {
     cache: string,
     cpu: string,
     disk: string,
+    // Network received and sent per second.
+    down: string,
+    up: string,
     // The Intel or AMD GPU; empty without one.
     igpu: string,
     // Why that figure is "n/a" (KWin hides its GPU use); empty otherwise.
@@ -973,6 +976,20 @@ export global Updates {
     callback notes-opened();
 }
 
+// The network helper (#70), for the menu's Network section.
+export global NetHelper {
+    // The version of the helper answering, empty when none does.
+    in property <string> running;
+    // The app's version when a helper to install sits beside it, else empty.
+    in property <string> bundled;
+    // The helper answering is older than the one beside the app.
+    in property <bool> outdated;
+    in property <bool> enabling;
+    // Why enabling failed, in a few words for the status line; empty for none.
+    in property <string> error;
+    callback enable();
+}
+
 enum VersionAction { update, notes, check, auto }
 
 // The settings menu: the theme, then the version. Enter, Space or Down opens it; in it, the
@@ -1087,16 +1104,43 @@ component MenuButton {
         { action: VersionAction.notes, label: "Patch notes", enabled: true, strong: false },
         { action: VersionAction.check, label: "Check for updates", enabled: self.can-check, strong: false },
     ];
+    // The Network section (#70): when a helper answers or one sits beside the app to install.
+    property <bool> net-shown: NetHelper.running != "" || NetHelper.bundled != "";
+    // Its one button, empty for none. It is the menu's last item, so it never takes another
+    // button's place when it comes or goes.
+    property <string> net-label: NetHelper.bundled == "" ? "" : NetHelper.error != "" ? "Try again" : NetHelper.running == "" ? "Enable…" : NetHelper.outdated ? "Update to " + NetHelper.bundled : "";
+    // Where the switch and the Network button are among the menu's items.
+    property <int> auto-index: self.choices.length + self.actions.length;
+    property <int> count: self.auto-index + 1 + (self.net-label != "" ? 1 : 0);
+    // The button gone (the helper answers now), the keyboard leaves it for good.
+    changed net-label => {
+        if root.net-label == "" {
+            root.on-net = false;
+            if root.current > root.auto-index {
+                root.current = root.auto-index;
+            }
+        }
+    }
     callback chosen(ThemeChoice);
-    // The item the keyboard is on: a theme, then a version item.
+    // The item the keyboard is on: a theme, then a version item, then the Network button.
     property <int> current;
+    // The keyboard is on the Network button (kept when the Version section's items change).
+    property <bool> on-net;
     // The version item the keyboard is on, by what it does: when a check finds an update, the
     // keyboard stays on Check for updates instead of landing on Update.
     property <VersionAction> focus-action;
     changed actions => {
         if root.current >= root.choices.length {
-            root.current = root.choices.length + root.index-of(root.focus-action);
+            root.current = root.on-net && root.net-label != "" ? root.auto-index + 1 : root.choices.length + root.index-of(root.focus-action);
         }
+    }
+
+    // Greyed items are skipped: Version's while checking or updating, Network's while enabling.
+    pure function enabled-at(i: int) -> bool {
+        if i >= root.choices.length && i < root.auto-index {
+            return root.actions[i - root.choices.length].enabled;
+        }
+        i != root.auto-index + 1 || !NetHelper.enabling
     }
 
     // Where `action` is in the Version section, the switch last; the first item if it's gone.
@@ -1115,7 +1159,8 @@ component MenuButton {
 
     function remember() {
         let i = root.current - root.choices.length;
-        if i >= 0 {
+        root.on-net = root.current > root.auto-index;
+        if i >= 0 && !root.on-net {
             root.focus-action = i >= root.actions.length ? VersionAction.auto : root.actions[i].action;
         }
     }
@@ -1125,7 +1170,7 @@ component MenuButton {
     height: 100%;
     accessible-role: button;
     accessible-label: "Menu";
-    accessible-description: "Theme and version" + (self.has-update ? ", update to " + Updates.latest + " available" : "");
+    accessible-description: (self.net-shown ? "Theme, version and network helper" : "Theme and version") + (self.has-update ? ", update to " + Updates.latest + " available" : "");
     accessible-action-default => {
         root.open(false);
     }
@@ -1215,34 +1260,39 @@ component MenuButton {
     }
 
     menu := PopupWindow {
-        x: root.width - 230px;
+        x: root.width - 244px;
         // 2 px below the button, past its frame and shadow in SebChat (3 px each).
         y: root.height + (Theme.picnic ? 8px : 2px);
-        width: 230px;
+        // Wide enough for "Network helper 0.2.1  Out of date".
+        width: 244px;
         // Checking and updating keep it open, to show how they went.
         close-policy: close-on-click-outside;
         box := Rectangle {
             // Up and Down across both sections, skipping greyed items; Home, End, Enter, Space and
             // Escape.
             function key(event: KeyEvent) -> EventResult {
-                let count = root.choices.length + root.actions.length + 1;
+                let count = root.count;
                 if event.text == Key.UpArrow || event.text == Key.DownArrow {
                     let step = event.text == Key.UpArrow ? -1 : 1;
                     let one = root.current + step;
-                    let next = one >= root.choices.length && one < count - 1 && !root.actions[one - root.choices.length].enabled ? one + step : one;
-                    if next >= 0 && next < count {
+                    let next = root.enabled-at(one) ? one : one + step;
+                    if next >= 0 && next < count && root.enabled-at(next) {
                         root.current = next;
                     }
                 } else if event.text == Key.Home {
                     root.current = 0;
                 } else if event.text == Key.End {
-                    root.current = count - 1;
+                    root.current = root.enabled-at(count - 1) ? count - 1 : count - 2;
                 } else if event.text == Key.Return || event.text == " " {
                     root.keyboard = true;
                     if root.current < root.choices.length {
                         root.choose(root.choices[root.current].choice);
-                    } else if root.current == count - 1 {
+                    } else if root.current == root.auto-index {
                         root.act(VersionAction.auto);
+                    } else if root.current > root.auto-index {
+                        if root.net-label != "" && !NetHelper.enabling {
+                            NetHelper.enable();
+                        }
                     } else if root.actions[root.current - root.choices.length].enabled {
                         root.act(root.actions[root.current - root.choices.length].action);
                     }
@@ -1258,8 +1308,10 @@ component MenuButton {
                 // The screen reader's focus follows into the section it moved to.
                 if root.current < root.choices.length {
                     themes.focus();
-                } else {
+                } else if root.current <= root.auto-index {
                     version.focus();
+                } else {
+                    network.focus();
                 }
                 accept
             }
@@ -1461,7 +1513,7 @@ component MenuButton {
                                     background: Updates.auto-check || !Theme.dark ? #ffffff : Theme.muted;
                                 }
                             }
-                            if root.current == root.choices.length + root.actions.length && root.keyboard: FocusRing {
+                            if root.current == root.auto-index && root.keyboard: FocusRing {
                                 width: 100%;
                                 height: 100%;
                             }
@@ -1469,6 +1521,79 @@ component MenuButton {
                                 clicked => {
                                     root.keyboard = false;
                                     root.act(VersionAction.auto);
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.net-shown: Rectangle {
+                    height: 9px;
+                    Rectangle {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        height: 1px;
+                        background: Theme.line;
+                    }
+                }
+                if root.net-shown: HorizontalLayout {
+                    padding-left: 10px;
+                    height: 24px;
+                    Muted {
+                        text: "Network";
+                        font-size: Theme.small;
+                        font-weight: Theme.picnic ? 800 : 400;
+                    }
+                }
+                // The helper's version and state, as the Version section's line.
+                if root.net-shown: VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 3px;
+                    padding-bottom: 5px;
+                    spacing: 2px;
+                    accessible-role: text;
+                    accessible-label: helper.text;
+                    accessible-description: net-status.text;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        helper := Label {
+                            text: NetHelper.running == "" ? "Network helper" : "Network helper " + NetHelper.running;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        net-status := Label {
+                            // A failure's reason in a few words ("Not authorised").
+                            text: NetHelper.enabling ? (NetHelper.running == "" ? "Enabling…" : "Updating…") : NetHelper.error != "" ? NetHelper.error : NetHelper.running == "" ? "Not installed" : NetHelper.outdated ? "Out of date" : "Running";
+                            horizontal-stretch: 0;
+                            // News in the text colour, as in the Version section.
+                            color: !NetHelper.enabling && (NetHelper.error != "" || NetHelper.outdated) ? Theme.fg : Theme.muted;
+                        }
+                    }
+                }
+                network := FocusScope {
+                    accessible-role: groupbox;
+                    accessible-label: "Network";
+                    accessible-delegate-focus: 0;
+                    accessible-item-count: root.net-label != "" ? 1 : 0;
+                    key-pressed(event) => {
+                        box.key(event)
+                    }
+                    // A layout, so the popup grows to fit the button.
+                    VerticalLayout {
+                        if root.net-label != "": VerticalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 2px;
+                            padding-bottom: 6px;
+                            MenuAction {
+                                text: root.net-label;
+                                enabled: !NetHelper.enabling;
+                                primary: true;
+                                focused: root.current == root.auto-index + 1 && root.keyboard;
+                                accessible-item-index: 0;
+                                clicked => {
+                                    root.keyboard = false;
+                                    NetHelper.enable();
                                 }
                             }
                         }
@@ -1938,14 +2063,16 @@ component MenuItem inherits Rectangle {
 
 // Table column widths after the stretching name column.
 // With an Intel or AMD GPU (`igpu` names it) the GPU column becomes two, that GPU's and NVIDIA's.
+// Download and Upload show only while the network helper answers (`net`).
 export global Columns {
     in property <string> igpu;
-    out property <[length]> widths: [110px, 112px, 90px, 94px, 84px, self.igpu == "" ? 0 : 52px, self.igpu == "" ? 46px : 62px, 60px];
-    out property <[string]> titles: ["RAM in use", "Swapped out", "File cache", "CPU (cores)", "Disk", self.igpu, self.igpu == "" ? "GPU" : "NVIDIA", "VRAM"];
+    in property <bool> net;
+    out property <[length]> widths: [110px, 112px, 90px, 94px, 84px, self.net ? 92px : 0, self.net ? 84px : 0, self.igpu == "" ? 0 : 52px, self.igpu == "" ? 46px : 62px, 60px];
+    out property <[string]> titles: ["RAM in use", "Swapped out", "File cache", "CPU (cores)", "Disk", "Download", "Upload", self.igpu, self.igpu == "" ? "GPU" : "NVIDIA", "VRAM"];
     // The widths' sum.
-    out property <length> total: self.igpu == "" ? 596px : 664px;
+    out property <length> total: 490px + (self.net ? 176px : 0) + (self.igpu == "" ? 106px : 174px);
     // The widths from each column to the table's right end, then none.
-    out property <[length]> tails: [self.total, self.total - 110px, self.total - 222px, self.total - 312px, self.total - 406px, self.total - 490px, 60px + self.widths[6], 60px, 0];
+    out property <[length]> tails: [self.total, self.total - 110px, self.total - 222px, self.total - 312px, self.total - 406px, self.total - 490px, self.total - 490px - self.widths[5], self.total - 490px - self.widths[5] - self.widths[6], 60px + self.widths[8], 60px, 0];
     // What each column measures, on its header (Seb's wording, #41).
     out property <string> name-about: "An app and everything it started; the arrow shows its processes.";
     out property <[string]> abouts: [
@@ -1954,6 +2081,8 @@ export global Columns {
         "Files kept in RAM for speed, freed when memory runs short.",
         "How busy the app kept the CPU; 1.00 is one full core.",
         "Data the app reads and writes per second.",
+        "Data the app receives from the network per second.",
+        "Data the app sends to the network per second.",
         "How busy the app kept the " + self.igpu + " GPU.",
         self.igpu == "" ? "How busy the app kept the GPU." : "How busy the app kept the NVIDIA GPU.",
         "Dedicated GPU memory the app holds.",
@@ -2078,7 +2207,7 @@ component RowView inherits Rectangle {
     accessible-label: self.entry.detail == "" ? self.entry.name : self.entry.name + " " + self.entry.detail;
     // AT-SPI (AccessKit 0.24) passes on neither text values nor the expanded state, so the
     // description says both, then the tooltip.
-    accessible-description: (!self.top ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + (self.entry.about == "" ? "" : self.entry.about + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " + Columns.titles[3] + " " + self.entry.cpu + ", " + Columns.titles[4] + " " + self.entry.disk + ", " + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[7] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
+    accessible-description: (!self.top ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + (self.entry.about == "" ? "" : self.entry.about + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " + Columns.titles[3] + " " + self.entry.cpu + ", " + Columns.titles[4] + " " + self.entry.disk + ", " + (Columns.net ? "Download " + self.entry.down + ", Upload " + self.entry.up + ", " : "") + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[9] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
     accessible-expandable: self.top;
     accessible-expanded: self.entry.expanded;
     accessible-item-selectable: true;
@@ -2132,20 +2261,32 @@ component RowView inherits Rectangle {
             text: root.entry.disk;
             font-size: root.small;
         }
-        igpu-cell := Cell {
+        Cell {
             column: 5;
             muted: root.muted;
-            text: Columns.igpu == "" ? "" : root.entry.igpu;
+            text: Columns.net ? root.entry.down : "";
             font-size: root.small;
         }
         Cell {
             column: 6;
             muted: root.muted;
+            text: Columns.net ? root.entry.up : "";
+            font-size: root.small;
+        }
+        igpu-cell := Cell {
+            column: 7;
+            muted: root.muted;
+            text: Columns.igpu == "" ? "" : root.entry.igpu;
+            font-size: root.small;
+        }
+        Cell {
+            column: 8;
+            muted: root.muted;
             text: root.entry.gpu;
             font-size: root.small;
         }
         Cell {
-            column: 7;
+            column: 9;
             muted: root.muted;
             text: root.entry.vram;
             font-size: root.small;
@@ -2538,12 +2679,27 @@ component Table {
     }
 
     // Left or Right along the headers, over a column a PC without that GPU hides.
+    // Up to three columns in a row can be hidden: Download, Upload and the Intel or AMD GPU's.
     function move-column(by: int) {
         root.column = max(0, min(Columns.titles.length, root.column + by));
         if root.column > 0 && Columns.widths[root.column - 1] == 0 {
             root.column += by;
         }
+        if root.column > 0 && Columns.widths[root.column - 1] == 0 {
+            root.column += by;
+        }
+        if root.column > 0 && Columns.widths[root.column - 1] == 0 {
+            root.column += by;
+        }
         root.reveal-column();
+    }
+
+    // A header the keyboard is on that hides (the network helper stopped) hands it to the left.
+    property <[length]> widths: Columns.widths;
+    changed widths => {
+        if root.column > 0 && Columns.widths[root.column - 1] == 0 {
+            root.move-column(-1);
+        }
     }
 
     // Scrolls the keyboard's column out from under the name column, or in from the right.
@@ -2922,6 +3078,26 @@ component Table {
                     }
                 }
             }
+            NameEdge {
+                x: root.name-width;
+                height: min(parent.height, (root.rows.length == 0 ? 0 : root.row-y(root.rows.length - 1) + root.row-h(root.rows.length - 1)) + view.content-y);
+                visible: root.overflows;
+                scrolled: root.scrolled;
+            }
+            // Shares the list's sideways scroll; as wide as the values that scroll, less the
+            // vertical bar's corner.
+            values-bar := ScrollView {
+                x: root.name-width;
+                y: parent.height - self.height;
+                width: parent.width - root.name-width - 14px;
+                height: 14px;
+                min-height: 0;
+                visible: root.overflows;
+                vertical-scrollbar-policy: always-off;
+                content-width: self.width + root.content-width - view.visible-width;
+                content-height: self.height;
+                content-x <=> view.content-x;
+            }
         }
     }
 
@@ -2989,26 +3165,6 @@ component Table {
                         }
                     }
                 }
-            }
-            NameEdge {
-                x: root.name-width;
-                height: min(parent.height, (root.rows.length == 0 ? 0 : root.row-y(root.rows.length - 1) + root.row-h(root.rows.length - 1)) + view.content-y);
-                visible: root.overflows;
-                scrolled: root.scrolled;
-            }
-            // Shares the list's sideways scroll; as wide as the values that scroll, less the
-            // vertical bar's corner.
-            values-bar := ScrollView {
-                x: root.name-width;
-                y: parent.height - self.height;
-                width: parent.width - root.name-width - 14px;
-                height: 14px;
-                min-height: 0;
-                visible: root.overflows;
-                vertical-scrollbar-policy: always-off;
-                content-width: self.width + root.content-width - view.visible-width;
-                content-height: self.height;
-                content-x <=> view.content-x;
             }
         }
     }

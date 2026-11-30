@@ -23,7 +23,7 @@ check() { # name timeout command...
 }
 
 icons=(art/icons/hicolor/*/apps/sebwatch.png)
-files=(bin/sebwatch share/applications/sebwatch.desktop "${icons[@]/#art\/icons/share/icons}")
+files=(bin/sebwatch bin/sebwatch-net share/applications/sebwatch.desktop "${icons[@]/#art\/icons/share/icons}")
 
 check install 1200 scripts/install "$prefix"
 check files-installed 10 bash -c 'for f; do [ -f "$f" ] || { echo "missing $f"; exit 1; }; done' _ "${files[@]/#/$prefix/}"

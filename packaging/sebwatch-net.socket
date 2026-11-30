@@ -1,0 +1,10 @@
+[Unit]
+Description=SebWatch network traffic counter
+
+[Socket]
+ListenStream=/run/sebwatch/net.sock
+SocketMode=0666
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

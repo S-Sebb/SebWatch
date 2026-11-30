@@ -25,6 +25,8 @@ Android emulators never appear.
 - Charts are custom-painted (a few bars), not a charting library.
 - NVIDIA data through NVML loaded at runtime with `libloading`, never by spawning `nvidia-smi`.
   No NVIDIA driver means no NVIDIA section, not an error.
+- **Network traffic** comes from `sebwatch-net` (`crates/net`), a privileged helper started by
+  a systemd socket, counting bytes per cgroup and per process with BPF (`docs/accounting.md`).
 - **Win+Esc on KDE Plasma** opens SebWatch in place of System Monitor (Seb, #12): KGlobalAccel
   launches `sebwatch.desktop`, and System Monitor's own Win+Esc is set to none, given back on
   uninstall (`sebwatch --bind-win-esc`, `--unbind-win-esc`). One SebWatch at a time: it owns
@@ -43,8 +45,8 @@ From the top:
 3. **VRAM bar** (NVIDIA only): each app's VRAM, naming the five biggest by VRAM, driver and
    other, free. Empty with "GPU asleep"
    while the GPU sleeps.
-4. **App table**: name and icon, RAM in use, swapped out, file cache, CPU (cores), disk, GPU
-   and VRAM; with an Intel or AMD GPU beside the NVIDIA one, GPU is two columns, "Intel" (or
+4. **App table**: name and icon, RAM in use, swapped out, file cache, CPU (cores), disk,
+   download and upload (with the network helper, #70), GPU and VRAM; with an Intel or AMD GPU beside the NVIDIA one, GPU is two columns, "Intel" (or
    "AMD") and "NVIDIA" (#10). Sorted by RAM, largest first, by default; clicking a numeric column's header sorts
    by it (the thin chevron marks it, down for largest first) and clicking again reverses. The
    order is remembered in the settings file.

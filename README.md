@@ -70,6 +70,14 @@ Each [release](https://github.com/S-Sebb/SebWatch/releases) has two packages:
   chmod +x SebWatch-0.2.1-x86_64.AppImage && ./SebWatch-0.2.1-x86_64.AppImage
   ```
 
+Download and upload per app come from a small helper with admin rights, `sebwatch-net`. The
+rpm installs and starts it. The AppImage and `scripts/install` offer to install it from the
+menu, asking for the admin password once; to remove it again:
+
+```sh
+sudo /usr/local/libexec/sebwatch-net --uninstall
+```
+
 Or build it from a checkout:
 
 ```sh
@@ -109,11 +117,11 @@ From the top:
    small graph; two by two in a wide window. The menu button at the top right switches theme,
    shows the version and its patch notes, and updates SebWatch: it checks for a new release at
    start and once a day (a dot on the button when one is out), unless you turn that off there.
-5. **App table.** Name and icon, RAM in use, swapped out, file cache, CPU in cores, disk, GPU
-   and VRAM, sorted by RAM; click a column's header to sort by it, again to reverse. An app
-   keeps one colour in every bar and in the table. Press Ctrl+F to find an app by name, group or
-   PID. Expand an app to see its processes, and an app made of several
-   groups (17 Claude agents, say) group by group.
+5. **App table.** Name and icon, RAM in use, swapped out, file cache, CPU in cores, disk,
+   download and upload (with the network helper), GPU and VRAM, sorted by RAM; click a column's
+   header to sort by it, again to reverse. An app keeps one colour in every bar and in the
+   table. Press Ctrl+F to find an app by name, group or PID. Expand an app to see its
+   processes, and an app made of several groups (17 Claude agents, say) group by group.
 
 [docs/accounting.md](docs/accounting.md) says where every number comes from.
 

@@ -8,6 +8,7 @@ mod icons;
 mod kde;
 mod live;
 mod model;
+mod net_helper;
 #[cfg(test)]
 mod sample;
 #[cfg(test)]
@@ -193,6 +194,8 @@ fn show(window: &MainWindow, shown: model::Shown) {
     window.set_has_vram(shown.vram.is_some());
     window.set_vram(rebar(window.get_vram(), shown.vram.unwrap_or_default()));
     window.global::<Columns>().set_igpu(shown.igpu.into());
+    window.global::<Columns>().set_net(shown.net.is_some());
+    net_helper::show(window, shown.net.as_deref());
     if let Some(new) = refill(&window.get_tiles(), shown.tiles) {
         window.set_tiles(new);
     }
@@ -484,6 +487,7 @@ fn main() -> Result<(), slint::PlatformError> {
         update::API,
         settings::update_check(),
     );
+    net_helper::setup(&window);
 
     let mut reader = live::Reader::new();
     let first = reader

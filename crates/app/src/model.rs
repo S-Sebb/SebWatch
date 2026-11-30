@@ -56,6 +56,9 @@ pub struct Snapshot {
     pub nvidia_unavailable: bool,
     /// None when no group has `io.stat` (the io controller is off).
     pub disk_per_s: Option<u64>,
+    /// The version of the network helper that answered (`sebwatch-net`), empty when it didn't
+    /// say; None when none did. With one, the Download and Upload columns show.
+    pub net: Option<String>,
     /// Share of the last 10 s some task waited for memory, 0–100; None where the kernel doesn't
     /// track it.
     pub pressure: Option<f64>,
@@ -102,6 +105,8 @@ pub struct App {
     pub cpu: f32,
     /// None when none of its groups has `io.stat`.
     pub disk_per_s: Option<u64>,
+    /// Bytes/s received and sent; None without the network helper.
+    pub net_per_s: Option<(u64, u64)>,
     pub gpu_percent: Option<f32>,
     /// Its busiest engine's busy % on the Intel or AMD GPU; None when it holds none of its clients.
     pub igpu_percent: Option<f32>,
@@ -169,6 +174,8 @@ pub struct Part {
     /// Known per group, not per process: `None` for a process, or a group whose `io.stat`
     /// can't be read.
     pub disk_per_s: Option<u64>,
+    /// Bytes/s received and sent; None without the network helper.
+    pub net_per_s: Option<(u64, u64)>,
 }
 
 /// A sortable table column, in the table's order.
@@ -180,6 +187,9 @@ pub enum Column {
     Cache,
     Cpu,
     Disk,
+    /// Hidden without the network helper.
+    Download,
+    Upload,
     /// The Intel or AMD GPU; hidden without one.
     Igpu,
     Gpu,
@@ -187,12 +197,14 @@ pub enum Column {
 }
 
 impl Column {
-    pub const ALL: [Column; 8] = [
+    pub const ALL: [Column; 10] = [
         Column::Ram,
         Column::Swap,
         Column::Cache,
         Column::Cpu,
         Column::Disk,
+        Column::Download,
+        Column::Upload,
         Column::Igpu,
         Column::Gpu,
         Column::Vram,
@@ -206,6 +218,8 @@ impl Column {
             Column::Cache => app.file_cache as f64,
             Column::Cpu => app.cpu as f64,
             Column::Disk => app.disk_per_s.map_or(-1.0, |d| d as f64),
+            Column::Download => app.net_per_s.map_or(-1.0, |n| n.0 as f64),
+            Column::Upload => app.net_per_s.map_or(-1.0, |n| n.1 as f64),
             Column::Igpu => app.igpu_percent.map_or(-1.0, |p| p as f64),
             Column::Gpu => app.gpu_percent.map_or(-1.0, |p| p as f64),
             Column::Vram => app.vram.map_or(-1.0, |b| b as f64),
@@ -370,6 +384,8 @@ pub struct Shown {
     pub vram: Option<Bar>,
     /// The Intel or AMD GPU's column heading, empty without one.
     pub igpu: String,
+    /// The network helper's version, as `Snapshot::net`: the Download and Upload columns show.
+    pub net: Option<String>,
     pub tiles: Vec<Tile>,
     pub rows: Vec<Row>,
     pub sort: Sort,
@@ -691,6 +707,7 @@ impl View {
             swap: swap_bar(s, &series, &coloured(swap, &series)),
             vram: vram_bar(s, &series, &coloured(vram, &series)),
             igpu: s.igpu.as_ref().map_or(String::new(), |g| g.vendor.clone()),
+            net: s.net.clone(),
             tiles: tiles(s, &self.history),
             rows: {
                 let rows = self.rows(s, &series);
@@ -718,7 +735,7 @@ impl View {
             },
             unsplit: s.unsplit.is_some(),
             selected: None,
-            sort: self.sort,
+            sort: self.sort_shown(s),
             filtered: match self.searching() {
                 Some(query) => format!(
                     "Filtered: {} of {} apps · the bars show the whole system",
@@ -745,6 +762,17 @@ impl View {
         rows
     }
 
+    /// The saved order, or the default while its column is hidden (no network helper, no Intel
+    /// or AMD GPU); the saved one comes back with the column.
+    fn sort_shown(&self, s: &Snapshot) -> Sort {
+        let hidden = match self.sort.column {
+            Column::Download | Column::Upload => s.net.is_none(),
+            Column::Igpu => s.igpu.is_none(),
+            _ => false,
+        };
+        if hidden { Sort::default() } else { self.sort }
+    }
+
     /// The search in lower case, `None` for an empty field.
     fn searching(&self) -> Option<String> {
         let query = self.search.trim();
@@ -753,7 +781,7 @@ impl View {
 
     fn rows(&mut self, s: &Snapshot, series: &Series) -> Vec<Row> {
         let mut rows = Vec::new();
-        let mut sorted = self.sort.apply(&s.apps);
+        let mut sorted = self.sort_shown(s).apply(&s.apps);
         let colour = |app: &App| series.get(app.key.as_str()).map_or(-1, |&c| c as i32);
         // A search lists every app it finds, so none hides in the fold.
         let query = self.searching();
@@ -869,6 +897,8 @@ impl View {
             cache: bytes(app.file_cache).into(),
             cpu: cores(app.cpu).into(),
             disk: app.disk_per_s.map_or(NA.into(), rate).into(),
+            down: app.net_per_s.map_or(NONE.into(), |n| rate(n.0)).into(),
+            up: app.net_per_s.map_or(NONE.into(), |n| rate(n.1)).into(),
             igpu: match app.igpu_percent {
                 Some(p) => percent(p),
                 None if app.igpu_unreadable => NA.into(),
@@ -944,32 +974,82 @@ impl View {
                     .disk_per_s
                     .map_or(if part.group { NA } else { NONE }.into(), rate)
                     .into(),
+                down: part.net_per_s.map_or(NONE.into(), |n| rate(n.0)).into(),
+                up: part.net_per_s.map_or(NONE.into(), |n| rate(n.1)).into(),
                 ..empty_row()
             });
         }
+        // Only memory adds the row: traffic alone would make it come and go with the rates.
         if app.unattributed_ram + app.unattributed_swap + app.over_charge > 0
             || !app.unreadable.is_empty()
         {
+            let net = unattributed_net(app);
             let key = format!("{}\u{1}leftover", app.key);
             let why = Endable::Nothing("Nothing to end: no process owns this memory.".into());
             self.node(&key, Some(&app.key), false, "", why);
             rows.push(Row {
                 key: key.into(),
-                ..leftover_row(app)
+                ..leftover_row(app, net)
             });
         }
     }
 }
 
 /// The expanded app's last row: what is charged to it but to none of its processes it read.
-fn leftover_row(app: &App) -> Row {
+/// The app's traffic its processes' sockets don't account for: sockets made by processes that
+/// have exited, or handed over from another app. None without the network helper.
+fn unattributed_net(app: &App) -> Option<(u64, u64)> {
+    let (rx, tx) = app.net_per_s?;
+    let (prx, ptx) = app
+        .parts
+        .iter()
+        .filter(|p| !p.group)
+        .filter_map(|p| p.net_per_s)
+        .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
+    Some((rx.saturating_sub(prx), tx.saturating_sub(ptx)))
+}
+
+fn leftover_row(app: &App, net: Option<(u64, u64)>) -> Row {
     let mut name = "Not attributed to processes".to_string();
+    if !app.unreadable.is_empty() {
+        name += &format!(" · {} unreadable", app.unreadable.len());
+    }
+    let mut tip = String::new();
+    if app.unattributed_ram + app.unattributed_swap > 0 || !app.unreadable.is_empty() {
+        tip += &memory_left(app);
+    }
+    if net.is_some_and(|(rx, tx)| rx + tx > 0) {
+        tip += " Its network traffic here is on connections no running process of the app made.";
+    }
+    if app.over_charge > 0 {
+        name += &format!(" · processes show {} more", bytes(app.over_charge));
+        tip += &format!(
+            " Its processes add up to {} more than {} is charged for: they share pages with \
+             other apps' processes, and the kernel charges each shared page to one app.",
+            bytes(app.over_charge),
+            app.name
+        );
+    }
+    Row {
+        kind: RowKind::Kernel,
+        depth: 1,
+        name: name.into(),
+        ram: bytes(app.unattributed_ram).into(),
+        swap: bytes(app.unattributed_swap).into(),
+        down: net.map_or(NONE.into(), |n| rate(n.0)).into(),
+        up: net.map_or(NONE.into(), |n| rate(n.1)).into(),
+        tip: tip.trim_start().into(),
+        ..empty_row()
+    }
+}
+
+/// The leftover row's sentence on memory: what it holds and whose memory couldn't be read.
+fn memory_left(app: &App) -> String {
     let mut tip = format!(
         "Memory charged to {} but to none of its processes",
         app.name
     );
     if !app.unreadable.is_empty() {
-        name += &format!(" · {} unreadable", app.unreadable.len());
         tip += " it could read";
     }
     tip += ": kernel memory and zswap for the app";
@@ -995,25 +1075,7 @@ fn leftover_row(app: &App) -> Row {
     if !failed.is_empty() {
         tip += &format!(", and {}, whose memory could not be read", list(&failed));
     }
-    tip += ".";
-    if app.over_charge > 0 {
-        name += &format!(" · processes show {} more", bytes(app.over_charge));
-        tip += &format!(
-            " Its processes add up to {} more than {} is charged for: they share pages with \
-             other apps' processes, and the kernel charges each shared page to one app.",
-            bytes(app.over_charge),
-            app.name
-        );
-    }
-    Row {
-        kind: RowKind::Kernel,
-        depth: 1,
-        name: name.into(),
-        ram: bytes(app.unattributed_ram).into(),
-        swap: bytes(app.unattributed_swap).into(),
-        tip: tip.into(),
-        ..empty_row()
-    }
+    tip + "."
 }
 
 /// A figure that doesn't apply ("0" is zero, "n/a" a reading that failed).
@@ -1091,6 +1153,8 @@ fn empty_row() -> Row {
         cache: none.clone(),
         cpu: none.clone(),
         disk: none.clone(),
+        down: none.clone(),
+        up: none.clone(),
         igpu: none.clone(),
         igpu_tip: "".into(),
         gpu: none.clone(),
@@ -2419,6 +2483,8 @@ mod tests {
             .iter_mut()
             .find(|a| a.key == "Android emulator")
             .unwrap();
+        // Memory only: the network remainder has its own test.
+        app.net_per_s = None;
         edit(app);
         let mut view = View::default();
         view.toggle("Android emulator");
@@ -2480,6 +2546,79 @@ mod tests {
     }
 
     #[test]
+    fn network_columns_follow_the_helper_and_processes_leave_a_remainder() {
+        // Zen with one process, the rest of its traffic unattributed, and `unattributed_ram`.
+        let zen_with = |unattributed_ram| {
+            let mut s = crate::sample::snapshot();
+            let zen = s.apps.iter_mut().find(|a| a.name == "Zen Browser").unwrap();
+            zen.unattributed_ram = unattributed_ram;
+            zen.parts = vec![Part {
+                group: false,
+                name: "zen".into(),
+                detail: "100".into(),
+                about: String::new(),
+                ram: Some(1),
+                swap: Some(0),
+                cpu: 0.0,
+                disk_per_s: None,
+                net_per_s: Some((2_000_000, 10_000)),
+            }];
+            (zen.key.clone(), s)
+        };
+        let (key, s) = zen_with(1 << 20);
+        let mut view = View::default();
+        view.toggle(&key);
+        let shown = view.update(s);
+        assert!(shown.net.is_some());
+        let row = |name: &str| {
+            let row = shown
+                .rows
+                .iter()
+                .find(|r| r.name.starts_with(name))
+                .unwrap();
+            (
+                row.down.to_string(),
+                row.up.to_string(),
+                row.tip.to_string(),
+            )
+        };
+        let pair = |down: &str, up: &str| (down.to_string(), up.to_string());
+        let rates = |name| {
+            let (down, up, _) = row(name);
+            (down, up)
+        };
+        assert_eq!(rates("Zen Browser"), pair("2.4 MB/s", "61 KB/s"));
+        assert_eq!(rates("zen"), pair("1.9 MB/s", "9.8 KB/s"));
+        // The app's traffic its processes don't account for.
+        assert_eq!(rates("Not attributed"), pair("504 KB/s", "51 KB/s"));
+        assert!(
+            row("Not attributed")
+                .2
+                .starts_with("Memory charged to Zen Browser")
+        );
+
+        // Traffic alone doesn't add the row: it would come and go with the rates.
+        let shown = view.update(zen_with(0).1);
+        let leftover = |r: &Row| r.name.starts_with("Not attributed");
+        assert!(!shown.rows.iter().any(leftover));
+
+        let mut s = crate::sample::snapshot();
+        s.net = None;
+        for app in &mut s.apps {
+            app.net_per_s = None;
+        }
+        // Sorted by Download, which is hidden now: the default order shows.
+        let mut view = View {
+            sort: Sort::default().click(Column::Download),
+            ..View::default()
+        };
+        let shown = view.update(s);
+        assert!(shown.net.is_none());
+        assert!(shown.rows.iter().all(|r| r.down == NONE && r.up == NONE));
+        assert_eq!(shown.sort, Sort::default());
+    }
+
+    #[test]
     fn failed_readings_say_unavailable_and_zero_stays_zero() {
         let mut s = crate::sample::unavailable();
         s.cpu_used = None;
@@ -2497,6 +2636,7 @@ mod tests {
                 swap: Some(1),
                 cpu: 0.0,
                 disk_per_s: None,
+                net_per_s: None,
             },
         );
         let mut view = View::default();

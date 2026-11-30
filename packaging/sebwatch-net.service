@@ -1,0 +1,16 @@
+# Started by sebwatch-net.socket when SebWatch connects; exits a minute after the last
+# connection. Its BPF programs stay attached (pinned in /sys/fs/bpf) until it is uninstalled.
+[Unit]
+Description=SebWatch network traffic counter
+Requires=sebwatch-net.socket
+
+[Service]
+ExecStart=/usr/libexec/sebwatch-net
+# Root, to pin in /sys/fs/bpf, but with no capabilities beyond these two.
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/sys/fs/bpf

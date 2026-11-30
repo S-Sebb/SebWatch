@@ -1,9 +1,9 @@
 //! The window drawn offscreen by Slint's software renderer, in each theme, with the Android
 //! emulator's bar segment hovered and its row expanded, then with the NVIDIA GPU asleep, then
 //! sorted by swap both ways, then searched for "k" from the keyboard, then with memory pressure
-//! high and the swap popup open, the menu's Version section in each state and the patch notes,
-//! plus Breeze Light with the menu open, and one of this PC's live
-//! reading. Also `bench_refresh`, the window side of `scripts/bench processes`.
+//! high and the swap popup open, the menu's Version and Network sections in each state and the
+//! patch notes, plus Breeze Light with the menu open, and one of this PC's live reading. Also
+//! `bench_refresh`, the window side of `scripts/bench processes`.
 //! Nothing shows on the screen. Run with `scripts/screenshots <dir>`.
 
 use std::cell::Cell;
@@ -19,7 +19,7 @@ use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel};
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 
-use crate::{MainWindow, Theme, ThemeChoice, UpdateState, Updates, WindowFrame};
+use crate::{MainWindow, NetHelper, Theme, ThemeChoice, UpdateState, Updates, WindowFrame};
 
 struct Offscreen {
     window: Rc<MinimalSoftwareWindow>,
@@ -300,6 +300,11 @@ fn screenshots() {
         crate::present(&ui, crate::sample::unsplit());
         shot.save(&shot.render(), &dir.join(format!("unaccounted-{name}.png")));
 
+        // #70: no network helper: Download and Upload hidden.
+        crate::VIEW.with_borrow_mut(|view| view.deselect());
+        crate::present(&ui, no_net());
+        shot.save(&shot.render(), &dir.join(format!("no-net-{name}.png")));
+
         // #98: Close under the pointer, then the window maximised: no shadow, outline or edges.
         crate::present(&ui, crate::sample::snapshot());
         let frame = ui.global::<WindowFrame>();
@@ -508,6 +513,41 @@ fn screenshots() {
             );
             shot.tap(Key::Escape);
         }
+        // #70: the menu's Network section in each state, SebWatch 0.3.0 up to date.
+        let helper = ui.global::<NetHelper>();
+        updates.set_running("0.3.0".into());
+        updates.set_state(UpdateState::Current);
+        updates.set_latest("".into());
+        updates.set_status("Up to date".into());
+        updates.set_detail("".into());
+        updates.set_from_source(false);
+        helper.set_bundled("0.3.0".into());
+        let with_helper = |version: &str| {
+            let mut s = crate::sample::snapshot();
+            s.net = Some(version.into());
+            s
+        };
+        for (file, snapshot, enabling, error) in [
+            ("missing", no_net(), false, ""),
+            ("enabling", no_net(), true, ""),
+            ("failed", no_net(), false, "Not authorised"),
+            ("outdated", with_helper("0.2.1"), false, ""),
+            ("running", with_helper("0.3.0"), false, ""),
+        ] {
+            crate::present(&ui, snapshot);
+            helper.set_enabling(enabling);
+            helper.set_error(error.into());
+            shot.pointer(menu.0, menu.1, true);
+            shot.save(
+                &shot.render(),
+                &dir.join(format!("network-{file}-{name}.png")),
+            );
+            shot.tap(Key::Escape);
+        }
+        helper.set_bundled("".into());
+        crate::present(&ui, crate::sample::snapshot());
+        updates.set_running("0.2.1".into());
+
         updates.set_state(UpdateState::Available);
         updates.set_from_source(false);
         updates.set_new_notes(crate::version::lines(
@@ -920,6 +960,7 @@ fn bar_section_hover_and_click() {
                 swap: Some(0),
                 cpu: 0.0,
                 disk_per_s: None,
+                net_per_s: Some((0, 0)),
             })
             .collect()
     };
@@ -1120,4 +1161,14 @@ fn bench_refresh() {
             crate::REFRESH.as_secs()
         );
     }
+}
+
+/// The sample without the network helper: Download and Upload hidden.
+fn no_net() -> crate::model::Snapshot {
+    let mut s = crate::sample::snapshot();
+    s.net = None;
+    for app in &mut s.apps {
+        app.net_per_s = None;
+    }
+    s
 }

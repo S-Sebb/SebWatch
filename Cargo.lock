@@ -3768,7 +3768,16 @@ dependencies = [
 name = "sebwatch-core"
 version = "0.2.1"
 dependencies = [
+ "libc",
  "libloading",
+]
+
+[[package]]
+name = "sebwatch-net"
+version = "0.2.1"
+dependencies = [
+ "libc",
+ "sebwatch-core",
 ]
 
 [[package]]

@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# End-to-end check of the network helper (#70): attaches its BPF programs, makes known traffic
+# in user scopes (cgroups) to a server in its own network namespace (a veth pair: traffic to any
+# local address goes over loopback, which is not counted), and checks it is charged to the scope
+# and to the process; loopback traffic isn't; a connection opened before the helper's first
+# start counts for its scope; the programs stay attached and keep counting while the helper is
+# stopped, under the same counter generation; --detach removes them; --install starts it from
+# systemd's socket and --uninstall removes it again.
+# Also reads the helper through the app's own code (`net::read`, `net::cgroup_id`: the
+# net_probe example) as the desktop user, and checks the download shows under its cgroup.
+# Run as root through sudo from the desktop user's session, after
+# `cargo build -p sebwatch-net -p sebwatch-core --example net_probe`:
+#   sudo scripts/test-net [path to sebwatch-net]
+# One line per check; logs in target/logs/test-net/. Exit 0 only when every check passes.
+set -u
+cd "$(dirname "$0")/.."
+helper=$(realpath "${1:-${CARGO_TARGET_DIR:-target}/debug/sebwatch-net}")
+probe=$(dirname "$helper")/examples/net_probe
+logs=$PWD/target/logs/test-net
+
+[ "$(id -u)" = 0 ] || { echo "MISSING: run as root (sudo scripts/test-net)"; exit 1; }
+[ -n "${SUDO_USER:-}" ] || { echo "MISSING: run through sudo from the desktop user"; exit 1; }
+[ -x "$helper" ] || { echo "MISSING: $helper (cargo build -p sebwatch-net)"; exit 1; }
+[ -x "$probe" ] || { echo "MISSING: $probe (cargo build -p sebwatch-core --example net_probe)"; exit 1; }
+for tool in ip curl python3 bpftool systemd-run; do
+    command -v $tool >/dev/null || { echo "MISSING: $tool"; exit 1; }
+done
+# The test attaches, pins and detaches programs under the names an installed helper uses.
+if [ -e /etc/systemd/system/sebwatch-net.socket ] || [ -e /usr/lib/systemd/system/sebwatch-net.socket ]; then
+    echo "MISSING: sebwatch-net is installed here (sebwatch-net --uninstall, or remove the package, first)"
+    exit 1
+fi
+if ls -d /sys/fs/bpf/sebwatch-net* >/dev/null 2>&1; then
+    echo "MISSING: a sebwatch-net is already attached here (sebwatch-net --uninstall first)"
+    exit 1
+fi
+mkdir -p "$logs"
+uid=$(id -u "$SUDO_USER")
+# Per run, so two runs or a leftover don't collide (interface names: 15 characters at most).
+ns=sw70-$$ host_if=s70a$$ ns_if=s70b$$
+sock=/run/sebwatch-test-$$.sock
+work=$(mktemp -d)
+pids=()
+made_ns=0 made_if=0
+status=0
+
+cleanup() {
+    for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done
+    "$helper" --detach 2>/dev/null
+    [ $made_if = 1 ] && ip link del "$host_if" 2>/dev/null
+    [ $made_ns = 1 ] && ip netns del "$ns" 2>/dev/null
+    rm -rf "$work" "$sock"
+    chown -R "$SUDO_USER": target/logs
+}
+trap cleanup EXIT
+
+result() { # name ok reason
+    if [ "$2" = 1 ]; then echo "PASS $1"; else echo "FAIL $1: $3"; status=1; fi
+}
+
+# The header line of the helper's answer on a socket.
+header() {
+    timeout 10 python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); print(s.recv(100).decode().split("\n")[0])' "$1" 2>&1
+}
+
+# Counters of one key from the helper: "<received> <sent>", or "0 0".
+# counters <socket> group <id> | counters <socket> process <pid> <group id>
+counters() {
+    python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1])
+data = b""
+while chunk := s.recv(65536): data += chunk
+key = sys.argv[2:]
+for line in data.decode().splitlines():
+    w = line.split()
+    if w[:len(key)] == key: print(w[len(key)], w[len(key) + 1]); break
+else: print(0, 0)' "$@"
+}
+
+# Runs a command as the desktop user in a new scope; prints the scope's cgroup id first.
+in_scope() {
+    timeout 60 runuser -u "$SUDO_USER" -- env XDG_RUNTIME_DIR=/run/user/$uid \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus \
+        systemd-run --user --scope --quiet -- bash -c \
+        'stat -c %i "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"; '"$1"
+}
+
+# A scope's shell that opens a connection to the sink, then sends 1 MB each time a file named
+# go<N> appears in $work (N = 1, 2, 3), then stays a while (the helper drops exited processes).
+# Prints its cgroup id and PID to $work/<name>.
+sender() { # name
+    # $BASHPID: systemd-run would turn "$$" into "$".
+    in_scope 'echo $BASHPID; exec 3>/dev/tcp/10.70.0.2/8071 || exit 1
+        for n in 1 2 3; do
+            until [ -e '"$work"'/'"$1"'-go$n ]; do sleep 0.1; done
+            head -c 1000000 /dev/zero >&3
+            touch '"$work"'/'"$1"'-sent$n
+        done
+        sleep 20' >"$work/$1" 2>"$logs/$1.log" &
+    pids+=($!)
+    for _ in $(seq 100); do [ "$(wc -l <"$work/$1")" = 2 ] && break; sleep 0.1; done
+}
+send() { # name n: sends the next MB and waits until it is out
+    touch "$work/$1-go$2"
+    for _ in $(seq 100); do [ -e "$work/$1-sent$2" ] && break; sleep 0.1; done
+}
+
+start_helper() {
+    "$helper" --socket "$sock" >>"$logs/helper.log" 2>&1 &
+    helper_pid=$!
+    pids+=($helper_pid)
+    for _ in $(seq 50); do [ -S "$sock" ] && break; sleep 0.1; done
+}
+
+# The generation line of the helper's answer, when the answer is whole (ends in "end").
+generation() {
+    python3 -I -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1])
+data = b""
+while chunk := s.recv(65536): data += chunk
+lines = data.decode().splitlines()
+print(next((l for l in lines if l.startswith("generation ")), "none") if lines[-1:] == ["end"] else "cut off")' "$1"
+}
+
+attached() { bpftool cgroup show /sys/fs/cgroup 2>&1 | grep -c sebwatch; }
+
+# The server: a namespace behind a veth pair, serving a 20 MB file and swallowing uploads.
+# Any failure here stops the run.
+setup() {
+    chmod 1777 "$work" || return 1
+    ip netns add "$ns" || return 1
+    made_ns=1
+    ip link add "$host_if" type veth peer name "$ns_if" || return 1
+    made_if=1
+    ip link set "$ns_if" netns "$ns" &&
+        ip addr add 10.70.0.1/24 dev "$host_if" && ip link set "$host_if" up &&
+        ip -n "$ns" addr add 10.70.0.2/24 dev "$ns_if" && ip -n "$ns" link set "$ns_if" up &&
+        ip -n "$ns" link set lo up &&
+        head -c 20000000 /dev/urandom >"$work/blob"
+}
+setup || { echo "FAIL setup: the test network couldn't be made"; exit 1; }
+ip netns exec "$ns" python3 -I -m http.server 8070 --bind 10.70.0.2 --directory "$work" >"$logs/server.log" 2>&1 &
+pids+=($!)
+ip netns exec "$ns" python3 -I -c '
+import socket, threading
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("10.70.0.2", 8071)); s.listen()
+def drain(c):
+    while c.recv(65536): pass
+    c.close()
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=drain, args=(c,), daemon=True).start()' >"$logs/sink.log" 2>&1 &
+pids+=($!)
+python3 -I -m http.server 8072 --bind 127.0.0.1 --directory "$work" >"$logs/local.log" 2>&1 &
+pids+=($!)
+sleep 1
+
+# A connection that exists before the helper ever started.
+sender early
+start_helper
+answer=$(header "$sock")
+result "helper loads and answers" "$([[ $answer == "sebwatch-net 1 "* ]] && echo 1)" "$(tail -c 2000 "$logs/helper.log") $answer"
+
+# Download: the scope and the downloading process each received the 20 MB file (plus headers).
+# The process stays for a while: the helper drops processes that have exited.
+in_scope 'python3 -I -c "
+import sys, time, urllib.request
+print(len(urllib.request.urlopen(\"http://10.70.0.2:8070/blob\").read()), flush=True)
+time.sleep(20)" & echo $!; wait' >"$work/download" 2>"$logs/download.log" &
+pids+=($!)
+for _ in $(seq 200); do [ "$(wc -l <"$work/download")" = 3 ] && break; sleep 0.1; done
+cg=$(sed -n 1p "$work/download") pid=$(sed -n 2p "$work/download")
+read -r rx tx < <(counters "$sock" group "$cg")
+result "download charged to its scope" "$([ "$rx" -ge 20000000 ] && [ "$rx" -le 21500000 ] && echo 1)" "cgroup $cg received $rx sent $tx"
+read -r prx ptx < <(counters "$sock" process "$pid" "$cg")
+result "download charged to its process" "$([ "$prx" -ge 20000000 ] && [ "$prx" -le 21500000 ] && echo 1)" "pid $pid received $prx"
+# The app's view: its code reads the helper as the desktop user and finds the download under
+# the downloading process's cgroup directory, the way it keys an app's groups.
+dir=/sys/fs/cgroup$(cut -d: -f3 "/proc/$pid/cgroup")
+read -r arx atx < <(runuser -u "$SUDO_USER" -- "$probe" "$sock" "$dir" 2>"$logs/probe.log")
+result "the app's reader finds the download under its cgroup" "$([ "${arx:-0}" -ge 20000000 ] && [ "${arx:-0}" -le 21500000 ] && echo 1)" "$dir received ${arx:-nothing}; $(cat "$logs/probe.log")"
+
+# Upload: 10 MB sent from the scope.
+out=$(in_scope 'head -c 10000000 /dev/zero >/dev/tcp/10.70.0.2/8071' 2>"$logs/upload.log")
+cg=$(sed -n 1p <<<"$out")
+read -r rx tx < <(counters "$sock" group "$cg")
+result "upload charged to its scope" "$([ "$tx" -ge 10000000 ] && [ "$tx" -le 11000000 ] && echo 1)" "cgroup $cg received $rx sent $tx"
+
+# Loopback: 20 MB from 127.0.0.1 isn't network traffic (once curl got them all).
+out=$(in_scope 'curl -sf -o /dev/null -w "%{size_download}\n" http://127.0.0.1:8072/blob' 2>"$logs/loopback.log")
+cg=$(sed -n 1p <<<"$out") got=$(sed -n 2p <<<"$out")
+read -r rx tx < <(counters "$sock" group "$cg")
+result "loopback not counted" "$([ "$got" = 20000000 ] && [ "$rx" -lt 100000 ] && echo 1)" "cgroup $cg received $rx, curl got ${got:-nothing}"
+
+# The connection from before the start: its scope gets the traffic (its process can't).
+send early 1
+cg=$(sed -n 1p "$work/early")
+read -r rx tx < <(counters "$sock" group "$cg")
+result "connection older than the helper: charged to its scope" "$([ "$tx" -ge 1000000 ] && [ "$tx" -le 1200000 ] && echo 1)" "cgroup $cg sent $tx"
+
+# A connection made while it runs, sending while it is stopped (as between SebWatch's runs).
+sender later
+send later 1
+before=$(generation "$sock")
+kill "$helper_pid"; wait "$helper_pid" 2>/dev/null
+result "programs stay attached after the helper exits" "$([ "$(attached)" -ge 3 ] && echo 1)" "$(attached) attached"
+send later 2
+start_helper
+after=$(generation "$sock")
+result "a restarted helper keeps its counters' generation" "$([[ $before == "generation "* ]] && [ "$before" = "$after" ] && echo 1)" "before: $before, after: $after"
+send later 3
+cg=$(sed -n 1p "$work/later") pid=$(sed -n 2p "$work/later")
+read -r ptx_rx ptx < <(counters "$sock" process "$pid" "$cg")
+result "counting goes on while the helper is stopped" "$([ "$ptx" -ge 3000000 ] && [ "$ptx" -le 3400000 ] && echo 1)" "pid $pid in $cg sent $ptx"
+
+kill "$helper_pid"; wait "$helper_pid" 2>/dev/null
+"$helper" --detach >"$logs/detach.log" 2>&1
+result "--detach removes the programs" "$([ "$(attached)" = 0 ] && echo 1)" "$(attached) still attached"
+
+# Install round trip: systemd starts it from its socket on the first connection.
+"$helper" --install >"$logs/install.log" 2>&1
+answer=$(header /run/sebwatch/net.sock)
+result "--install: systemd starts it on connect" "$([[ $answer == "sebwatch-net 1 "* ]] && echo 1)" "$answer; $(journalctl -u sebwatch-net.service -n 5 --no-pager 2>&1 | tail -3)"
+"$helper" --uninstall >"$logs/uninstall.log" 2>&1
+left=$(ls -d /etc/systemd/system/sebwatch-net.* /usr/local/libexec/sebwatch-net /run/sebwatch/net.sock /sys/fs/bpf/sebwatch-net* 2>/dev/null)
+result "--uninstall removes it and its programs" "$([ -z "$left" ] && [ "$(attached)" = 0 ] && echo 1)" "left: $left; $(attached) attached"
+exit $status
