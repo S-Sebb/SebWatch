@@ -813,8 +813,10 @@ fn one_click_acts() {
         shot.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, true);
     };
     let theme = ui.global::<Theme>();
+    // Below the title bar, which in Breeze Dark has the popup's colour and the menu button's
+    // focus ring after Escape.
     let popup = |pixels: &[Rgb8Pixel]| {
-        pixels
+        pixels[32 * shot.width as usize..]
             .iter()
             .filter(|&&p| same(p, theme.get_popup()))
             .count()
