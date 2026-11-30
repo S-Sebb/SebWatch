@@ -366,6 +366,36 @@ its PID. Only the user's own processes; SebWatch has no root.
 - After End or Kill the window checks every 250 ms whether anything is left: a unit's
   `cgroup.procs`, or the process's `/proc/<pid>/stat` (a zombie counts as gone).
 
+### On Windows (`crates/app/src/platform/windows/ending.rs`)
+
+No signals and no group to kill at once. An app is its processes as grouped in
+`crates/core/src/windows/apps.rs`, read again when End or Kill is offered; a process row is its PID
+and its start as the reading saw it, so a PID reused since is refused as exited. Each process is
+opened then and held, so a PID reused later is never touched.
+
+- **End** posts `WM_CLOSE` to the top-level windows of its processes (as `taskkill` without `/F`),
+  and to the ApplicationFrameHost frame around a Store app's window (the frame whose child window
+  is the app's). For a service row it stops every service its processes run, the "+N services"
+  the row shows (`ControlService(SERVICE_CONTROL_STOP)`); all are tried, then the first failure
+  shows. No window closed and no service asked: "No window".
+- **Kill** terminates its processes (`TerminateProcess`), newest first so children go before the
+  parents that would restart them. For an app it then reads the table again every 50 ms for up
+  to 1.5 s and terminates, newest first, the processes they started since the plan, and theirs,
+  with the same refusals; processes that ran before (Explorer's or a terminal's earlier apps)
+  are left. Those it terminates are held and checked with the rest.
+- **Refused**, with the reason in the row's menu: the idle process, System, `csrss`, `wininit`,
+  `winlogon`, `smss`, `lsass`, `services` and `dwm`, which runs under its own account and which
+  Windows restarts ("System process"); processes whose token's user isn't this one, or which
+  can't be read and are outside this session ("Another user's"); this user's that can't be opened
+  to terminate (elevated: "Needs admin"); a service this user may not stop ("Needs admin"). Kill
+  on a service row, whose process is the system's, is refused while End stays: the menu shows
+  "Kill: Another user's" in place of Kill, the Kill button is hidden and Shift+Delete does
+  nothing.
+- **Asks first** before End: `explorer`, `sihost` and `ShellExperienceHost`.
+- Failures in a few words: "Access denied", "Other services need it", "Busy", else "Error N".
+- After End or Kill: every 250 ms, a 0 ms wait on each held process; a service row has ended when
+  its services have stopped, even where their shared process lives on.
+
 ## In the window (`crates/app/src/model.rs`, `live.rs`)
 
 - **RAM bar**: what is in use, then what the kernel frees on its own, then Free: the five

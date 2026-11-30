@@ -68,6 +68,7 @@ fn part(name: &str, pid: u32, about: &str, ram: u64, swap: u64, cpu: f32) -> Par
         group: None,
         name: name.into(),
         detail: pid.to_string(),
+        start: 0,
         about: about.into(),
         ram: Some(ram),
         swap: Some(swap),

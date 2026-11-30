@@ -267,7 +267,7 @@ pub struct ProcessRow {
     /// See [`Process::owner`].
     pub(crate) owner: Option<u32>,
     /// See [`Process::start`]; [`crate::host::Host::started_at`] turns it into a time.
-    pub(crate) start: u64,
+    pub start: u64,
     /// 1.0 = one core busy for the whole interval.
     pub cpu_cores: f64,
 }

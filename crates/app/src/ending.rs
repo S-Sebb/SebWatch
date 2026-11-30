@@ -10,7 +10,11 @@ pub use crate::platform::ending::{Plan, System};
 pub enum Endable {
     /// An app or one of its groups.
     Groups(Vec<GroupKey>),
-    Process(u32),
+    /// A process by its PID and its start as the reading saw it ([`ProcessRow::start`]), which
+    /// tells it from a later process under the same PID.
+    ///
+    /// [`ProcessRow::start`]: sebwatch_core::model::ProcessRow::start
+    Process { pid: u32, start: u64 },
     /// Nothing to end, and why.
     Nothing(String),
 }

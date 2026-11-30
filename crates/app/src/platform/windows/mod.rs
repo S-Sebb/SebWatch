@@ -1,6 +1,5 @@
-//! Windows: only what it takes to build so far. Ending apps comes with #119, one instance, the
-//! theme, the shortcut and the local time with #120 and the network helper
-//! with #124.
+//! Windows: End and Kill (`ending`); the rest only what it takes to build so far. One instance,
+//! the theme, the shortcut and the local time come with #120 and the network helper with #124.
 
 pub mod clock;
 pub mod ending;
