@@ -2257,7 +2257,12 @@ component DiskPage {
     callback rescan();
     callback scan-as-admin();
     callback cancel();
-    property <length> size: Math.max(150px, Math.min(300px, root.height - 48px));
+    // Breeze's page less clear room above and below, in every theme: SebChat's taller text
+    // makes its page taller, which mustn't move the chart or the column beside it.
+    property <length> size: Math.max(150px, Math.min(270px, root.height - 48px));
+    // The list row under the pointer that says what it holds, and its top.
+    property <int> tip-row: -1;
+    property <length> tip-y;
     property <length> hole: root.size * 0.135;
 
     HorizontalLayout {
@@ -2358,7 +2363,7 @@ component DiskPage {
                 }
             }
         }
-        VerticalLayout {
+        side := VerticalLayout {
             spacing: 6px;
             alignment: start;
             HorizontalLayout {
@@ -2421,6 +2426,21 @@ component DiskPage {
                 height: 20px;
                 background: r.hovered ? Theme.hover : transparent;
                 border-radius: Theme.picnic ? 0 : 3px;
+                // Under the row's content, so Scan as admin takes its own clicks.
+                TouchArea {
+                    mouse-cursor: r.zoomable ? MouseCursor.pointer : MouseCursor.default;
+                    clicked => {
+                        root.row-clicked(i);
+                    }
+                    changed has-hover => {
+                        if self.has-hover {
+                            root.tip-row = i;
+                            root.tip-y = parent.absolute-position.y - root.absolute-position.y;
+                        } else if root.tip-row == i {
+                            root.tip-row = -1;
+                        }
+                    }
+                }
                 HorizontalLayout {
                     padding-left: 4px;
                     padding-right: 4px;
@@ -2493,40 +2513,17 @@ component DiskPage {
                         horizontal-alignment: right;
                     }
                 }
-                TouchArea {
-                    mouse-cursor: r.zoomable ? MouseCursor.pointer : MouseCursor.default;
-                    clicked => {
-                        root.row-clicked(i);
-                    }
-                }
-                if r.tip != "": Rectangle {
-                    Tooltip {
-                        TipCard {
-                            inset: 8px;
-                            Label {
-                                text: r.name + " · " + r.size;
-                                font-size: Theme.small;
-                                font-weight: Theme.picnic ? 800 : 700;
-                            }
-                            Muted {
-                                width: 260px;
-                                text: r.tip;
-                                font-size: Theme.small;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-                }
             }
         }
     }
-    // Kept in the chart's column, off the list beside it.
+    // Kept in the chart's column, off the list beside it, and on the pointer's side away from
+    // the centre, whose size and way back stay in sight.
     if touch.has-hover && root.disk.tip-title != "": TipCard {
         inset: 0;
         width: Math.min(self.preferred-width, chart.width);
         height: self.preferred-height;
         x: Math.max(0, Math.min(chart.width - self.width, touch.mouse-x + 14px));
-        y: chart.y + touch.mouse-y + 18px;
+        y: Math.max(0, Math.min(root.height - self.height, touch.mouse-y < chart.height / 2 ? Math.min(chart.y + touch.mouse-y - self.height - 12px, chart.y + chart.height / 2 - root.hole - self.height - 4px) : Math.max(chart.y + touch.mouse-y + 18px, chart.y + chart.height / 2 + root.hole + 4px)));
         Label {
             text: root.disk.tip-title;
             font-size: Theme.small;
@@ -2535,6 +2532,24 @@ component DiskPage {
         }
         if root.disk.tip-detail != "": Muted {
             text: root.disk.tip-detail;
+            font-size: Theme.small;
+            wrap: word-wrap;
+        }
+    }
+    // What a row holds, beside it over the chart's column: every row's figures stay in sight.
+    if root.tip-row >= 0 && root.tip-row < root.disk.rows.length && root.disk.rows[root.tip-row].tip != "": TipCard {
+        inset: 0;
+        width: Math.min(280px, side.x - 8px);
+        height: self.preferred-height;
+        x: side.x - self.width - 8px;
+        y: Math.max(0, Math.min(root.height - self.height, root.tip-y + 10px - self.height / 2));
+        Label {
+            text: root.disk.rows[root.tip-row].name + " · " + root.disk.rows[root.tip-row].size;
+            font-size: Theme.small;
+            font-weight: Theme.picnic ? 800 : 700;
+        }
+        Muted {
+            text: root.disk.rows[root.tip-row].tip;
             font-size: Theme.small;
             wrap: word-wrap;
         }

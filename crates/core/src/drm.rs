@@ -22,6 +22,8 @@ pub struct Device {
     pub pdev: String,
     /// "Intel" or "AMD", from the driver.
     pub vendor: &'static str,
+    /// An AMD APU: its `vram` is a carve-out of system RAM, not memory of its own.
+    pub apu: bool,
     /// Where the driver tells how busy the whole GPU is, compositor included; None where it
     /// doesn't (the busy % then sums the clients read).
     pub whole: Option<WholeSource>,
@@ -106,16 +108,57 @@ pub fn find_device(drm_root: &Path) -> Option<Device> {
             .to_owned();
         let boot = fs::read_to_string(dev.join("boot_vga")).is_ok_and(|s| s.trim() == "1");
         let whole = WholeSource::find(&card, driver);
+        let kfd = drm_root.parent()?.join("kfd/kfd/topology/nodes");
+        let apu = driver == "amdgpu" && is_apu(&kfd, &pdev);
         Some((
             boot,
             Device {
                 pdev,
                 vendor,
+                apu,
                 whole,
             },
         ))
     });
     found.max_by_key(|(boot, _)| *boot).map(|(_, d)| d)
+}
+
+/// Whether the AMD GPU at `pdev` (`0000:c4:00.0`) is an APU: in KFD's topology (`kfd_nodes`,
+/// `/sys/class/kfd/kfd/topology/nodes`) its node, matched by PCI domain and `location_id`
+/// (bus << 8 | device << 3 | function), has CPU cores as well as SIMDs.
+fn is_apu(kfd_nodes: &Path, pdev: &str) -> bool {
+    let parse = || {
+        let (domain, rest) = pdev.split_once(':')?;
+        let (bus, rest) = rest.split_once(':')?;
+        let (device, function) = rest.split_once('.')?;
+        let hex = |s: &str| u64::from_str_radix(s, 16).ok();
+        Some((
+            hex(domain)?,
+            hex(bus)? << 8 | hex(device)? << 3 | hex(function)?,
+        ))
+    };
+    let Some((domain, location)) = parse() else {
+        return false;
+    };
+    let nodes = fs::read_dir(kfd_nodes).into_iter().flatten().flatten();
+    nodes.into_iter().any(|node| {
+        let text = fs::read_to_string(node.path().join("properties")).unwrap_or_default();
+        let get = |key: &str| {
+            text.lines()
+                .find_map(|l| {
+                    l.strip_prefix(key)?
+                        .strip_prefix(' ')?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+                .unwrap_or(0)
+        };
+        get("domain") == domain
+            && get("location_id") == location
+            && get("cpu_cores_count") > 0
+            && get("simd_count") > 0
+    })
 }
 
 /// One DRM client at one moment.
@@ -155,7 +198,8 @@ fn parse_fdinfo(text: &str, pdev: &str) -> Option<Fdinfo> {
     let mut engines = BTreeMap::<String, (u64, u64)>::new();
     // Per kind of region: [held in RAM, the card's own].
     let (mut resident, mut total, mut legacy) = (None::<[u64; 2]>, None::<[u64; 2]>, [0; 2]);
-    let own = |region: &str| usize::from(region.starts_with("vram") || region.starts_with("local"));
+    // `vram0`, i915's `local0` and `stolen-local0`.
+    let own = |region: &str| usize::from(region.contains("vram") || region.contains("local"));
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -272,7 +316,8 @@ impl Scanner {
                     group,
                     engines: info.engines,
                     memory: info.memory,
-                    dedicated: info.dedicated,
+                    // An APU's carve-out is RAM.
+                    dedicated: if device.apu { 0 } else { info.dedicated },
                 };
                 sample.clients.insert(info.id, client);
             }
@@ -417,6 +462,7 @@ mod tests {
             let device = Device {
                 pdev: PDEV.into(),
                 vendor: "Intel",
+                apu: false,
                 whole: None,
             };
             Scanner::default().read(&self.0, uid, &device)
@@ -446,6 +492,11 @@ mod tests {
         let amd = parse_fdinfo(amd, PDEV).unwrap();
         // The VRAM part is the card's own.
         assert_eq!((amd.memory, amd.dedicated), (2560 * 1024, 2 << 20));
+        // A discrete i915 card: local memory and its stolen part are its own.
+        let dg2 = "drm-driver:\ti915\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t6\n\
+                   drm-resident-system0:\t1 MiB\ndrm-resident-local0:\t2 MiB\n\
+                   drm-resident-stolen-local0:\t1 MiB\n";
+        assert_eq!(parse_fdinfo(dg2, PDEV).unwrap().dedicated, 3 << 20);
         // A driver that gives only totals: the total, summed over its regions.
         let total = "drm-driver:\txe\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t9\n\
                      drm-total-gtt:\t3 MiB\ndrm-total-system:\t1 MiB\n";
@@ -536,6 +587,25 @@ mod tests {
             ..Sample::default()
         };
         assert_eq!(usage(&amd, &amd, Duration::from_secs(2)).busy_percent, 37.0);
+    }
+
+    #[test]
+    fn an_apu_is_the_kfd_node_with_cpu_cores_and_simds() {
+        let fx = Fixture::new("kfd");
+        let node = |n: &str, location: u64, cpus: u32| {
+            let dir = fx.0.join(n);
+            fs::create_dir_all(&dir).unwrap();
+            let text = format!(
+                "cpu_cores_count {cpus}\nsimd_count 32\nlocation_id {location}\ndomain 0\n"
+            );
+            fs::write(dir.join("properties"), text).unwrap();
+        };
+        // The APU's GPU at c4:00.0, and a discrete card at 03:00.0.
+        node("1", 0xc4 << 8, 16);
+        node("2", 0x03 << 8, 0);
+        assert!(is_apu(&fx.0, "0000:c4:00.0"));
+        assert!(!is_apu(&fx.0, "0000:03:00.0"));
+        assert!(!is_apu(&fx.0, "0000:05:00.0"));
     }
 
     #[test]

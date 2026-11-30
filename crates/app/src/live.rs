@@ -299,6 +299,8 @@ impl Reader {
         // Processes are read only for expanded apps; one that folds up forgets its last sample.
         self.drills.retain(|key, _| expanded.contains(key));
         let mut apps = Vec::new();
+        // The apps' memory in the Intel or AMD card's own, over the same apps as the bar's total.
+        let mut igpu_dedicated = 0;
         let mut closed = Closed::default();
         for app in &mem.apps {
             if app.name == memory::CLOSED_APPS {
@@ -337,6 +339,7 @@ impl Reader {
                     let busy: f64 = used.iter().map(|u| u.busy_percent).sum();
                     let memory =
                         (!used.is_empty()).then(|| used.iter().map(|u| u.memory_bytes).sum());
+                    igpu_dedicated += used.iter().map(|u| u.dedicated_bytes).sum::<u64>();
                     let unreadable = app.cgroups.iter().any(|g| r.unreadable.contains(g));
                     match (used.is_empty(), unreadable && busy == 0.0) {
                         (_, true) => (None, true, memory),
@@ -462,7 +465,7 @@ impl Reader {
                 Some(g) => Some(g.utilization_percent.unwrap_or(0) as f32),
                 None => asleep.then_some(0.0),
             },
-            igpu: igpu.map(igpu_total),
+            igpu: igpu.map(|r| igpu_total(r, igpu_dedicated)),
             vram: gpu
                 .as_ref()
                 .map(|g| (g.vram_used_bytes, g.vram_total_bytes)),
@@ -507,7 +510,7 @@ impl Reader {
                 Some(g) => Some(g.utilization_percent.unwrap_or(0) as f32),
                 None => asleep.then_some(0.0),
             },
-            igpu: igpu.map(igpu_total),
+            igpu: igpu.map(|r| igpu_total(r, 0)),
             vram: gpu
                 .as_ref()
                 .map(|g| (g.vram_used_bytes, g.vram_total_bytes)),
@@ -557,12 +560,12 @@ impl Reader {
     }
 }
 
-fn igpu_total(r: IgpuReading) -> Igpu {
+fn igpu_total(r: IgpuReading, dedicated: u64) -> Igpu {
     Igpu {
         vendor: r.vendor.into(),
         percent: r.usage.busy_percent as f32,
         whole_device: r.usage.whole_device,
-        dedicated: r.usage.apps.values().map(|a| a.dedicated_bytes).sum(),
+        dedicated,
     }
 }
 

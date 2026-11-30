@@ -446,6 +446,8 @@ fn screenshots() {
             .expect("the sunburst");
         let (at, size) = (chart.absolute_position(), chart.size());
         let side = size.width;
+        // The same chart, and the same column beside it, in every theme.
+        assert_eq!(side, 270.0, "the sunburst's size in {name}");
         let top = at.y + (size.height - side) / 2.0;
         // The second ring, a little clockwise from the top: /home/tony.
         let (angle, radius) = (0.3f32, side * 0.39);
@@ -478,6 +480,15 @@ fn screenshots() {
             shot.pointer(at.x - 30.0, at.y + size.height / 2.0, false);
             shot.wait(Duration::from_millis(1200));
             shot.save(&shot.render(), &dir.join("page-disk-admin-light.png"));
+            // A click on the button is the button's, not its row's.
+            let asked = Rc::new(Cell::new(false));
+            ui.on_scan_as_admin({
+                let asked = asked.clone();
+                move || asked.set(true)
+            });
+            let (x, y) = (at.x + size.width / 2.0, at.y + size.height / 2.0);
+            shot.pointer(x, y, true);
+            assert!(asked.get(), "a click on Scan as admin reaches it");
             crate::DISK.set(Default::default());
             crate::DISK.with_borrow_mut(|d| {
                 d.set_drives(vec![mount]);

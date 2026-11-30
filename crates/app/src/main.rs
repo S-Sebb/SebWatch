@@ -388,13 +388,20 @@ fn show_disk(window: &MainWindow) {
 }
 
 /// Scans the chosen drive off the UI thread if `ask` calls for it, showing its progress until it
-/// ends; then the drive the Disk page shows, if it needs one.
+/// ends.
 fn scan(window: &MainWindow, ask: disk::Ask) {
-    let Some((path, progress, admin)) = DISK.with_borrow_mut(|d| d.start(ask, SystemTime::now()))
-    else {
-        show_disk(window);
-        return;
-    };
+    match DISK.with_borrow_mut(|d| d.start(ask, SystemTime::now())) {
+        Some(scan) => launch(window, scan),
+        None => show_disk(window),
+    }
+}
+
+/// Runs a scan; when it ends, the next one waiting. A scan that ended, failed or cancelled,
+/// isn't tried again until asked.
+fn launch(
+    window: &MainWindow,
+    (path, progress, admin): (PathBuf, Arc<sebwatch_core::disk::Progress>, bool),
+) {
     let weak = window.as_weak();
     SCAN_TICKS.with(|ticks| {
         ticks.start(
@@ -409,11 +416,13 @@ fn scan(window: &MainWindow, ask: disk::Ask) {
     });
     let ended = |window: &MainWindow, path, ended| {
         SCAN_TICKS.with(|ticks| ticks.stop());
-        DISK.with_borrow_mut(|d| d.finished(path, ended));
-        if window.get_page() == 2 {
-            scan(window, disk::Ask::IfOld);
-        } else {
-            show_disk(window);
+        let next = DISK.with_borrow_mut(|d| {
+            d.finished(path, ended);
+            d.next(SystemTime::now())
+        });
+        match next {
+            Some(scan) => launch(window, scan),
+            None => show_disk(window),
         }
     };
     let weak = window.as_weak();
@@ -698,7 +707,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let drives = sebwatch_core::disk::mounts();
     DISK.with_borrow_mut(|d| {
         for drive in &drives {
-            if let Some(scan) = disk::Scan::load(&drive.path) {
+            if let Some(scan) = disk::Scan::load(drive) {
                 d.add(drive.path.clone(), scan);
             }
         }

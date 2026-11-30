@@ -41,11 +41,13 @@ pub struct Scan {
     pub at: SystemTime,
     pub used: u64,
     pub total: u64,
+    /// The filesystem scanned (`Mount::id`): a saved scan counts only for the same one.
+    pub id: u64,
     /// Scanned as root, every folder open.
     pub admin: bool,
 }
 
-const HEADER: &str = "sebwatch disk scan 1";
+const HEADER: &str = "sebwatch disk scan 2";
 
 impl Scan {
     /// The scan as text: a header, then each folder in order as `<depth> <size> <name>`.
@@ -62,11 +64,12 @@ impl Scan {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
         let mut out = format!(
-            "{HEADER}\n{} {} {} {}\n",
+            "{HEADER}\n{} {} {} {} {}\n",
             at.as_secs(),
             self.used,
             self.total,
-            u8::from(self.admin)
+            u8::from(self.admin),
+            self.id
         );
         folder(&mut out, &self.tree, 0);
         out
@@ -80,7 +83,7 @@ impl Scan {
             .split(' ')
             .map(|n| n.parse().ok())
             .collect::<Option<_>>()?;
-        let &[at, used, total, admin] = head.as_slice() else {
+        let &[at, used, total, admin, id] = head.as_slice() else {
             return None;
         };
         // The folders open from the top down to the last one read.
@@ -111,31 +114,53 @@ impl Scan {
         }
         Some(Scan {
             tree: open.pop()?,
-            at: SystemTime::UNIX_EPOCH + Duration::from_secs(at),
+            at: SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(at))?,
             used,
             total,
+            id,
             admin: admin == 1,
         })
     }
 
-    /// The saved scan of the drive at `drive`, from the last run.
-    pub fn load(drive: &Path) -> Option<Scan> {
-        Scan::from_text(&std::fs::read_to_string(saved(drive)?).ok()?)
+    /// The saved scan of `drive` from the last run, if it was of the filesystem mounted there now.
+    pub fn load(drive: &Mount) -> Option<Scan> {
+        Scan::read(&saved(&drive.path)?, drive)
+    }
+
+    fn read(file: &Path, drive: &Mount) -> Option<Scan> {
+        Scan::from_text(&std::fs::read_to_string(file).ok()?).filter(|scan| scan.id == drive.id)
     }
 
     fn save(&self, drive: &Path) {
-        let Some(file) = saved(drive) else { return };
-        let temporary = file.with_extension("new");
-        // Written aside and renamed over the last, so a crash never leaves half a scan.
-        let saved = std::fs::create_dir_all(file.parent().expect("in the cache folder"))
-            .and_then(|()| std::fs::write(&temporary, self.to_text()))
-            .and_then(|()| std::fs::rename(&temporary, &file));
-        if let Err(error) = saved {
+        if let Some(file) = saved(drive)
+            && let Err(error) = self.write(&file)
+        {
             eprintln!(
                 "sebwatch: cannot save the scan of {}: {error}",
                 drive.display()
             );
         }
+    }
+
+    fn write(&self, file: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let temporary = file.with_extension("new");
+        // Only this user may read it: a scan as admin names folders in private ones. Written
+        // aside and renamed over the last, so a crash never leaves half a scan.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(file.parent().expect("in the cache folder"))
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&temporary)
+            })
+            .and_then(|mut f| std::io::Write::write_all(&mut f, self.to_text().as_bytes()))
+            .and_then(|()| std::fs::rename(&temporary, file))
     }
 }
 
@@ -162,26 +187,36 @@ pub enum Ended {
     Failed(String),
 }
 
+/// `tree`, scanned just now, with its drive's space.
+fn scanned(drive: &Path, tree: Folder, admin: bool) -> Scan {
+    let space = sebwatch_core::disk::space(drive).unwrap_or_default();
+    Scan {
+        tree,
+        at: SystemTime::now(),
+        used: space.used,
+        total: space.total,
+        id: space.id,
+        admin,
+    }
+}
+
 /// Scans `drive` and saves the result; as root through `pkexec` when `admin`. Runs off the UI
 /// thread: a whole system disk takes tens of seconds.
 pub fn run(drive: &Path, progress: &Progress, admin: bool) -> Ended {
     let ended = if admin {
-        match std::env::current_exe() {
-            Ok(exe) => as_admin(&["pkexec".as_ref(), exe.as_os_str()], drive, progress),
-            Err(error) => Ended::Failed(format!("Can't find SebWatch to scan as admin: {error}")),
+        // An AppImage's binary sits in this user's FUSE mount, which root can't open: root runs
+        // the AppImage file itself.
+        let program = match crate::update::Install::detect() {
+            crate::update::Install::AppImage(file) => Ok(file),
+            _ => std::env::current_exe(),
+        };
+        match program {
+            Ok(program) => as_admin(&["pkexec".as_ref(), program.as_os_str()], drive, progress),
+            Err(error) => Ended::Failed(format!("Can't find SebWatch to scan as admin: {error}.")),
         }
     } else {
         match sebwatch_core::disk::scan(drive, progress) {
-            Some(tree) => {
-                let (used, total) = sebwatch_core::disk::space(drive).unwrap_or_default();
-                Ended::Done(Scan {
-                    tree,
-                    at: SystemTime::now(),
-                    used,
-                    total,
-                    admin: false,
-                })
-            }
+            Some(tree) => Ended::Done(scanned(drive, tree, false)),
             None => Ended::Cancelled,
         }
     };
@@ -192,8 +227,9 @@ pub fn run(drive: &Path, progress: &Progress, admin: bool) -> Ended {
 }
 
 /// The scan as root: `<command> --scan-disk <drive>` ([`serve`]) under pkexec, reading its
-/// progress and then its scan from a pipe. A Cancel closes the pipe, which ends it at its next
-/// progress line: a process of this user can't signal root's.
+/// progress and then its scan from a pipe while its errors drain. Cancel kills pkexec while it
+/// still asks for the password; once root's scan runs, this user can't signal it, so Cancel
+/// closes the pipe instead, which ends it at its next progress line.
 fn as_admin(command: &[&std::ffi::OsStr], drive: &Path, progress: &Progress) -> Ended {
     let child = Command::new(command[0])
         .args(&command[1..])
@@ -207,35 +243,62 @@ fn as_admin(command: &[&std::ffi::OsStr], drive: &Path, progress: &Progress) -> 
         Ok(child) => child,
         Err(error) => return Ended::Failed(format!("Can't run pkexec: {error}.")),
     };
-    let mut text = String::new();
-    for line in BufReader::new(child.stdout.take().expect("piped")).lines() {
-        let Ok(line) = line else { break };
-        if progress.cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        match line
-            .strip_prefix("progress ")
-            .and_then(|p| p.split_once(' '))
-        {
-            Some((files, bytes)) => {
-                let n = |s: &str| s.parse().unwrap_or(0);
-                progress.files.store(n(files), Ordering::Relaxed);
-                progress.bytes.store(n(bytes), Ordering::Relaxed);
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let cancelled = || progress.cancel.load(Ordering::Relaxed);
+    let (text, err, code) = std::thread::scope(|threads| {
+        let out = threads.spawn(|| {
+            let mut text = String::new();
+            for line in BufReader::new(stdout.expect("piped")).lines() {
+                let Ok(line) = line else { break };
+                if cancelled() {
+                    break;
+                }
+                match line
+                    .strip_prefix("progress ")
+                    .and_then(|p| p.split_once(' '))
+                {
+                    Some((files, bytes)) => {
+                        let n = |s: &str| s.parse().unwrap_or(0);
+                        progress.files.store(n(files), Ordering::Relaxed);
+                        progress.bytes.store(n(bytes), Ordering::Relaxed);
+                    }
+                    None => {
+                        text.push_str(&line);
+                        text.push('\n');
+                    }
+                }
             }
-            None => {
-                text.push_str(&line);
-                text.push('\n');
+            text
+        });
+        let err = threads.spawn(|| {
+            let mut err = String::new();
+            let _ = std::io::Read::read_to_string(&mut stderr.expect("piped"), &mut err);
+            err
+        });
+        let mut killed = false;
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Ok(None) => {}
+                Err(_) => break None,
             }
-        }
-    }
-    let mut err = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
-    }
-    let code = child.wait().ok().and_then(|s| s.code());
-    if progress.cancel.load(Ordering::Relaxed) {
+            if cancelled() && !killed {
+                // Fails once pkexec has become root; the pipe ends that one.
+                let _ = child.kill();
+                killed = true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        (
+            out.join().unwrap_or_default(),
+            err.join().unwrap_or_default(),
+            code,
+        )
+    });
+    if cancelled() {
         return Ended::Cancelled;
     }
+    let last = err.lines().last().unwrap_or_default();
     match code {
         Some(0) => Scan::from_text(&text).map_or_else(
             || Ended::Failed("The scan as admin sent nothing back.".into()),
@@ -243,12 +306,12 @@ fn as_admin(command: &[&std::ffi::OsStr], drive: &Path, progress: &Progress) -> 
         ),
         // pkexec: 126 when the password prompt was dismissed.
         Some(126) => Ended::Cancelled,
-        // pkexec: 127 when not authorised, or no prompt to ask with.
-        Some(127) => Ended::Failed("Not allowed to scan as admin.".into()),
-        _ => Ended::Failed(match err.lines().last() {
-            Some(line) => format!("The scan as admin failed: {line}"),
-            None => "The scan as admin failed.".into(),
-        }),
+        // pkexec: 127 when not authorised, or when it couldn't run the program.
+        Some(127) if err.contains("Not authorized") => {
+            Ended::Failed("Not allowed to scan as admin.".into())
+        }
+        _ if last.is_empty() => Ended::Failed("The scan as admin failed.".into()),
+        _ => Ended::Failed(format!("The scan as admin failed: {last}")),
     }
 }
 
@@ -291,15 +354,7 @@ pub fn serve(drive: &Path, out: &mut impl std::io::Write) -> bool {
     let Some(tree) = scanner.join().ok().flatten() else {
         return false;
     };
-    let (used, total) = sebwatch_core::disk::space(drive).unwrap_or_default();
-    let scan = Scan {
-        tree,
-        at: SystemTime::now(),
-        used,
-        total,
-        admin: true,
-    };
-    out.write_all(scan.to_text().as_bytes())
+    out.write_all(scanned(drive, tree, true).to_text().as_bytes())
         .and_then(|()| out.flush())
         .is_ok()
 }
@@ -354,10 +409,11 @@ pub struct Disk {
     chosen: Option<PathBuf>,
     scans: HashMap<PathBuf, Scan>,
     scanning: Option<(PathBuf, Arc<Progress>)>,
-    /// A Rescan or scan as admin asked for while another drive's scan ran.
-    queued: Option<(PathBuf, Ask)>,
-    /// Why the last scan failed, until the next.
-    error: Option<String>,
+    /// Scans asked for while another drive's ran, one per drive, first asked first: kept until
+    /// they run or their drive goes.
+    queued: Vec<(PathBuf, Ask)>,
+    /// Why a drive's last scan failed, until its next.
+    error: Option<(PathBuf, String)>,
     /// Indexes from the drive's top folder down to the centre.
     zoom: Vec<usize>,
     pieces: Vec<Piece>,
@@ -378,6 +434,9 @@ impl Disk {
             self.zoom.clear();
             self.hover = None;
         }
+        let drives = &self.drives;
+        self.queued
+            .retain(|(path, _)| drives.iter().any(|d| d.path == *path));
     }
 
     /// Picks the drive at `path`, if it is mounted: as remembered, or chosen in the picker.
@@ -396,30 +455,64 @@ impl Disk {
     }
 
     /// A scan of the chosen drive starts, if `ask` calls for one: what to scan, its progress and
-    /// whether as admin. Asked again while another drive's scan runs, it starts when that ends.
+    /// whether as admin. Asked while another drive's scan runs, it waits for that one.
     pub fn start(&mut self, ask: Ask, now: SystemTime) -> Option<(PathBuf, Arc<Progress>, bool)> {
         let path = self.chosen.clone()?;
-        if let Some((running, _)) = &self.scanning {
-            if ask != Ask::IfOld && *running != path {
-                self.queued = Some((path, ask));
+        if ask == Ask::IfOld && !self.old(&path, now) {
+            return None;
+        }
+        match &self.scanning {
+            Some((running, _)) if *running == path => None,
+            Some(_) => {
+                match self.queued.iter_mut().find(|(p, _)| *p == path) {
+                    // Rescan or as admin outranks a scan because it showed.
+                    Some(queued) if ask != Ask::IfOld => queued.1 = ask,
+                    Some(_) => {}
+                    None => self.queued.push((path, ask)),
+                }
+                None
             }
+            None => Some(self.begin(path, ask)),
+        }
+    }
+
+    /// When a scan ended: the next one waiting, the chosen drive's first. One that waited only
+    /// because its drive showed is dropped once another drive shows or it was scanned since.
+    pub fn next(&mut self, now: SystemTime) -> Option<(PathBuf, Arc<Progress>, bool)> {
+        if self.scanning.is_some() {
             return None;
         }
-        let ask = match self.queued.take() {
-            Some((queued, asked)) if queued == path && ask == Ask::IfOld => asked,
-            _ => ask,
-        };
-        let old = self
-            .scans
-            .get(&path)
-            .is_none_or(|s| now.duration_since(s.at).unwrap_or_default() >= STALE);
-        if ask == Ask::IfOld && !old {
-            return None;
-        }
+        let queued = std::mem::take(&mut self.queued);
+        self.queued = queued
+            .into_iter()
+            .filter(|(path, ask)| {
+                *ask != Ask::IfOld || (self.chosen.as_ref() == Some(path) && self.old(path, now))
+            })
+            .collect();
+        let first = self
+            .queued
+            .iter()
+            .position(|(path, _)| self.chosen.as_ref() == Some(path))
+            .or((!self.queued.is_empty()).then_some(0))?;
+        let (path, ask) = self.queued.remove(first);
+        Some(self.begin(path, ask))
+    }
+
+    /// No scan of `path`, or one over a day old.
+    fn old(&self, path: &Path, now: SystemTime) -> bool {
+        self.scans
+            .get(path)
+            .is_none_or(|s| now.duration_since(s.at).unwrap_or_default() >= STALE)
+    }
+
+    fn begin(&mut self, path: PathBuf, ask: Ask) -> (PathBuf, Arc<Progress>, bool) {
         let progress = Arc::new(Progress::default());
         self.scanning = Some((path.clone(), progress.clone()));
-        self.error = None;
-        Some((path, progress, ask == Ask::Admin))
+        self.queued.retain(|(p, _)| *p != path);
+        if self.error.as_ref().is_some_and(|(p, _)| *p == path) {
+            self.error = None;
+        }
+        (path, progress, ask == Ask::Admin)
     }
 
     pub fn cancel(&mut self) {
@@ -434,7 +527,7 @@ impl Disk {
         match ended {
             Ended::Done(scan) => self.add(path, scan),
             Ended::Cancelled => {}
-            Ended::Failed(error) => self.error = Some(error),
+            Ended::Failed(error) => self.error = Some((path, error)),
         }
     }
 
@@ -555,7 +648,10 @@ impl Disk {
         };
         // The drive's space now; the chart keeps the space at its scan.
         let space = format!("{} used of {}", bytes(drive.used), bytes(drive.total));
-        view.error = self.error.clone().unwrap_or_default().into();
+        view.error = match &self.error {
+            Some((path, error)) if *path == drive.path => error.into(),
+            _ => "".into(),
+        };
         if let Some((path, progress)) = &self.scanning
             && *path == drive.path
         {
@@ -587,7 +683,8 @@ impl Disk {
         let centre = descend(tree, &self.zoom).expect("the zoom is a path in the tree");
         let top = self.zoom.is_empty().then_some(scan);
         self.pieces = layout(centre, top);
-        let base = top.map_or(centre.size, |s| s.used).max(1);
+        // Shares of the circle: the whole drive at the top, the folder zoomed into below it.
+        let base = top.map_or(centre.size, |s| s.total.max(centre.size)).max(1);
 
         // Where it is: the drive, then each folder zoomed into.
         let mut names = vec![drive.path.display().to_string()];
@@ -644,10 +741,7 @@ impl Disk {
                         _ => name(p.kind).into(),
                     },
                     size: bytes(p.size).into(),
-                    share: match p.kind {
-                        Kind::Free => "".into(),
-                        _ => share(p.size, base).into(),
-                    },
+                    share: share(p.size, base).into(),
                     series: series(p),
                     kind: segment_kind(p.kind),
                     tip: match p.kind {
@@ -1008,12 +1102,14 @@ pub mod tests {
             label: "Samsung SSD 980".into(),
             used: 415 * G,
             total: 931 * G,
+            id: 7,
         };
         let scan = Scan {
             tree,
             at: SystemTime::now(),
             used: mount.used,
             total: mount.total,
+            id: mount.id,
             admin: false,
         };
         (mount, scan)
@@ -1068,6 +1164,15 @@ pub mod tests {
         // 3 GB the scan couldn't open, 0.3% of the drive: not worth a scan as admin.
         let rows: Vec<DiskRow> = slint::Model::iter(&view.rows).collect();
         assert!(rows.iter().all(|r| !r.admin));
+        // Each share is of the whole circle, the drive: home 268 GB and Free 516 GB of 931 GB.
+        let share = |name: &str| {
+            rows.iter()
+                .find(|r| r.name == name)
+                .unwrap()
+                .share
+                .to_string()
+        };
+        assert_eq!((share("home"), share("Free")), ("29%".into(), "55%".into()));
         assert!(
             rows[5]
                 .tip
@@ -1123,28 +1228,42 @@ pub mod tests {
     #[test]
     fn a_drive_scans_when_new_or_a_day_old_and_rescan_waits_for_the_running_scan() {
         let (root, _) = sample();
-        let home = Mount {
-            path: "/home".into(),
+        let drive = |path: &str| Mount {
+            path: path.into(),
             ..root.clone()
         };
         let mut disk = scanned();
-        disk.set_drives(vec![root, home]);
+        disk.set_drives(vec![root.clone(), drive("/home"), drive("/data")]);
         let now = SystemTime::now();
         // Scanned just now: shown as it is.
         assert!(disk.start(Ask::IfOld, now).is_none());
         // A day later it scans again.
         let (path, ..) = disk.start(Ask::IfOld, now + STALE).unwrap();
         assert_eq!(path, Path::new("/"));
-        // /home is chosen and Rescan pressed while / scans: it waits, then starts.
+        // Rescan on /home while / scans, then /data shown: both wait, and /home's Rescan
+        // isn't lost to /data.
         disk.choose(Path::new("/home"));
         assert!(disk.start(Ask::Again, now).is_none());
+        disk.choose(Path::new("/data"));
+        assert!(disk.start(Ask::IfOld, now).is_none());
         let (_, scan) = sample();
-        disk.finished("/".into(), Ended::Done(scan.clone()));
-        disk.add("/home".into(), scan);
-        let (path, _, admin) = disk.start(Ask::IfOld, now).unwrap();
+        disk.finished("/".into(), Ended::Done(scan));
+        // The drive shown first, then the Rescan asked for.
+        let (path, ..) = disk.next(now).unwrap();
+        assert_eq!(path, Path::new("/data"));
+        // Cancelled on a drive never scanned: not started again on its own.
+        disk.finished(path, Ended::Cancelled);
+        let (path, _, admin) = disk.next(now).unwrap();
         assert_eq!((path.as_path(), admin), (Path::new("/home"), false));
-        disk.finished(path, Ended::Failed("Not allowed to scan as admin.".into()));
-        assert_eq!(disk.render(now).error, "Not allowed to scan as admin.");
+        disk.finished(path, Ended::Failed("The scan as admin failed.".into()));
+        assert!(disk.next(now).is_none());
+        // /home's failure shows on /home only.
+        assert_eq!(disk.render(now).error, "");
+        disk.choose(Path::new("/home"));
+        assert_eq!(disk.render(now).error, "The scan as admin failed.");
+        // Rescan tries again, and clears it.
+        assert!(disk.start(Ask::Again, now).is_some());
+        assert_eq!(disk.render(now).error, "");
     }
 
     #[test]
@@ -1153,12 +1272,31 @@ pub mod tests {
         scan.at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
         scan.tree.folders[0].name = "two words".into();
         let text = scan.to_text();
-        assert!(text.starts_with("sebwatch disk scan 1\n1790000000 "));
-        assert_eq!(Scan::from_text(&text), Some(scan));
+        assert!(text.starts_with("sebwatch disk scan 2\n1790000000 "));
+        assert_eq!(Scan::from_text(&text), Some(scan.clone()));
+        // A folder two deeper than its parent, or a time past what the clock holds: none.
+        let bad = |head: &str, folders: &str| format!("sebwatch disk scan 2\n{head}\n{folders}");
         assert_eq!(
-            Scan::from_text("sebwatch disk scan 1\n1 2 3 0\n0 5 /\n2 1 deep\n"),
+            Scan::from_text(&bad("1 2 3 0 9", "0 5 /\n2 1 deep\n")),
             None
         );
+        assert_eq!(
+            Scan::from_text(&bad("18446744073709551615 2 3 0 9", "0 5 /\n")),
+            None
+        );
+
+        // Saved for this user only, and kept only for the filesystem it scanned.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("disk/%2F");
+        scan.write(&file).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&file).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+        let (mut mount, _) = sample();
+        assert_eq!(Scan::read(&file, &mount), Some(scan));
+        mount.id = 8;
+        assert_eq!(Scan::read(&file, &mount), None);
     }
 
     /// pkexec stands in as a script: what it prints, and how it exits.
@@ -1191,6 +1329,36 @@ pub mod tests {
             run(refused.into()).0,
             Ended::Failed("Not allowed to scan as admin.".into())
         );
+        // 127 for a program root can't run: what pkexec said, not a refusal.
+        let unrunnable =
+            "echo 'Cannot run program /tmp/.mount_x/sebwatch: Permission denied' >&2; exit 127";
+        assert_eq!(
+            run(unrunnable.into()).0,
+            Ended::Failed(
+                "The scan as admin failed: Cannot run program /tmp/.mount_x/sebwatch: Permission denied".into()
+            )
+        );
+    }
+
+    /// Cancel while pkexec still waits for the password ends the wait.
+    #[test]
+    fn cancel_ends_a_scan_as_admin_waiting_for_the_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("pkexec");
+        std::fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&stub, executable).unwrap();
+        let progress = Progress::default();
+        let started = std::time::Instant::now();
+        let ended = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                progress.cancel.store(true, Ordering::Relaxed);
+            });
+            as_admin(&[stub.as_os_str()], Path::new("/"), &progress)
+        });
+        assert_eq!(ended, Ended::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// The root half writes what the app half reads.

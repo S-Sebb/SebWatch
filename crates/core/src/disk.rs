@@ -3,10 +3,10 @@
 //! filesystem.
 
 use std::collections::HashSet;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -18,6 +18,8 @@ pub struct Mount {
     pub label: String,
     pub used: u64,
     pub total: u64,
+    /// The filesystem's id (`f_fsid`): another filesystem mounted at the same path has another.
+    pub id: u64,
 }
 
 /// Filesystems smaller than this (an EFI partition, `/boot`) aren't worth a picture.
@@ -30,12 +32,13 @@ pub fn mounts() -> Vec<Mount> {
     parse_mounts(&text)
         .into_iter()
         .filter_map(|(device, path, fs_type)| {
-            let (used, total) = space(&path)?;
+            let Space { used, total, id } = space(&path)?;
             (total >= SMALLEST).then(|| Mount {
                 label: model(&device).unwrap_or(fs_type),
                 path,
                 used,
                 total,
+                id,
             })
         })
         .collect()
@@ -72,8 +75,17 @@ fn model(device: &str) -> Option<String> {
         .filter(|m| !m.is_empty())
 }
 
-/// Used and total bytes of the filesystem holding `path`.
-pub fn space(path: &Path) -> Option<(u64, u64)> {
+/// A filesystem's used and total bytes, and its id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Space {
+    pub used: u64,
+    pub total: u64,
+    /// `f_fsid`: from the filesystem's UUID, and on btrfs its subvolume too.
+    pub id: u64,
+}
+
+/// The filesystem holding `path`.
+pub fn space(path: &Path) -> Option<Space> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a valid C string and `st` a writable statvfs.
@@ -82,7 +94,11 @@ pub fn space(path: &Path) -> Option<(u64, u64)> {
     }
     let block = st.f_frsize as u64;
     let total = st.f_blocks as u64 * block;
-    Some((total - st.f_bfree as u64 * block, total))
+    Some(Space {
+        used: total - st.f_bfree as u64 * block,
+        total,
+        id: st.f_fsid as u64,
+    })
 }
 
 /// A folder and the space everything in it takes. Its folders are the ones kept (at least
@@ -109,45 +125,118 @@ pub struct Progress {
 /// Every file and folder under `root` on `root`'s filesystem (mount points of other filesystems
 /// are left out), as the space it takes on disk; a file with several hard links counts once.
 /// Folders that can't be read count as empty. None if cancelled.
+///
+/// Each folder is opened from its parent's open handle without following links, and its
+/// filesystem checked on that handle: run as root, a folder swapped for a link mid-scan can't
+/// lead the scan elsewhere.
 pub fn scan(root: &Path, progress: &Progress) -> Option<Folder> {
-    let device = fs::symlink_metadata(root).ok()?.dev();
+    let dir = open(root)?;
+    let device = stat(dir.as_raw_fd(), None)?.st_dev;
     let mut linked = HashSet::new();
-    let mut folder = walk(root, device, &mut linked, progress)?;
+    let mut folder = walk(dir, device, &mut linked, progress)?;
     folder.name = root.display().to_string();
     Some(folder)
 }
 
-fn walk(dir: &Path, device: u64, linked: &mut HashSet<u64>, progress: &Progress) -> Option<Folder> {
-    let mut folder = Folder {
-        // `/` has no file name; `scan` names the top folder anyway.
-        name: dir.file_name().unwrap_or_default().to_string_lossy().into(),
-        ..Folder::default()
+/// `path` opened as a folder.
+fn open(path: &Path) -> Option<OwnedFd> {
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c` is a valid C string; a returned fd is ours.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
     };
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `fstat` of `dir` itself (`name` None), else `fstatat` of `name` in it, not following links.
+fn stat(dir: i32, name: Option<&CStr>) -> Option<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is an open fd, `name` a valid C string and `st` a writable stat.
+    let done = match name {
+        None => unsafe { libc::fstat(dir, &mut st) },
+        Some(name) => unsafe {
+            libc::fstatat(dir, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        },
+    };
+    (done == 0).then_some(st)
+}
+
+/// An open folder being listed; closed on drop.
+struct Listing(*mut libc::DIR);
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        // SAFETY: from fdopendir, closed only here.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+fn walk(
+    dir: OwnedFd,
+    device: u64,
+    linked: &mut HashSet<u64>,
+    progress: &Progress,
+) -> Option<Folder> {
+    let mut folder = Folder::default();
+    // The folder's own entries take space too.
+    if let Some(st) = stat(dir.as_raw_fd(), None) {
+        folder.size += st.st_blocks as u64 * 512;
+    }
+    // SAFETY: fdopendir takes over the fd; Listing closes it.
+    let listing = unsafe { libc::fdopendir(dir.into_raw_fd()) };
+    if listing.is_null() {
+        return Some(folder);
+    }
+    let listing = Listing(listing);
+    // SAFETY: an open DIR.
+    let fd = unsafe { libc::dirfd(listing.0) };
+    loop {
         // Per entry: a folder of a million files alone takes seconds.
         if progress.cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.dev() != device {
+        // SAFETY: an open DIR; the entry stays valid until the next readdir.
+        let entry = unsafe { libc::readdir(listing.0) };
+        if entry.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        if meta.is_dir() {
-            let sub = walk(&entry.path(), device, linked, progress)?;
+        let Some(st) = stat(fd, Some(name)) else {
+            continue;
+        };
+        if st.st_dev != device {
+            continue;
+        }
+        if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: `fd` is open and `name` a valid C string; a returned fd is ours.
+            let sub = unsafe { libc::openat(fd, name.as_ptr(), flags) };
+            if sub < 0 {
+                continue;
+            }
+            let sub = unsafe { OwnedFd::from_raw_fd(sub) };
+            // What was opened, not what was listed: it may have been swapped since.
+            if stat(sub.as_raw_fd(), None).is_none_or(|s| s.st_dev != device) {
+                continue;
+            }
+            let mut sub = walk(sub, device, linked, progress)?;
             folder.size += sub.size;
             if sub.size >= KEPT {
+                sub.name = String::from_utf8_lossy(name.to_bytes()).into();
                 folder.folders.push(sub);
             }
-        } else if meta.nlink() < 2 || linked.insert(meta.ino()) {
-            let size = meta.blocks() * 512;
+        } else if st.st_nlink < 2 || linked.insert(st.st_ino) {
+            let size = st.st_blocks as u64 * 512;
             folder.size += size;
             progress.files.fetch_add(1, Ordering::Relaxed);
             progress.bytes.fetch_add(size, Ordering::Relaxed);
         }
-    }
-    // The folder's own entries take space too.
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        folder.size += meta.blocks() * 512;
     }
     folder.folders.sort_by_key(|f| std::cmp::Reverse(f.size));
     folder.folders.shrink_to_fit();
@@ -209,11 +298,12 @@ mod tests {
     fn scan_stays_on_its_filesystem() {
         let root = Path::new("/");
         let progress = Progress::default();
-        let device = fs::metadata(root).unwrap().dev();
-        assert_ne!(fs::metadata("/proc").unwrap().dev(), device);
+        let device = stat(open(root).unwrap().as_raw_fd(), None).unwrap().st_dev;
+        let proc_dir = open(Path::new("/proc/self")).unwrap();
+        assert_ne!(stat(proc_dir.as_raw_fd(), None).unwrap().st_dev, device);
         // Only the top level: walking all of `/` would take seconds.
         let mut linked = HashSet::new();
-        let proc_dir = walk(Path::new("/proc/self"), device, &mut linked, &progress).unwrap();
+        let proc_dir = walk(proc_dir, device, &mut linked, &progress).unwrap();
         assert_eq!(
             proc_dir.size, 0,
             "nothing in /proc/self is on /'s filesystem"
