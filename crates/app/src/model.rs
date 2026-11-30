@@ -63,7 +63,8 @@ pub struct Snapshot {
     pub nvidia_percent: Option<f32>,
     /// The Intel or AMD GPU, when there is one (`linux/drm.rs`).
     pub igpu: Option<Igpu>,
-    /// Used and total VRAM of the NVIDIA GPU, if it is awake.
+    /// Used and total VRAM of the NVIDIA GPU, if it is awake; without one, of the Intel or AMD
+    /// card when it has at least 1 GB of its own (`Igpu::vram`).
     pub vram: Option<(u64, u64)>,
     /// The NVIDIA GPU sleeps: no VRAM figures, as reading them would wake it.
     pub gpu_asleep: bool,
@@ -91,9 +92,12 @@ pub struct Igpu {
     pub percent: f32,
     /// `percent` covers every process, the unreadable ones too.
     pub whole_device: bool,
-    /// The apps' memory in the card's own memory; none on an integrated GPU, which keeps it
-    /// all in RAM.
+    /// The apps' memory in the card's own memory. On Linux none on an integrated GPU, which
+    /// keeps it all in RAM; on Windows an integrated one's carve-out of RAM counts.
     pub dedicated: u64,
+    /// `Snapshot::vram` is this card's: its memory shows in the VRAM bar, not a bar of its own,
+    /// and the apps' VRAM is their part of its own memory.
+    pub vram: bool,
 }
 
 pub struct App {
@@ -1557,8 +1561,8 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
     }
 }
 
-/// VRAM by app from NVML's per-process figures, the rest of the used VRAM as "Driver and other".
-/// Empty while the GPU sleeps or its driver doesn't answer.
+/// VRAM by app from NVML's per-process figures (on Windows, the GPU counters'), the rest of the
+/// used VRAM as "Driver and other". Empty while the GPU sleeps or its driver doesn't answer.
 fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     let Some((used, total)) = s.vram else {
         if s.nvidia_unavailable {
@@ -1569,12 +1573,17 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
             .gpu_asleep
             .then(|| bar("NVIDIA GPU", "GPU asleep".into(), Vec::new(), ""));
     };
+    let igpu = s.igpu.as_ref().filter(|g| g.vram);
     let vram = |app: &App| app.vram.unwrap_or(0);
     let mut segments: Vec<Segment> = named
         .iter()
         .map(|app| {
-            let notes: Vec<String> = app
-                .gpu_percent
+            let busy = if igpu.is_some() {
+                app.igpu_percent
+            } else {
+                app.gpu_percent
+            };
+            let notes: Vec<String> = busy
                 .map(|p| format!("GPU {}", percent(p)))
                 .into_iter()
                 .collect();
@@ -1606,7 +1615,7 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     ));
     stack(&mut segments);
     Some(bar(
-        "NVIDIA GPU",
+        &igpu.map_or("NVIDIA GPU".into(), |g| format!("{} GPU", g.vendor)),
         format!("{} used of {} dedicated memory", bytes(used), bytes(total)),
         segments,
         "",
@@ -1615,9 +1624,10 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
 
 /// The Intel or AMD GPU's memory by app, from its clients' fdinfo. An integrated GPU keeps it in
 /// RAM, a discrete one partly in its own memory; the bar has no free part: it shows what the apps
-/// read hold, and the total says how much of it is the card's own.
+/// read hold, and the total says how much of it is the card's own. None for a card whose memory
+/// is the VRAM bar.
 fn igpu_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
-    let igpu = s.igpu.as_ref()?;
+    let igpu = s.igpu.as_ref().filter(|g| !g.vram)?;
     let memory = |app: &App| app.igpu_memory.unwrap_or(0);
     let total: u64 = s.apps.iter().map(memory).sum();
     let mut segments: Vec<Segment> = named
@@ -2022,6 +2032,21 @@ mod tests {
             (gpu.value.as_str(), gpu.unit.as_str(), gpu.unit2.as_str()),
             ("14%", "Intel", "")
         );
+
+        // An AMD card with 1 GB or more of its own and no NVIDIA one (Windows): its memory is
+        // the VRAM bar, named after it, and has no bar of its own.
+        let mut amd = crate::sample::snapshot();
+        amd.nvidia_percent = None;
+        amd.vram = Some((2 << 30, 8 << 30));
+        let igpu = amd.igpu.as_mut().unwrap();
+        (igpu.vendor, igpu.vram) = ("AMD".into(), true);
+        let shown = View::default().update(amd);
+        assert!(shown.igpu_memory.is_none());
+        let bar = shown.vram.unwrap();
+        assert_eq!(bar.title, "AMD GPU");
+        assert_eq!(bar.total, "2.0 GB used of 8.0 GB dedicated memory");
+        let tiles: Vec<_> = shown.tiles.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(tiles, ["CPU", "GPU", "VRAM", "Disk"]);
     }
 
     fn names(bar: &Bar) -> Vec<String> {

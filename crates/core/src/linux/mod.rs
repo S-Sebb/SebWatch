@@ -228,6 +228,7 @@ impl IgpuReader {
             vendor: self.device.vendor,
             usage,
             unreadable,
+            vram: None,
         }
     }
 }

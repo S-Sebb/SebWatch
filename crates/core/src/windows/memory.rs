@@ -127,13 +127,10 @@ mod native {
 
     use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
     use windows_sys::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
-    use windows_sys::Win32::System::Performance::{
-        PDH_FMT_COUNTERVALUE, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
-        PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
-    };
     use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 
     use super::{PAGE_FILE_INFORMATION, System, page_files};
+    use crate::windows::pdh::{PDH_FMT_LARGE, Query};
 
     /// The page lists and pools no other call gives without administrator rights.
     const COUNTERS: [&str; 7] = [
@@ -146,67 +143,24 @@ mod native {
         r"\Memory\Pool Paged Resident Bytes",
     ];
 
-    /// A PDH query of [`COUNTERS`]. Building one takes up to a second, so it is built once.
-    pub struct Counters {
-        query: PDH_HQUERY,
-        counters: Vec<PDH_HCOUNTER>,
-    }
-
-    // SAFETY: PDH's handles may be used from any thread; `&mut self` keeps uses apart.
-    unsafe impl Send for Counters {}
+    /// A PDH query of [`COUNTERS`].
+    pub struct Counters(Query);
 
     impl Counters {
         pub fn new() -> io::Result<Self> {
-            let mut query = std::ptr::null_mut();
-            // SAFETY: a real-time query (no data source); the handle goes to `query`.
-            pdh(
-                unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) },
-                "open",
-            )?;
-            let mut this = Self {
-                query,
-                counters: Vec::new(),
-            };
-            for path in COUNTERS {
-                let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
-                let mut counter = std::ptr::null_mut();
-                // SAFETY: `wide` ends in NUL; the query is open.
-                let status =
-                    unsafe { PdhAddEnglishCounterW(this.query, wide.as_ptr(), 0, &mut counter) };
-                pdh(status, path)?;
-                this.counters.push(counter);
-            }
-            Ok(this)
-        }
-
-        /// The counters now, in [`COUNTERS`]' order.
-        fn read(&mut self) -> io::Result<Vec<u64>> {
-            // SAFETY: the query is open.
-            pdh(unsafe { PdhCollectQueryData(self.query) }, "collect")?;
-            self.counters
-                .iter()
-                .zip(COUNTERS)
-                .map(|(&counter, path)| {
-                    let mut value = PDH_FMT_COUNTERVALUE::default();
-                    // SAFETY: a counter of this query; `value` is written.
-                    let status = unsafe {
-                        PdhGetFormattedCounterValue(
-                            counter,
-                            PDH_FMT_LARGE,
-                            std::ptr::null_mut(),
-                            &mut value,
-                        )
-                    };
-                    pdh(status, path)?;
-                    // SAFETY: PDH_FMT_LARGE fills `largeValue`.
-                    Ok(unsafe { value.Anonymous.largeValue }.max(0) as u64)
-                })
-                .collect()
+            Query::new(&COUNTERS).map(Self)
         }
 
         /// The system-wide figures now, with `perf` read just before.
         pub fn system(&mut self, perf: &Performance) -> io::Result<System> {
-            let c = self.read()?;
+            self.0.collect()?;
+            let c = (0..COUNTERS.len())
+                .map(|i| {
+                    let value = self.0.value(i, PDH_FMT_LARGE)?;
+                    // SAFETY: PDH_FMT_LARGE fills `largeValue`.
+                    Ok(unsafe { value.Anonymous.largeValue }.max(0) as u64)
+                })
+                .collect::<io::Result<Vec<u64>>>()?;
             Ok(System {
                 total: perf.total,
                 available: perf.available,
@@ -216,20 +170,6 @@ mod native {
                 nonpaged_pool: c[5],
                 paged_pool: c[6],
             })
-        }
-    }
-
-    impl Drop for Counters {
-        fn drop(&mut self) {
-            // SAFETY: opened in `new`, closed once.
-            unsafe { PdhCloseQuery(self.query) };
-        }
-    }
-
-    fn pdh(status: u32, what: &str) -> io::Result<()> {
-        match status {
-            0 => Ok(()),
-            _ => Err(io::Error::other(format!("PDH {what}: {status:#x}"))),
         }
     }
 

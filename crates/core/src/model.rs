@@ -354,6 +354,9 @@ pub struct Igpu {
     pub usage: IgpuUsage,
     /// Groups with processes whose GPU use couldn't be read.
     pub unreadable: BTreeSet<GroupKey>,
+    /// Its own memory in use and its size in bytes, for a card with at least 1 GB of it: the
+    /// VRAM bar, where there is no NVIDIA GPU. None on Linux, which doesn't read them.
+    pub vram: Option<(u64, u64)>,
 }
 
 #[cfg(test)]

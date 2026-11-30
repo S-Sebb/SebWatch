@@ -248,6 +248,10 @@ minimised; CPU from `/proc/<pid>/stat`, PSS from `/proc/<pid>/smaps_rollup`.
   costs 4.3 ms of CPU per refresh averaged over 30 refreshes (0.2 %): a full search of every
   process's fds is 27 ms, so `drm::Scanner` keeps each process's DRM fds and searches all only
   every 30 s. The rest of the difference is the window drawing the extra column and graph line.
+- GPUs on Windows (#118), measured 2026-11-30 on YukaROG (Windows 11, RTX 2060 and Intel UHD,
+  534 GPU engine instances) with the `windows_gpu` example, without a window: the first reading
+  (DXGI's card list and building the PDH query) takes 126 ms; each later one 8.6 ms wall and
+  about 5 ms CPU (mean of 30), and the query keeps 1.8 MB. NVML isn't loaded on Windows.
 - **Start time** to the first frame, measured 2026-11-16 (#12) on the same laptop from exec
   to Slint's first drawn frame: warm about **200 to 450 ms**; cold, with the app's files dropped
   from the page cache, about 20 ms more; under memory pressure (`stress-ng --vm` taking all but
