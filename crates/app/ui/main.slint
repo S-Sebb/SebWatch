@@ -1110,9 +1110,10 @@ component MenuButton {
         background: Theme.fg;
     }
     // An update is out.
+    // Inside SebChat's button frame.
     if root.has-update: Rectangle {
-        x: root.width - self.width - 2px;
-        y: 2px;
+        x: root.width - self.width - (Theme.picnic ? 5px : 2px);
+        y: Theme.picnic ? 5px : 2px;
         width: Theme.picnic ? 7px : 8px;
         height: self.width;
         border-radius: Theme.picnic ? 0 : self.width / 2;
