@@ -8,13 +8,14 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use sebwatch_core::memory::{CGROUP_ROOT, PROC_ROOT};
+use sebwatch_core::linux::{CGROUP_ROOT, PROC_ROOT};
+use sebwatch_core::model::GroupKey;
 
 /// What a row stands for, as far as ending it goes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Endable {
     /// An app or one of its groups: cgroups relative to the cgroup root.
-    Groups(Vec<PathBuf>),
+    Groups(Vec<GroupKey>),
     Process(u32),
     /// Nothing to end, and why.
     Nothing(String),
@@ -71,7 +72,7 @@ impl System {
             Endable::Groups(groups) => {
                 let mut targets = Vec::new();
                 let mut others = None;
-                for group in groups {
+                for group in groups.iter().map(|g| Path::new(g.as_os_str())) {
                     if group.ends_with(format!("{}/init.scope", self.manager())) {
                         return Err(
                             "Nothing to end: this is the systemd that runs your session.".into(),
@@ -80,7 +81,7 @@ impl System {
                     if let Some(name) = self.unit(group) {
                         targets.push(Target::Unit {
                             name,
-                            cgroup: group.clone(),
+                            cgroup: group.into(),
                         });
                         continue;
                     }
@@ -100,7 +101,9 @@ impl System {
                 }
                 Ok(Plan {
                     targets,
-                    desktop: groups.iter().any(|g| self.desktop(g)),
+                    desktop: groups
+                        .iter()
+                        .any(|g| self.desktop(Path::new(g.as_os_str()))),
                 })
             }
         }
@@ -247,7 +250,7 @@ mod tests {
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
 
-    use super::{Endable, Plan, System, Target};
+    use super::{Endable, GroupKey, Plan, System, Target};
 
     /// A fake cgroup tree and /proc in a folder of its own: groups with their processes, every
     /// file owned by the user running the test, while SebWatch runs as `uid`.
@@ -280,6 +283,23 @@ mod tests {
     /// The test's own uid, which owns the fake /proc.
     fn me() -> u32 {
         System::new().uid
+    }
+
+    #[test]
+    fn groups_whose_names_show_alike_end_apart() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let shown = "other.slice/app-\u{fffd}.scope";
+        let system = system("alike", me(), &[(shown, &[31])]);
+        let raw = OsStr::from_bytes(b"other.slice/app-\xff.scope");
+        let dir = system.cgroup_root.join(raw);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.procs"), "30\n").unwrap();
+        std::fs::create_dir_all(system.proc_root.join("30")).unwrap();
+        let targets = |key: GroupKey| system.plan(&Endable::Groups(vec![key])).unwrap().targets;
+        assert_eq!(targets(GroupKey::new(raw)), [Target::Process(30)]);
+        assert_eq!(targets(shown.into()), [Target::Process(31)]);
+        clean(system);
     }
 
     const APP: &str =
@@ -440,7 +460,9 @@ mod tests {
             &format!("sebwatch-test-end-{tag}"),
             "sleep 600 & sleep 600 & wait",
         );
-        let plan = system.plan(&Endable::Groups(vec![group])).unwrap();
+        let plan = system
+            .plan(&Endable::Groups(vec![GroupKey::new(group)]))
+            .unwrap();
         assert!(
             matches!(plan.targets[..], [Target::Unit { .. }]),
             "{plan:?}"
@@ -454,7 +476,9 @@ mod tests {
             &format!("sebwatch-test-kill-{tag}"),
             "trap '' TERM; sleep 600 & wait",
         );
-        let plan = system.plan(&Endable::Groups(vec![group])).unwrap();
+        let plan = system
+            .plan(&Endable::Groups(vec![GroupKey::new(group)]))
+            .unwrap();
         system.kill(&plan).unwrap();
         assert!(gone(child, &system, &plan), "the scope survived Kill");
 

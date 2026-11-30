@@ -15,6 +15,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::model::{GroupKey, IgpuAppUsage, IgpuUsage};
+
 /// The GPU read here: an Intel or AMD display controller the kernel lists under `/sys/class/drm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -182,8 +184,8 @@ fn fusion(info: &[u8; DEVICE_INFO]) -> bool {
 /// One DRM client at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Client {
-    /// The holding process's cgroup, relative to the cgroup root.
-    group: PathBuf,
+    /// The holding process's cgroup.
+    group: GroupKey,
     /// Busy ns and the number of engines of that class (`drm-engine-capacity-<name>`, default 1).
     engines: BTreeMap<String, (u64, u64)>,
     memory: u64,
@@ -197,7 +199,7 @@ pub struct Sample {
     clients: BTreeMap<u64, Client>,
     /// Groups holding one of the user's processes whose fds can't be read: a process with extra
     /// privileges is closed even to its own user (KWin, which has `CAP_SYS_NICE`).
-    pub unreadable: BTreeSet<PathBuf>,
+    pub unreadable: BTreeSet<GroupKey>,
     whole: Option<Whole>,
 }
 
@@ -299,12 +301,7 @@ impl Scanner {
         let mut seen = HashMap::new();
         for pid in pids {
             let dir = proc_root.join(pid.to_string());
-            let group = || {
-                let text = fs::read_to_string(dir.join("cgroup")).ok()?;
-                Some(PathBuf::from(
-                    text.lines().find_map(|l| l.strip_prefix("0::/"))?,
-                ))
-            };
+            let group = || super::cgroup_of(&dir);
             let fds = match self.drm_fds.remove(&pid) {
                 Some(fds) => fds,
                 None => match drm_fds(&dir) {
@@ -355,35 +352,12 @@ fn drm_fds(dir: &Path) -> io::Result<Vec<OsString>> {
         .collect())
 }
 
-/// The device's use over `elapsed` between two samples.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Usage {
-    /// The whole GPU's busy %: 100 % less its idle share where the driver reports one (i915's
-    /// RC6 residency), else the driver's busy % (amdgpu), else the busiest engine summed over
-    /// every client read, which leaves out the processes that can't be read.
-    pub busy_percent: f64,
-    /// `busy_percent` comes from the driver and covers every process, KWin's included.
-    pub whole_device: bool,
-    /// Keyed by cgroup path relative to the cgroup root, like `cpu_io`.
-    pub apps: BTreeMap<PathBuf, AppUsage>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct AppUsage {
-    /// The busiest engine's busy %, summed over the group's clients.
-    pub busy_percent: f64,
-    /// The clients' memory in bytes now. Integrated GPUs keep it all in RAM.
-    pub memory_bytes: u64,
-    /// The part of `memory_bytes` in a discrete card's own memory.
-    pub dedicated_bytes: u64,
-}
-
 /// Busy shares between `prev` and `cur`. A client new since `prev` shows no busy time this
 /// round; one that went away is dropped.
-pub fn usage(prev: &Sample, cur: &Sample, elapsed: Duration) -> Usage {
+pub fn usage(prev: &Sample, cur: &Sample, elapsed: Duration) -> IgpuUsage {
     let ns = elapsed.as_nanos() as f64;
     // Busy share per engine, per group and for the whole device.
-    let mut groups = BTreeMap::<&Path, (BTreeMap<&str, f64>, u64, u64)>::new();
+    let mut groups = BTreeMap::<&GroupKey, (BTreeMap<&str, f64>, u64, u64)>::new();
     let mut device = BTreeMap::<&str, f64>::new();
     for (id, client) in &cur.clients {
         let (busy, memory, dedicated) = groups.entry(&client.group).or_default();
@@ -417,18 +391,18 @@ pub fn usage(prev: &Sample, cur: &Sample, elapsed: Duration) -> Usage {
         (_, Some(Whole::BusyPercent(p))) => p.min(100) as f64,
         (_, None) => busiest(&device),
     };
-    Usage {
+    IgpuUsage {
         busy_percent,
         whole_device: cur.whole.is_some(),
         apps: groups
             .into_iter()
             .map(|(group, (busy, memory_bytes, dedicated_bytes))| {
-                let usage = AppUsage {
+                let usage = IgpuAppUsage {
                     busy_percent: busiest(&busy),
                     memory_bytes,
                     dedicated_bytes,
                 };
-                (group.to_path_buf(), usage)
+                (group.clone(), usage)
             })
             .collect(),
     }
@@ -559,7 +533,7 @@ mod tests {
         game_fds(0, 0);
         let first = fx.sample();
         assert_eq!(first.clients.len(), 3);
-        assert_eq!(first.clients[&20].group, PathBuf::from(game));
+        assert_eq!(first.clients[&20].group, GroupKey::from(game));
 
         // Over 2 s: the shell renders 0.2 s, the game 0.6 s, and its child decodes 1.6 s
         // on one of two video engines' worth (2 × 2 s).
@@ -567,18 +541,18 @@ mod tests {
         game_fds(600_000_000, 1_600_000_000);
         let second = fx.sample();
         let u = usage(&first, &second, Duration::from_secs(2));
-        let percent = |g: &str| u.apps[Path::new(g)].busy_percent;
+        let percent = |g: &str| u.apps[&GroupKey::from(g)].busy_percent;
         assert!((percent(shell) - 10.0).abs() < 1e-9);
         // Render 30 %, video 40 %: the busiest engine.
         assert!((percent(game) - 40.0).abs() < 1e-9);
-        assert_eq!(u.apps[Path::new(game)].memory_bytes, 2 * 1024 * 1024);
+        assert_eq!(u.apps[&GroupKey::from(game)].memory_bytes, 2 * 1024 * 1024);
         // The device: render 10 + 30 = 40 %, video 40 %.
         assert!((u.busy_percent - 40.0).abs() < 1e-9);
 
         // On the first sample a client has no busy time yet, but its app is listed.
         let fresh = usage(&Sample::default(), &second, Duration::from_secs(2));
         assert_eq!(fresh.busy_percent, 0.0);
-        assert_eq!(fresh.apps[Path::new(game)].busy_percent, 0.0);
+        assert_eq!(fresh.apps[&GroupKey::from(game)].busy_percent, 0.0);
     }
 
     #[test]

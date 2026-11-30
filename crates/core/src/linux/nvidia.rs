@@ -7,37 +7,13 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libloading::Library;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Nvidia {
-    /// Runtime-suspended; NVML was not loaded so it stays asleep.
-    Asleep,
-    Awake(Gpu),
-    /// Awake, its driver installed, but NVML failed to start or to read it.
-    NotAnswering,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Gpu {
-    pub vram_used_bytes: u64,
-    pub vram_total_bytes: u64,
-    /// Device busy %, None where the driver doesn't report it.
-    pub utilization_percent: Option<u32>,
-    /// Keyed by cgroup path relative to the cgroup root, like `cpu_io`.
-    pub apps: BTreeMap<PathBuf, AppUsage>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct AppUsage {
-    pub vram_bytes: u64,
-    /// Summed over the group's processes, each averaged over the sampling window.
-    pub sm_percent: f64,
-}
+use crate::model::{GroupKey, Nvidia, NvidiaGpu, NvidiaUsage};
 
 /// What one process uses, as NVML reports it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -59,8 +35,8 @@ pub fn read(window: Duration) -> Option<Nvidia> {
     let Some((gpu, procs)) = Nvml::open(lib).and_then(|nvml| nvml.read(&bus_id, window)) else {
         return Some(Nvidia::NotAnswering);
     };
-    Some(Nvidia::Awake(Gpu {
-        apps: per_app(Path::new("/proc"), &procs),
+    Some(Nvidia::Awake(NvidiaGpu {
+        apps: per_app(Path::new(super::PROC_ROOT), &procs),
         ..gpu
     }))
 }
@@ -84,13 +60,10 @@ fn find_gpu(pci_root: &Path) -> Option<(String, bool)> {
 }
 
 /// Sums the processes' use per cgroup. Processes that exited since NVML listed them are skipped.
-fn per_app(proc_root: &Path, procs: &BTreeMap<u32, ProcUsage>) -> BTreeMap<PathBuf, AppUsage> {
-    let mut apps = BTreeMap::<PathBuf, AppUsage>::new();
+fn per_app(proc_root: &Path, procs: &BTreeMap<u32, ProcUsage>) -> BTreeMap<GroupKey, NvidiaUsage> {
+    let mut apps = BTreeMap::<GroupKey, NvidiaUsage>::new();
     for (pid, usage) in procs {
-        let Some(group) = fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup"))
-            .ok()
-            .and_then(|s| parse_cgroup(&s))
-        else {
+        let Some(group) = super::cgroup_of(&proc_root.join(pid.to_string())) else {
             continue;
         };
         let app = apps.entry(group).or_default();
@@ -98,14 +71,6 @@ fn per_app(proc_root: &Path, procs: &BTreeMap<u32, ProcUsage>) -> BTreeMap<PathB
         app.sm_percent += usage.sm_percent;
     }
     apps
-}
-
-/// The cgroup v2 path from `/proc/<pid>/cgroup` (`0::/user.slice/x.scope`), relative to the root.
-fn parse_cgroup(content: &str) -> Option<PathBuf> {
-    content
-        .lines()
-        .find_map(|line| line.strip_prefix("0::/"))
-        .map(PathBuf::from)
 }
 
 // NVML ABI, from nvml.h.
@@ -175,7 +140,11 @@ impl Nvml {
         unsafe { self.0.get::<T>(name) }.ok().map(|s| *s)
     }
 
-    fn read(&self, bus_id: &str, window: Duration) -> Option<(Gpu, BTreeMap<u32, ProcUsage>)> {
+    fn read(
+        &self,
+        bus_id: &str,
+        window: Duration,
+    ) -> Option<(NvidiaGpu, BTreeMap<u32, ProcUsage>)> {
         unsafe {
             let by_bus: unsafe extern "C" fn(*const c_char, *mut Device) -> Ret =
                 self.sym(b"nvmlDeviceGetHandleByPciBusId_v2\0")?;
@@ -235,7 +204,7 @@ impl Nvml {
                 procs.entry(pid).or_default().sm_percent = f64::from(sum) / f64::from(count);
             }
 
-            let gpu = Gpu {
+            let gpu = NvidiaGpu {
                 vram_used_bytes: mem.used,
                 vram_total_bytes: mem.total,
                 utilization_percent,
@@ -273,6 +242,8 @@ fn fetch<T: Default + Clone>(mut call: impl FnMut(*mut c_uint, *mut T) -> Ret) -
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     struct Fixture(PathBuf);
@@ -366,15 +337,15 @@ mod tests {
             apps,
             BTreeMap::from([
                 (
-                    PathBuf::from("user.slice/app-firefox-1.scope"),
-                    AppUsage {
+                    GroupKey::from("user.slice/app-firefox-1.scope"),
+                    NvidiaUsage {
                         vram_bytes: 200,
                         sm_percent: 0.0
                     }
                 ),
                 (
-                    PathBuf::from(game),
-                    AppUsage {
+                    GroupKey::from(game),
+                    NvidiaUsage {
                         vram_bytes: 1500,
                         sm_percent: 45.5
                     }

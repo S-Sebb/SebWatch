@@ -21,7 +21,8 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
-use sebwatch_core::net::{Counters, PACKAGED};
+use sebwatch_core::linux::net::PACKAGED;
+use sebwatch_core::net::Counters;
 
 const IDLE: Duration = Duration::from_secs(60);
 const SERVICE: &str = include_str!("../../../packaging/sebwatch-net.service");

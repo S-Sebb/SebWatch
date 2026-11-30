@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
-use sebwatch_core::memory::{CGROUP_ROOT, PROC_ROOT};
-use sebwatch_core::memory::{pressure, read};
+use sebwatch_core::linux::memory::{pressure, read};
+use sebwatch_core::linux::{CGROUP_ROOT, PROC_ROOT};
 
 fn main() -> std::io::Result<()> {
     let m = read(Path::new(CGROUP_ROOT), Path::new(PROC_ROOT))?;

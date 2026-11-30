@@ -17,6 +17,7 @@ use slint::{ModelRc, SharedString, VecModel};
 use crate::model::bytes;
 use crate::{DiskArc, DiskRow, DiskView, Drive, SegmentKind};
 use sebwatch_core::disk::{Folder, Mount, Progress};
+use sebwatch_core::host::{Host, Native};
 
 /// Rings around the centre.
 const RINGS: usize = 3;
@@ -231,7 +232,7 @@ pub fn run(job: &Job) -> Ended {
             Err(error) => Ended::Failed(format!("Can't find SebWatch to scan as admin: {error}.")),
         }
     } else {
-        match sebwatch_core::disk::scan(drive, progress) {
+        match Native::scan(drive, progress) {
             Some((tree, space)) => Ended::Done(scanned(tree, space, false)),
             // Cancelled, or the mount point is no longer a folder.
             None if progress.cancel.load(Ordering::Relaxed) => Ended::Cancelled,
@@ -350,7 +351,7 @@ pub fn serve(drive: &Path, out: &mut impl std::io::Write) -> bool {
     let scanner = std::thread::Builder::new().stack_size(64 << 20).spawn({
         let (drive, progress) = (drive.to_path_buf(), progress.clone());
         move || {
-            let tree = sebwatch_core::disk::scan(&drive, &progress);
+            let tree = Native::scan(&drive, &progress);
             let _ = done.send(());
             tree
         }

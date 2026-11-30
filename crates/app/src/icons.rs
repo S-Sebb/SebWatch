@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use sebwatch_core::naming::SERVICE_ICON;
+use sebwatch_core::model::SERVICE_ICON;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
 /// The row's icon size in logical pixels (`main.slint`).

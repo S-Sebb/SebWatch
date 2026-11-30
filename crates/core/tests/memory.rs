@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use sebwatch_core::memory::{CLOSED_APPS, Zswap, pressure, read, zswap};
+use sebwatch_core::linux::memory::{pressure, read, zswap};
+use sebwatch_core::model::{CLOSED_APPS, GroupKey, Zswap};
 
 #[test]
 fn fixture_sums_exactly_to_mem_total() {
@@ -27,13 +28,13 @@ fn fixture_sums_exactly_to_mem_total() {
             (CLOSED_APPS, 400, 3_800, 0),
         ]
     );
-    assert!(m.apps[4].cgroups.is_empty());
+    assert!(m.apps[4].groups.is_empty());
     // The closed-apps entry keeps its groups, which sum to it; other apps keep none.
     let exited: Vec<_> = m.apps[4]
         .exited
         .iter()
         .map(|e| {
-            let g = e.group.to_str().unwrap();
+            let g = e.group.as_os_str().to_str().unwrap();
             (g, [e.ram, e.shmem, e.kernel, e.zswap, e.file_cache, e.swap])
         })
         .collect();
@@ -53,12 +54,12 @@ fn fixture_sums_exactly_to_mem_total() {
         ]
     );
     assert!(m.apps[..4].iter().all(|a| a.exited.is_empty()));
-    assert_eq!(m.apps[2].cgroups.len(), 2);
+    assert_eq!(m.apps[2].groups.len(), 2);
     // The emulator's processes sit in a child without the memory controller: charged to the
     // service, listed under the child (the key CPU and disk use).
     assert_eq!(
-        m.apps[0].cgroups,
-        [Path::new(
+        m.apps[0].groups,
+        [GroupKey::from(
             "user.slice/app.slice/emulator-guide35.service/qemu"
         )]
     );
@@ -116,7 +117,7 @@ fn reclaimable_slab_is_capped_per_group_and_the_rest_is_file_cache_too() {
 
 #[test]
 fn splits_by_app_needs_the_memory_controller_and_a_user_session() {
-    use sebwatch_core::memory::splits_by_app;
+    use sebwatch_core::linux::memory::splits_by_app;
     let root = std::env::temp_dir().join(format!("sebwatch-split-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let session = root.join("user.slice/user-1000.slice/user@1000.service/app.slice");
@@ -139,7 +140,7 @@ fn splits_by_app_needs_the_memory_controller_and_a_user_session() {
 
 #[test]
 fn totals_come_from_meminfo_and_errors_name_the_file() {
-    use sebwatch_core::memory::totals;
+    use sebwatch_core::linux::memory::totals;
     let dir = std::env::temp_dir().join(format!("sebwatch-totals-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(

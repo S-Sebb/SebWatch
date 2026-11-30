@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
+use sebwatch_core::host::{Host, Native};
 use slint::{ComponentHandle, Model, ModelRc, RenderingState, VecModel, Weak};
 
 slint::include_modules!();
@@ -59,7 +60,7 @@ struct Ending {
 }
 
 struct Ended {
-    key: String,
+    key: model::RowId,
     plan: ending::Plan,
     at: Instant,
     killed: bool,
@@ -68,9 +69,9 @@ struct Ended {
 /// End and Kill for the selected row, and End's news while it stays selected.
 fn offer(window: &MainWindow, selected: Option<model::Selected>) {
     let plan = ENDING.with_borrow(|e| selected.as_ref().map(|s| e.system.plan(&s.endable)));
-    let (key, name, full) = selected
-        .as_ref()
-        .map_or(("", "", ""), |s| (&*s.key, &*s.name, &*s.full));
+    let (key, name, full) = selected.as_ref().map_or((String::new(), "", ""), |s| {
+        (s.key.text(), &*s.name, &*s.full)
+    });
     window.set_end_name(name.into());
     window.set_end_full(full.into());
     window.set_can_end(matches!(plan, Some(Ok(_))));
@@ -80,7 +81,7 @@ fn offer(window: &MainWindow, selected: Option<model::Selected>) {
         _ => "".into(),
     });
     // The news is about one row: it goes when the selection moves on.
-    if window.get_strip_key() != key {
+    if window.get_strip_key() != key.as_str() {
         window.set_strip("".into());
     }
 }
@@ -98,7 +99,7 @@ fn end(window: &MainWindow, kill: bool) {
         }
         .map(|()| plan)
     });
-    window.set_strip_key(selected.key.as_str().into());
+    window.set_strip_key(selected.key.text().into());
     match done {
         Ok(plan) => {
             window.set_strip("".into());
@@ -161,7 +162,7 @@ fn watch(window: &MainWindow) {
     if !gone || window.get_paused() {
         VIEW.with_borrow_mut(|view| view.note(&key, note));
     }
-    if window.get_strip_key() == key.as_str() {
+    if window.get_strip_key() == key.text().as_str() {
         window.set_strip(match gone {
             true => "".into(),
             false => format!("Still running {} s after End.", END_GRACE.as_secs()).into(),
@@ -568,7 +569,7 @@ fn read_loop(
                     present(&window, snapshot);
                     // The drives' space, and "scanned N min ago", while the Disk page shows.
                     if window.get_page() == 2 {
-                        DISK.with_borrow_mut(|d| d.set_drives(sebwatch_core::disk::mounts()));
+                        DISK.with_borrow_mut(|d| d.set_drives(Native::mounts()));
                         show_disk(&window);
                     }
                     // A frame even when nothing changed, so the next reading isn't skipped.
@@ -704,7 +705,7 @@ fn main() -> Result<(), slint::PlatformError> {
         },
     );
 
-    let drives = sebwatch_core::disk::mounts();
+    let drives = Native::mounts();
     DISK.with_borrow_mut(|d| {
         for drive in &drives {
             if let Some(scan) = disk::Scan::load(drive) {

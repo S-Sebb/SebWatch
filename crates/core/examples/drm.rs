@@ -5,8 +5,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use sebwatch_core::drm::{Scanner, find_device, usage};
-use sebwatch_core::memory::PROC_ROOT;
+use sebwatch_core::linux::PROC_ROOT;
+use sebwatch_core::linux::drm::{Scanner, find_device, usage};
 
 fn main() {
     let Some(device) = find_device(Path::new("/sys/class/drm")) else {
@@ -43,7 +43,7 @@ fn main() {
             "{:5.1}% {:>8} KiB {}{mark}",
             app.busy_percent,
             app.memory_bytes / 1024,
-            group.display()
+            group.as_os_str().display()
         );
     }
     for group in second
@@ -51,6 +51,6 @@ fn main() {
         .iter()
         .filter(|g| !u.apps.contains_key(*g))
     {
-        println!("  n/a              {}", group.display());
+        println!("  n/a              {}", group.as_os_str().display());
     }
 }

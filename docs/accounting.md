@@ -10,7 +10,7 @@ On a systemd desktop every launched app runs in its own cgroup v2 group: a scope
 (`app-steam@autostart.service`, `emulator-guide35.service`). Child processes stay in their
 parent's group, so a build an agent starts is charged to that agent.
 
-- **Leaves**: walk `/sys/fs/cgroup` once (`crates/core/src/cgroup.rs`, shared by memory, CPU
+- **Leaves**: walk `/sys/fs/cgroup` once (`crates/core/src/linux/cgroup.rs`, shared by memory, CPU
   and disk) and keep every group whose `cgroup.procs` is non-empty, skipping the root (its
   counters are system-wide; its own processes are kernel threads). Memory is read from the
   nearest of these groups or their ancestors that has `memory.stat` (a child without the memory
@@ -23,7 +23,7 @@ parent's group, so a build an agent starts is charged to that agent.
   `memory.swap.current`) minus its memory children's, field by field, floored at 0 (parent and
   children are read moments apart). That share goes to the running app whose groups are the
   only ones in the nearest enclosing group that has any (a Steam slice with an exited helper
-  scope: Steam), otherwise to one entry, **Left by closed apps** (`memory::CLOSED_APPS`), with
+  scope: Steam), otherwise to one entry, **Left by closed apps** (`model::CLOSED_APPS`), with
   no groups of processes; its `exited` lists each group it holds with that group's own share
   (they sum to the entry), and of each share's RAM in use its `shmem`, its unreclaimable
   kernel memory and its `zswap`. A group without processes holds no `anon` of its own, but a
@@ -36,7 +36,7 @@ parent's group, so a build an agent starts is charged to that agent.
   `flatpak-` and `dbus-:<bus>-` prefixes and the random tail (a number or a hex id of 8+
   digits), and unescape `\x2d`. Generated names that say nothing (`appimagekit_<hash>`)
   fall back to the most common process name in the group.
-- **Display name and icon** (`crates/core/src/naming.rs`): a group whose main process is
+- **Display name and icon** (`crates/core/src/linux/naming.rs`): a group whose main process is
   `qemu-system*` is "Android emulator · <instance>" (its Description is a long shell command);
   else the matching `.desktop` file's `Name`/`Icon` (desktop id or Flatpak id, searched in the
   XDG data dirs and Flatpak exports), else the unit file's `Description=` (read from disk, also
@@ -68,7 +68,7 @@ total: RAM in use then has no kernel memory (it stays in Kernel, drivers and una
 
 ## Drill-down: processes inside an app
 
-Read only for expanded apps (`crates/core/src/processes.rs`), from each of the app's groups'
+Read only for expanded apps (`crates/core/src/linux/processes.rs`), from each of the app's groups'
 `cgroup.procs`. Per-process memory is PSS from `/proc/<pid>/smaps_rollup`, so shared pages are
 split rather than counted twice.
 
@@ -113,7 +113,7 @@ Apps plus Free, Zswap pool, system kernel caches and Kernel, drivers and unattri
 
 ## CPU and disk
 
-Two reads per leaf, one refresh interval apart (`crates/core/src/cpu_io.rs`); each rate is the
+Two reads per leaf, one refresh interval apart (`crates/core/src/linux/cpu_io.rs`); each rate is the
 counter's increase divided by the interval. Results are keyed by the group's path relative to
 the cgroup root, the same key the memory numbers use.
 
@@ -128,7 +128,7 @@ the cgroup root, the same key the memory numbers use.
   life, not the interval. A group that vanished is dropped. A counter that went down (a new
   group reusing the path) counts as zero.
 
-## Network (`crates/net`, `crates/core/src/net.rs`)
+## Network (`crates/net`, `crates/core/src/net.rs`, `crates/core/src/linux/net.rs`)
 
 Linux keeps no per-app or per-process network counters a user can read, so a small privileged
 helper, `sebwatch-net`, counts them with BPF programs attached to the root cgroup
@@ -184,7 +184,7 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
 
 ## GPU
 
-- **NVIDIA** (`crates/core/src/nvidia.rs`): first the dGPU's runtime PM status
+- **NVIDIA** (`crates/core/src/linux/nvidia.rs`): first the dGPU's runtime PM status
   (`/sys/bus/pci/devices/<addr>/power/runtime_status`); `suspended` shows "asleep" and NVML is
   not loaded, so the GPU stays asleep. Otherwise `libnvidia-ml.so.1` is loaded at runtime and
   NVML is initialised, read and shut down (an open session would keep the GPU awake). No NVIDIA
@@ -208,7 +208,7 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
 
   PIDs map to apps through `/proc/<pid>/cgroup` (`0::/<path>`), the same key as CPU and disk;
   each app's numbers are the sum over its processes.
-- **Intel / AMD** (`crates/core/src/drm.rs`): the GPU is the first card under `/sys/class/drm`
+- **Intel / AMD** (`crates/core/src/linux/drm.rs`): the GPU is the first card under `/sys/class/drm`
   whose driver is `i915` or `xe` ("Intel") or `amdgpu` ("AMD"), the boot display one first.
   Each open DRM file is a client listed in `/proc/<pid>/fdinfo/<fd>`; only clients whose
   `drm-pdev` is that GPU count.
@@ -262,7 +262,7 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
     processes, and every process every 15th refresh (30 s), so a running process that opens the
     GPU late shows within 30 s; a refresh otherwise takes about 3 ms.
 
-## Disk space by folder (`crates/core/src/disk.rs`, `crates/app/src/disk.rs`)
+## Disk space by folder (`crates/core/src/linux/disk.rs`, `crates/app/src/disk.rs`)
 
 The Disk page (#96).
 

@@ -2,7 +2,6 @@
 //! Filled from `live.rs` (sebwatch-core) in the app and from `sample.rs` in tests and screenshots.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -12,7 +11,11 @@ use crate::ending::Endable;
 use crate::history::{History, Measure};
 use crate::icons::Icons;
 use crate::{Bar, Row, RowKind, Segment, SegmentKind, SegmentPart, SwapInfo, TableKey, Tile};
-use sebwatch_core::memory::Zswap;
+use sebwatch_core::host::{Host, Native};
+use sebwatch_core::model::{GroupKey, Labels, Zswap};
+
+/// The names of the rows whose sources differ by platform.
+const LABELS: Labels = <Native as Host>::LABELS;
 
 /// Apps each bar names; the rest are its "Other apps".
 const NAMED: usize = 5;
@@ -47,7 +50,7 @@ pub struct Snapshot {
     pub cpu_used: Option<f32>,
     pub cpu_cores: u32,
     pub nvidia_percent: Option<f32>,
-    /// The Intel or AMD GPU, when there is one (`drm.rs`).
+    /// The Intel or AMD GPU, when there is one (`linux/drm.rs`).
     pub igpu: Option<Igpu>,
     /// Used and total VRAM of the NVIDIA GPU, if it is awake.
     pub vram: Option<(u64, u64)>,
@@ -73,7 +76,7 @@ pub struct Snapshot {
 pub struct Igpu {
     /// "Intel" or "AMD": the table's column and the GPU tile name it so.
     pub vendor: String,
-    /// The whole GPU's busy % (`drm::Usage::busy_percent`).
+    /// The whole GPU's busy % (`IgpuUsage::busy_percent`).
     pub percent: f32,
     /// `percent` covers every process, the unreadable ones too.
     pub whole_device: bool,
@@ -97,8 +100,8 @@ pub struct App {
     /// Its cgroups' names, e.g. "app-steam@autostart.service", and their processes: what a search
     /// finds it by besides its name.
     pub groups: Vec<String>,
-    /// The same groups as cgroups relative to the cgroup root, for End and Kill.
-    pub cgroups: Vec<PathBuf>,
+    /// The same groups' keys, for End and Kill.
+    pub group_keys: Vec<GroupKey>,
     pub pids: Vec<u32>,
     /// RAM in use, including its compressed share in zswap.
     pub ram: u64,
@@ -167,7 +170,8 @@ pub struct Exited {
 
 /// A row under an expanded app: one of its groups (when it has several), or a process.
 pub struct Part {
-    pub group: bool,
+    /// Some for one of the app's groups: its key, for End and Kill. None for a process.
+    pub group: Option<GroupKey>,
     pub name: String,
     /// The PID, for a process.
     pub detail: String,
@@ -328,7 +332,7 @@ pub struct View {
     tree: Vec<Node>,
     focus: Option<Focus>,
     /// Rows ended or killed: what became of them, until they leave the table.
-    notes: HashMap<String, Note>,
+    notes: HashMap<RowId, Note>,
 }
 
 /// What became of a row after End or Kill.
@@ -351,10 +355,59 @@ impl Note {
     }
 }
 
+/// What a row stands for. Each kind of row has an identity of its own, so an app's row is never
+/// taken for a group's or a process's, whatever their names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RowId {
+    App(String),
+    /// The "N more apps" fold.
+    More,
+    Closed,
+    /// One exited group under the closed apps, by name.
+    Exited(String),
+    Group {
+        app: String,
+        group: GroupKey,
+    },
+    Process {
+        app: String,
+        name: String,
+        pid: String,
+    },
+    /// An expanded app's memory no process accounts for.
+    Leftover(String),
+}
+
+impl RowId {
+    /// The row of a bar's section with this key (`Segment::key`).
+    fn of_section(key: &str) -> RowId {
+        match key {
+            MORE => RowId::More,
+            CLOSED => RowId::Closed,
+            app => RowId::App(app.into()),
+        }
+    }
+
+    /// As text, unique to the row: `Row::key`, and the strip's news is about the row with it.
+    pub fn text(&self) -> String {
+        format!("{self:?}")
+    }
+
+    /// Its key in `View::expanded`, for a row that opens.
+    pub fn expand_key(&self) -> Option<&str> {
+        match self {
+            RowId::App(key) => Some(key),
+            RowId::More => Some(MORE),
+            RowId::Closed => Some(CLOSED),
+            _ => None,
+        }
+    }
+}
+
 /// The selected row, for End and Kill.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Selected {
-    pub key: String,
+    pub key: RowId,
     /// As its row names it: "Android emulator · guide35", "netsimd".
     pub name: String,
     /// With the PID, for a process: "netsimd (4130291)".
@@ -364,11 +417,9 @@ pub struct Selected {
 
 /// A rendered row's place in the tree.
 struct Node {
-    key: String,
+    key: RowId,
     /// The row Left goes to: the app above a process, the fold above the apps in it.
-    parent: Option<String>,
-    /// An app, the "N more apps" fold or the closed apps.
-    expandable: bool,
+    parent: Option<RowId>,
     name: String,
     full: String,
     endable: Endable,
@@ -378,8 +429,8 @@ struct Node {
 /// refresh reorders the rows or a search narrows them; a row that went away hands it to its
 /// parent, or to the row now at its place.
 struct Focus {
-    key: String,
-    parent: Option<String>,
+    key: RowId,
+    parent: Option<RowId>,
     index: usize,
 }
 
@@ -413,7 +464,7 @@ pub struct Shown {
 const MORE: &str = "\u{0}more";
 /// The key of the closed apps' row.
 const CLOSED: &str = "\u{0}closed";
-use sebwatch_core::memory::CLOSED_APPS;
+const CLOSED_APPS: &str = LABELS.closed_apps;
 
 /// "1 app", "3 apps".
 fn apps(n: usize) -> String {
@@ -469,10 +520,10 @@ impl View {
 
     /// A click on the row's arrow: expands or folds it. True when it did.
     pub fn expand(&mut self, index: usize) -> bool {
-        let Some(node) = self.tree.get(index).filter(|n| n.expandable) else {
+        let Some(key) = self.tree.get(index).and_then(|n| n.key.expand_key()) else {
             return false;
         };
-        let key = node.key.clone();
+        let key = key.to_string();
         self.toggle(&key);
         true
     }
@@ -482,19 +533,20 @@ impl View {
     /// deselected instead. Other apps opens the fold. True when it opened the fold.
     pub fn reveal(&mut self, key: &str) -> bool {
         let app = key != MORE;
-        if app && self.focus.as_ref().is_some_and(|f| f.key == key) {
+        let id = RowId::of_section(key);
+        if app && self.focus.as_ref().is_some_and(|f| f.key == id) {
             self.focus = None;
             return false;
         }
-        if self.row(key).is_none() && self.searching().is_some() {
+        if self.row(&id).is_none() && self.searching().is_some() {
             self.search.clear();
             self.render();
         }
-        let opened = (!app || self.row(key).is_none()) && self.expanded.insert(MORE.into());
+        let opened = (!app || self.row(&id).is_none()) && self.expanded.insert(MORE.into());
         if opened {
             self.render();
         }
-        if let Some(i) = self.row(key).filter(|_| app) {
+        if let Some(i) = self.row(&id).filter(|_| app) {
             self.focus_on(i);
         }
         opened
@@ -503,12 +555,13 @@ impl View {
     /// The row a click on the section with this key brought into view, -1 for none: Other
     /// apps' fold, or the app's row while it is selected.
     pub fn revealed(&self, key: &str) -> i32 {
-        let shown = key == MORE || self.focus.as_ref().is_some_and(|f| f.key == key);
-        self.row(key).filter(|_| shown).map_or(-1, |i| i as i32)
+        let id = RowId::of_section(key);
+        let shown = key == MORE || self.focus.as_ref().is_some_and(|f| f.key == id);
+        self.row(&id).filter(|_| shown).map_or(-1, |i| i as i32)
     }
 
-    fn row(&self, key: &str) -> Option<usize> {
-        self.tree.iter().position(|n| n.key == key)
+    fn row(&self, id: &RowId) -> Option<usize> {
+        self.tree.iter().position(|n| n.key == *id)
     }
 
     pub fn deselect(&mut self) -> bool {
@@ -528,8 +581,8 @@ impl View {
     }
 
     /// Marks the row with what became of it after End or Kill.
-    pub fn note(&mut self, key: &str, note: Note) {
-        self.notes.insert(key.into(), note);
+    pub fn note(&mut self, key: &RowId, note: Note) {
+        self.notes.insert(key.clone(), note);
     }
 
     /// A key pressed in the table. True when it expanded or folded an app, which then needs a
@@ -544,15 +597,15 @@ impl View {
             return false;
         };
         let node = &self.tree[i];
-        let expanded = self.expanded.contains(&node.key);
+        let opens = node.key.expand_key().map(String::from);
+        let expanded = opens.as_ref().is_some_and(|k| self.expanded.contains(k));
         match key {
             TableKey::Up => self.focus_on(i.saturating_sub(1)),
             TableKey::Down => self.focus_on((i + 1).min(last)),
             TableKey::Home => self.focus_on(0),
             TableKey::End => self.focus_on(last),
-            TableKey::Right if node.expandable && !expanded => {
-                let key = node.key.clone();
-                self.toggle(&key);
+            TableKey::Right if opens.is_some() && !expanded => {
+                self.toggle(&opens.unwrap());
                 return true;
             }
             // On an open app, Right steps into its first row.
@@ -565,9 +618,8 @@ impl View {
                     self.focus_on(i + 1);
                 }
             }
-            TableKey::Left if node.expandable && expanded => {
-                let key = node.key.clone();
-                self.toggle(&key);
+            TableKey::Left if expanded => {
+                self.toggle(&opens.unwrap());
                 return true;
             }
             TableKey::Left => {
@@ -579,9 +631,8 @@ impl View {
                     self.focus_on(up);
                 }
             }
-            TableKey::Toggle if node.expandable => {
-                let key = node.key.clone();
-                self.toggle(&key);
+            TableKey::Toggle if opens.is_some() => {
+                self.toggle(&opens.unwrap());
                 return true;
             }
             TableKey::Toggle => {}
@@ -604,13 +655,13 @@ impl View {
         let Some(focus) = &self.focus else {
             return -1;
         };
-        let at = |key: &str| self.tree.iter().position(|n| n.key == key);
+        let at = |key: &RowId| self.tree.iter().position(|n| n.key == *key);
         if at(&focus.key).is_none() && self.notes.contains_key(&focus.key) {
             self.focus = None;
             return -1;
         }
         let index = at(&focus.key)
-            .or_else(|| focus.parent.as_deref().and_then(at))
+            .or_else(|| focus.parent.as_ref().and_then(at))
             .or_else(|| self.tree.len().checked_sub(1).map(|l| focus.index.min(l)));
         match index {
             Some(i) => {
@@ -624,22 +675,14 @@ impl View {
         }
     }
 
-    fn node(
-        &mut self,
-        key: &str,
-        parent: Option<&str>,
-        expandable: bool,
-        name: &str,
-        endable: Endable,
-    ) {
+    fn node(&mut self, key: RowId, parent: Option<RowId>, name: &str, endable: Endable) {
         let full = match &endable {
             Endable::Process(pid) => format!("{name} ({pid})"),
             _ => name.into(),
         };
         self.tree.push(Node {
-            key: key.into(),
-            parent: parent.map(String::from),
-            expandable,
+            key,
+            parent,
             name: name.into(),
             full,
             endable,
@@ -661,7 +704,7 @@ impl View {
         // A row that left the table has no more news.
         let tree = &self.tree;
         self.notes
-            .retain(|key, _| tree.iter().any(|n| &n.key == key));
+            .retain(|key, _| tree.iter().any(|n| n.key == *key));
         shown
     }
 
@@ -729,7 +772,7 @@ impl View {
             tiles: tiles(s, &self.history),
             rows: {
                 let rows = self.rows(s, &series);
-                let mut rows = self.noted(rows);
+                let mut rows = self.keyed(rows);
                 let mut taller = 0;
                 for row in &mut rows {
                     row.taller_before = taller;
@@ -765,10 +808,12 @@ impl View {
         }
     }
 
-    /// Rows with a note say it after their detail; an ended one is greyed.
-    fn noted(&self, mut rows: Vec<Row>) -> Vec<Row> {
-        for row in &mut rows {
-            if let Some(&note) = self.notes.get(row.key.as_str()) {
+    /// Each row takes its node's key (one node per row, in the same order). Rows with a note say
+    /// it after their detail; an ended one is greyed.
+    fn keyed(&self, mut rows: Vec<Row>) -> Vec<Row> {
+        for (row, node) in rows.iter_mut().zip(&self.tree) {
+            row.key = node.key.text().into();
+            if let Some(&note) = self.notes.get(&node.key) {
                 row.detail = match row.detail.as_str() {
                     "" => format!("· {}", note.text()),
                     detail => format!("{detail} · {}", note.text()),
@@ -818,17 +863,16 @@ impl View {
             let expanded = self.expanded.contains(MORE);
             rows.push(Row {
                 kind: RowKind::More,
-                key: MORE.into(),
                 name: format!("{} more apps", more.len()).into(),
                 expanded,
                 ram: bytes(more.iter().map(|a| a.ram).sum()).into(),
                 ..empty_row()
             });
             let why = Endable::Nothing("Nothing to end: pick one of its apps.".into());
-            self.node(MORE, None, true, &format!("{} more apps", more.len()), why);
+            self.node(RowId::More, None, &format!("{} more apps", more.len()), why);
             if expanded {
                 for app in more {
-                    self.app_rows(&mut rows, app, colour(app), Some(MORE));
+                    self.app_rows(&mut rows, app, colour(app), Some(RowId::More));
                 }
             }
         }
@@ -850,7 +894,6 @@ impl View {
         let expanded = self.expanded.contains(CLOSED);
         rows.push(Row {
             kind: RowKind::More,
-            key: CLOSED.into(),
             name: CLOSED_APPS.into(),
             detail: apps(closed.exited.len()).into(),
             expanded,
@@ -860,13 +903,12 @@ impl View {
             ..empty_row()
         });
         let why = || Endable::Nothing("Nothing to end: these apps have closed.".into());
-        self.node(CLOSED, None, true, CLOSED_APPS, why());
+        self.node(RowId::Closed, None, CLOSED_APPS, why());
         if expanded {
             for e in &closed.exited {
                 self.node(
-                    &format!("{CLOSED}\u{1}{}", e.name),
-                    Some(CLOSED),
-                    false,
+                    RowId::Exited(e.name.clone()),
+                    Some(RowId::Closed),
                     &e.name,
                     why(),
                 );
@@ -874,7 +916,6 @@ impl View {
             rows.extend(closed.exited.iter().map(|e| Row {
                 kind: RowKind::Process,
                 depth: 1,
-                key: format!("{CLOSED}\u{1}{}", e.name).into(),
                 name: e.name.as_str().into(),
                 detail: "exited".into(),
                 ram: bytes(e.ram).into(),
@@ -885,7 +926,7 @@ impl View {
         }
     }
 
-    fn app_rows(&mut self, rows: &mut Vec<Row>, app: &App, series: i32, parent: Option<&str>) {
+    fn app_rows(&mut self, rows: &mut Vec<Row>, app: &App, series: i32, parent: Option<RowId>) {
         let expanded = self.expanded.contains(&app.key);
         // A detail after "·" names this instance of the app, as in "Android emulator · guide35".
         let name = match app.detail.starts_with('·') {
@@ -893,16 +934,15 @@ impl View {
             false => app.name.clone(),
         };
         self.node(
-            &app.key,
+            RowId::App(app.key.clone()),
             parent,
-            true,
             &name,
-            Endable::Groups(app.cgroups.clone()),
+            Endable::Groups(app.group_keys.clone()),
         );
         rows.push(Row {
             kind: RowKind::App,
             depth: 0,
-            key: app.key.as_str().into(),
+            key: "".into(),
             name: app.name.as_str().into(),
             detail: app.detail.as_str().into(),
             about: "".into(),
@@ -946,42 +986,51 @@ impl View {
         if !expanded {
             return;
         }
-        let grouped = app.parts.iter().any(|p| p.group);
+        let grouped = app.parts.iter().any(|p| p.group.is_some());
         // A process under a group steps back to its group, else to the app.
-        let mut group: Option<String> = None;
+        let mut group: Option<RowId> = None;
         for part in &app.parts {
-            let key = format!("{}\u{1}{}\u{1}{}", app.key, part.name, part.detail);
-            if part.group {
-                group = Some(key.clone());
+            // A group by its key: two groups' names can show alike.
+            let id = match &part.group {
+                Some(key) => RowId::Group {
+                    app: app.key.clone(),
+                    group: key.clone(),
+                },
+                None => RowId::Process {
+                    app: app.key.clone(),
+                    name: part.name.clone(),
+                    pid: part.detail.clone(),
+                },
+            };
+            if part.group.is_some() {
+                group = Some(id.clone());
             }
             let parent = match &group {
-                Some(group) if !part.group => group.clone(),
-                _ => app.key.clone(),
+                Some(group) if part.group.is_none() => group.clone(),
+                _ => RowId::App(app.key.clone()),
             };
-            let endable = if part.group {
-                match app
-                    .cgroups
-                    .iter()
-                    .find(|g| g.file_name().is_some_and(|l| *l == *part.name))
-                {
-                    Some(group) => Endable::Groups(vec![group.clone()]),
-                    None => Endable::Nothing("Nothing to end: no process runs in it.".into()),
+            let endable = match &part.group {
+                Some(group) if app.group_keys.contains(group) => {
+                    Endable::Groups(vec![group.clone()])
                 }
-            } else {
-                match part.detail.parse() {
+                Some(_) => Endable::Nothing("Nothing to end: no process runs in it.".into()),
+                None => match part.detail.parse() {
                     Ok(pid) => Endable::Process(pid),
                     Err(_) => Endable::Nothing("Nothing to end: it has exited.".into()),
-                }
+                },
             };
-            self.node(&key, Some(&parent), false, &part.name, endable);
+            self.node(id, Some(parent), &part.name, endable);
             rows.push(Row {
-                kind: if part.group {
+                kind: if part.group.is_some() {
                     RowKind::Group
                 } else {
                     RowKind::Process
                 },
-                depth: if grouped && !part.group { 2 } else { 1 },
-                key: key.into(),
+                depth: if grouped && part.group.is_none() {
+                    2
+                } else {
+                    1
+                },
                 name: part.name.as_str().into(),
                 detail: part.detail.as_str().into(),
                 about: part.about.as_str().into(),
@@ -990,7 +1039,7 @@ impl View {
                 cpu: cores(part.cpu).into(),
                 disk: part
                     .disk_per_s
-                    .map_or(if part.group { NA } else { NONE }.into(), rate)
+                    .map_or(if part.group.is_some() { NA } else { NONE }.into(), rate)
                     .into(),
                 down: part.net_per_s.map_or(NONE.into(), |n| rate(n.0)).into(),
                 up: part.net_per_s.map_or(NONE.into(), |n| rate(n.1)).into(),
@@ -1002,13 +1051,14 @@ impl View {
             || !app.unreadable.is_empty()
         {
             let net = unattributed_net(app);
-            let key = format!("{}\u{1}leftover", app.key);
             let why = Endable::Nothing("Nothing to end: no process owns this memory.".into());
-            self.node(&key, Some(&app.key), false, "", why);
-            rows.push(Row {
-                key: key.into(),
-                ..leftover_row(app, net)
-            });
+            self.node(
+                RowId::Leftover(app.key.clone()),
+                Some(RowId::App(app.key.clone())),
+                "",
+                why,
+            );
+            rows.push(leftover_row(app, net));
         }
     }
 }
@@ -1021,7 +1071,7 @@ fn unattributed_net(app: &App) -> Option<(u64, u64)> {
     let (prx, ptx) = app
         .parts
         .iter()
-        .filter(|p| !p.group)
+        .filter(|p| p.group.is_none())
         .filter_map(|p| p.net_per_s)
         .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
     Some((rx.saturating_sub(prx), tx.saturating_sub(ptx)))
@@ -1364,7 +1414,7 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     segments.extend([
         segment(
             SegmentKind::Zswap,
-            "Zswap pool",
+            LABELS.compressed,
             s.zswap_pool,
             total,
             &["compressed memory no app is charged for".into()],
@@ -1380,7 +1430,7 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         } else {
             segment(
                 SegmentKind::Kernel,
-                "Kernel, drivers and unattributed",
+                LABELS.kernel,
                 s.kernel,
                 total,
                 &["includes memory no app could be charged for".into()],
@@ -1388,7 +1438,7 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         },
         segment(
             SegmentKind::Cache,
-            "File cache",
+            LABELS.file_cache,
             s.file_cache,
             total,
             &cache_notes,
@@ -1436,7 +1486,7 @@ fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     ));
     stack(&mut segments);
     bar(
-        "Swap",
+        LABELS.swap,
         format!("{} used of {}", bytes(used), bytes(total)),
         segments,
         "",
@@ -2270,7 +2320,8 @@ mod tests {
         // An app's section selects its row; again, deselects it.
         assert_eq!(memory[1], "Android emulator");
         assert!(!view.reveal(&memory[1]));
-        assert_eq!(selected(&mut view), (1, Some(memory[1].clone())));
+        let emulator = RowId::App(memory[1].clone());
+        assert_eq!(selected(&mut view), (1, Some(emulator.clone())));
         assert_eq!(view.revealed(&memory[1]), 1);
         view.reveal(&memory[1]);
         assert_eq!(selected(&mut view), (-1, None));
@@ -2280,7 +2331,7 @@ mod tests {
         view.render();
         view.reveal(&memory[1]);
         assert_eq!(view.search, "");
-        assert_eq!(selected(&mut view), (1, Some(memory[1].clone())));
+        assert_eq!(selected(&mut view), (1, Some(emulator)));
         // Only app sections and Other apps have keys; Other apps opens the fold.
         for bar in [&shown.memory, &shown.swap, shown.vram.as_ref().unwrap()] {
             for seg in slint::Model::iter(&bar.segments) {
@@ -2297,7 +2348,10 @@ mod tests {
         assert!(view.reveal(MORE));
         let rows = view.render().rows;
         assert!(rows.len() > folded);
-        let fold = rows.iter().position(|r| r.key == MORE).unwrap() as i32;
+        let fold = rows
+            .iter()
+            .position(|r| r.key == RowId::More.text())
+            .unwrap() as i32;
         assert_eq!(view.revealed(MORE), fold);
         assert!(!view.reveal(MORE));
         assert_eq!(view.revealed(MORE), fold);
@@ -2307,7 +2361,10 @@ mod tests {
         let last = view.sort.apply(&s.apps).last().unwrap().key.clone();
         view.update(s);
         assert!(view.reveal(&last));
-        assert_eq!(view.render().selected.map(|s| s.key), Some(last));
+        assert_eq!(
+            view.render().selected.map(|s| s.key),
+            Some(RowId::App(last))
+        );
         // Six apps: the bar names five and has Other apps, but the table has no fold to open.
         let mut s = crate::sample::snapshot();
         s.apps.truncate(NAMED + 1);
@@ -2399,6 +2456,66 @@ mod tests {
     }
 
     #[test]
+    fn groups_whose_names_show_alike_are_rows_of_their_own_and_end_apart() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = GroupKey::new(std::ffi::OsStr::from_bytes(b"app.slice/app-\xff.scope"));
+        let shown = GroupKey::from("app.slice/app-\u{fffd}.scope");
+        let mut s = crate::sample::snapshot();
+        let emulator = &mut s.apps[1];
+        emulator.group_keys = vec![raw.clone(), shown.clone()];
+        let group = |key: &GroupKey| Part {
+            group: Some(key.clone()),
+            name: key.name().into(),
+            detail: String::new(),
+            about: String::new(),
+            ram: Some(1),
+            swap: Some(0),
+            cpu: 0.0,
+            disk_per_s: None,
+            net_per_s: None,
+        };
+        emulator.parts = vec![group(&raw), group(&shown)];
+        let mut view = View::default();
+        view.update(s);
+        view.expand(1);
+        view.render();
+        let mut ended = Vec::new();
+        for row in [2, 3] {
+            view.pick(row);
+            let picked = view.render().selected.unwrap();
+            assert_eq!(picked.name, "app-\u{fffd}.scope");
+            ended.push(picked.endable);
+        }
+        assert_eq!(
+            ended,
+            [Endable::Groups(vec![raw]), Endable::Groups(vec![shown])]
+        );
+    }
+
+    #[test]
+    fn an_app_whose_key_reads_like_another_row_keeps_its_selection() {
+        // An app named like the emulator's netsimd row was keyed before rows had kinds.
+        let mut s = crate::sample::snapshot();
+        let crafted = &mut s.apps[2];
+        crafted.key = "Android emulator\u{1}netsimd\u{1}4130291".into();
+        crafted.name = "Crafted".into();
+        crafted.group_keys = vec!["app.slice/crafted.scope".into()];
+        let mut view = View::default();
+        let rows = view.update(s).rows;
+        let at = |name: &str| rows.iter().position(|r| r.name == name).unwrap();
+        assert!(at("Android emulator") < at("Crafted"));
+        view.pick(at("Crafted"));
+        // The emulator opens above it: its netsimd row now shows first.
+        view.toggle("Android emulator");
+        let selected = view.render().selected.unwrap();
+        assert_eq!(selected.name, "Crafted");
+        assert_eq!(
+            selected.endable,
+            Endable::Groups(vec!["app.slice/crafted.scope".into()])
+        );
+    }
+
+    #[test]
     fn selection_names_what_end_acts_on_and_an_ended_row_takes_it_away() {
         let mut view = View::default();
         view.update(crate::sample::snapshot());
@@ -2407,7 +2524,7 @@ mod tests {
         let app = view.render().selected.unwrap();
         assert_eq!(app.name, "Android emulator · guide35");
         assert!(
-            matches!(&app.endable, Endable::Groups(g) if g[0].ends_with("emulator-guide35.service"))
+            matches!(&app.endable, Endable::Groups(g) if g[0].name() == "emulator-guide35.service")
         );
         view.expand(1);
         view.render();
@@ -2487,7 +2604,7 @@ mod tests {
         let last = shown.rows.last().unwrap();
         assert_eq!(
             (last.key.as_str(), last.name.as_str(), last.detail.as_str()),
-            (CLOSED, CLOSED_APPS, "3 apps")
+            (RowId::Closed.text().as_str(), CLOSED_APPS, "3 apps")
         );
         assert_eq!(
             (last.ram.as_str(), last.cache.as_str()),
@@ -2557,7 +2674,7 @@ mod tests {
                 ("dnf makecache", "exited", "38 MB", 1),
             ]
         );
-        assert_eq!(rows[rows.len() - 4].key, CLOSED);
+        assert_eq!(rows[rows.len() - 4].key, RowId::Closed.text());
 
         // Nothing charged to closed apps: no row, no segment.
         let none = Snapshot {
@@ -2565,7 +2682,7 @@ mod tests {
             ..crate::sample::snapshot()
         };
         let shown = View::default().update(none);
-        assert!(shown.rows.iter().all(|r| r.key != CLOSED));
+        assert!(shown.rows.iter().all(|r| r.key != RowId::Closed.text()));
         assert!(slint::Model::iter(&shown.memory.segments).all(|s| s.kind != SegmentKind::Closed));
     }
 
@@ -2647,7 +2764,7 @@ mod tests {
             let zen = s.apps.iter_mut().find(|a| a.name == "Zen Browser").unwrap();
             zen.unattributed_ram = unattributed_ram;
             zen.parts = vec![Part {
-                group: false,
+                group: None,
                 name: "zen".into(),
                 detail: "100".into(),
                 about: String::new(),
@@ -2722,7 +2839,7 @@ mod tests {
         emulator.parts.insert(
             0,
             Part {
-                group: true,
+                group: Some("app-guide35.scope".into()),
                 name: "app-guide35.scope".into(),
                 detail: String::new(),
                 about: String::new(),

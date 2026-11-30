@@ -19,7 +19,7 @@ pub enum Measure {
     Gpu,
     Vram,
     Disk,
-    /// The Intel or AMD GPU (`drm.rs`), beside the NVIDIA one.
+    /// The Intel or AMD GPU (`linux/drm.rs`), beside the NVIDIA one.
     Igpu,
 }
 

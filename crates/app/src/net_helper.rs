@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use sebwatch_core::net;
+use sebwatch_core::linux::net;
 use slint::ComponentHandle;
 
 use crate::{MainWindow, NetHelper};

@@ -1,11 +1,13 @@
 //! UI-free accounting for SebWatch. Everything here runs headless so tests need no display.
+//!
+//! [`model`] and [`accounting`] are the same on every platform; [`host::Host`] is what a platform
+//! implements to read them, and [`host::Native`] is this build's.
 
-pub mod cgroup;
-pub mod cpu_io;
+pub mod accounting;
 pub mod disk;
-pub mod drm;
-pub mod memory;
-pub mod naming;
+pub mod host;
+pub mod model;
 pub mod net;
-pub mod nvidia;
-pub mod processes;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
