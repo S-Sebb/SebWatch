@@ -135,7 +135,11 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   folders"; a click zooms in, the centre ("←") and the path go back out; a drive picker. Each
   drive is scanned off the UI thread, staying on one filesystem; its last scan is saved and shown
   at once with "scanned N ago", and scanned again only on Rescan or when the saved one is over a
-  day old, never at every start. Seb, 2026-11-30.
+  day old, never at every start. The chart is a fixed 270 px rather than as big as the page's
+  height allows: SebChat's title bar leaves its page less room in the same window, so a
+  height-bound size could never match Breeze's, and the page is never shorter than 270 px. Only
+  the width shrinks it, when the window is too narrow for 270 px beside the list's fixed 352 px
+  minimum, the same in both themes and at every zoom. Seb, 2026-11-30.
 - **Scan as admin (mockup approved, #96):** a small "🔒 Scan as admin" button on the Disk page's
   Other used space row, shown while that space is at least 1% of the drive and the scan wasn't
   already made as admin. A click asks for the admin password with pkexec and rescans the drive

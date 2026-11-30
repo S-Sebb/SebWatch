@@ -2259,8 +2259,11 @@ component DiskPage {
     callback cancel();
     // Breeze's size in every theme, not the page's height: the page is never shorter, and
     // SebChat's title bar leaves its page less room in the same window. Smaller only where the
-    // width runs out, which is the same in both.
-    property <length> size: Math.max(120px, Math.min(270px, root.width - side.min-width - 18px));
+    // width runs out, which is the same in both. The column keeps a fixed minimum, the room
+    // the drive's rows need ("Other used space" with Scan as admin, its size and share), so the
+    // chart doesn't change size on a zoom or with the theme's font.
+    property <length> column: 352px;
+    property <length> size: Math.max(120px, Math.min(270px, root.width - Math.max(root.column, side.min-width) - 18px));
     // The list row under the pointer that says what it holds, and its top: none once the rows
     // change under a still pointer, as on a zoom.
     property <int> tip-row: -1;
@@ -2270,6 +2273,8 @@ component DiskPage {
         root.tip-row = -1;
     }
     property <length> hole: root.size * 0.135;
+    // Whether the centre's size fits across the hole.
+    property <bool> size-fits: size-probe.preferred-width <= 2 * root.hole - 12px;
 
     HorizontalLayout {
         spacing: 18px;
@@ -2288,6 +2293,11 @@ component DiskPage {
                 fill: a.kind == SegmentKind.free ? transparent : SegmentFill.color(a.kind, a.series).mix(Theme.view, 1 - a.shade);
                 stroke: a.hovered ? Theme.fg : a.kind == SegmentKind.free ? Theme.muted : transparent;
                 stroke-width: a.hovered ? 2px : 1px;
+            }
+            size-probe := Text {
+                visible: false;
+                text: root.disk.centre-size;
+                font-weight: Theme.picnic ? 800 : 700;
             }
             // Zoomed in, the centre goes back out.
             if root.disk.zoomed: Rectangle {
@@ -2310,14 +2320,19 @@ component DiskPage {
                     color: Theme.link;
                     horizontal-alignment: center;
                 }
+                // A folder's name elides; a size that doesn't fit the hole of a chart made
+                // small by a narrow window isn't cut short to a wrong number: it and its line
+                // go, and the column beside still says it.
                 Label {
                     text: root.disk.zoomed ? root.disk.centre-name : root.disk.centre-size;
+                    visible: root.disk.zoomed || root.size-fits;
                     font-weight: Theme.picnic ? 800 : 700;
                     horizontal-alignment: center;
                     overflow: elide;
                 }
                 Muted {
                     text: root.disk.zoomed ? root.disk.centre-size : root.disk.centre-name;
+                    visible: root.size-fits;
                     font-size: Theme.small;
                     horizontal-alignment: center;
                 }
@@ -2433,6 +2448,8 @@ component DiskPage {
             }
             for r[i] in root.disk.rows: Rectangle {
                 height: 20px;
+                accessible-role: list-item;
+                accessible-label: r.name + ", " + r.size + ", " + r.share;
                 background: r.hovered ? Theme.hover : transparent;
                 border-radius: Theme.picnic ? 0 : 3px;
                 // Under the row's content, so Scan as admin takes its own clicks.
@@ -4047,6 +4064,7 @@ export component MainWindow inherits Window {
                                 ram-page := VerticalLayout {
                                     visible: root.page == 0;
                                     accessible-role: tab-panel;
+                                    accessible-label: "RAM";
                                     BarView {
                                         bar: root.memory;
                                         bar-height: 34px;
@@ -4074,6 +4092,7 @@ export component MainWindow inherits Window {
                                 gpu-page := VerticalLayout {
                                     visible: root.page == 1;
                                     accessible-role: tab-panel;
+                                    accessible-label: "GPU";
                                     if root.has-vram: BarView {
                                         bar: root.vram;
                                         bar-height: 34px;
@@ -4103,6 +4122,7 @@ export component MainWindow inherits Window {
                                     width: 100%;
                                     height: 100%;
                                     accessible-role: tab-panel;
+                                    accessible-label: "Disk";
                                     disk: root.disk;
                                     point(x, y) => {
                                         root.disk-point(x, y);

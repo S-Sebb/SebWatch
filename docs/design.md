@@ -71,7 +71,10 @@ switching moves nothing below it.
    drive's last scan is saved and shown at once at the next start; it is scanned off the UI
    thread when it has none or it is a day old, and on Rescan, never on a refresh; a scan with
    none before it shows its progress in the chart's place.
-   The chart is as big as the page's height allows with clear room above and below.
+   The chart is 270 px in every theme, centred with clear room above and below; only a window
+   too narrow for it beside the list's minimum (352 px) makes it smaller, down to 120 px, and
+   then the path beside the picker and long folder names elide first. A size that no longer
+   fits the centre is left out there rather than cut short.
 4. **App table**: name and icon, RAM in use, swapped out, file cache, CPU (cores), disk,
    download and upload (with the network helper, #70), GPU and VRAM; with an Intel or AMD GPU
    beside the NVIDIA one, GPU is two columns, "Intel" (or

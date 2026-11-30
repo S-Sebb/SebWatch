@@ -1250,6 +1250,101 @@ fn sebchat_lines_up_with_breeze() {
         );
         eprintln!("down not compared: the sans font is {sans:?}, not Noto Sans");
     }
+
+    // #96: the bars card's pages, in the default window, the shortest and the narrowest. Each
+    // page's panel and what it holds across, the same in both themes, and inside its panel:
+    // the Disk page's chart gives way to its column only when the width runs out, so Rescan,
+    // the sizes and the shares stay in the card.
+    let (mut mount, mut scan) = crate::disk::tests::sample();
+    (mount.used, scan.used) = (552 << 30, 552 << 30);
+    crate::DISK.set(Default::default());
+    crate::DISK.with_borrow_mut(|d| {
+        d.set_drives(vec![mount.clone()]);
+        d.add("/".into(), scan);
+    });
+    crate::setup_pages(&ui, 0, vec![mount], None, |_| {});
+    let pages = |ui: &MainWindow, at: &Shot| {
+        let (mut across, mut chart) = (Vec::new(), 0.0);
+        // The Disk page a second time zoomed into home, with the path beside the picker.
+        for (page, name, zoomed) in [
+            (0, "RAM", false),
+            (1, "GPU", false),
+            (2, "Disk", false),
+            (2, "Disk", true),
+        ] {
+            ui.set_page(page);
+            if zoomed {
+                ui.invoke_disk_row(0);
+            }
+            crate::show_disk(ui);
+            at.render();
+            let panel = ElementHandle::find_by_accessible_label(ui, name)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::TabPanel))
+                .unwrap_or_else(|| panic!("the {name} page"));
+            let (start, size) = (panel.absolute_position(), panel.size());
+            across.extend([start.x, size.width]);
+            for e in panel
+                .query_descendants()
+                .match_predicate(|e| {
+                    matches!(
+                        e.accessible_role(),
+                        Some(
+                            AccessibleRole::List
+                                | AccessibleRole::ListItem
+                                | AccessibleRole::Button
+                        )
+                    )
+                })
+                .find_all()
+            {
+                let (p, s) = (e.absolute_position(), e.size());
+                let label = e.accessible_label().unwrap_or_default();
+                assert!(
+                    p.x + s.width <= start.x + size.width + 0.5,
+                    "{label:?} runs past the {name} page at {} px wide",
+                    at.width
+                );
+                if label == "Disk space by folder" && !zoomed {
+                    chart = s.width;
+                }
+                // A button's width is its text's, in each theme's font.
+                if e.accessible_role() != Some(AccessibleRole::Button) {
+                    across.extend([p.x, s.width]);
+                }
+            }
+        }
+        ui.invoke_disk_crumb(0);
+        ui.set_page(0);
+        (across, chart)
+    };
+    for (width, height) in [(1000, 844), (1000, 480), (760, 480)] {
+        ui.global::<Theme>().set_choice(ThemeChoice::Light);
+        let light = Shot {
+            width,
+            height,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        light.window.set_size(PhysicalSize::new(width, height));
+        let breeze = pages(&ui, &light);
+        ui.global::<Theme>().set_choice(ThemeChoice::Sebchat);
+        let sebchat = Shot {
+            width: width + drop,
+            height: height + drop,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        sebchat
+            .window
+            .set_size(PhysicalSize::new(sebchat.width, sebchat.height));
+        let (across, chart) = pages(&ui, &sebchat);
+        assert_eq!(across, breeze.0, "the pages across at {width}×{height}");
+        // Breeze's size wherever the width allows it.
+        eprintln!("the sunburst at {width}×{height}: {chart} px");
+        if width == 1000 {
+            assert_eq!(chart, 270.0, "the sunburst at {width}×{height}");
+        }
+    }
 }
 
 /// `scripts/bench processes`: the CPU one refresh costs, reading and showing it, with the app
