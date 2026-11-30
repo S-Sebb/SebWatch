@@ -126,6 +126,21 @@ AT-SPI through AccessKit 0.24 carries no text values or expanded state, the valu
 "expanded" or "collapsed" are in the description.
 `scripts/a11y` checks the AT-SPI tree on a headless KWin.
 
+**Version and updates** (#97). Below Theme, the menu's Version section shows the running version
+and how the last check or update went, with Check for updates, Patch notes and a "Check
+automatically" switch (on unless turned off; kept in the settings file as `update-check`). With
+it on, SebWatch asks GitHub's latest-release API at every start and once a day; a failed
+automatic check shows nothing. When a newer release is out, the menu button carries a dot and
+the section offers "Update to X.Y.Z". Update depends on how SebWatch was installed: an AppImage
+downloads the new AppImage beside itself, checks it, renames it over the running one and
+restarts; the rpm downloads the new rpm, checks it and runs `pkexec dnf install -y` on it, then
+restarts; a copy from `scripts/install` or a build offers the release page instead. A package
+whose SHA-256 doesn't match the release's `SHA256SUMS` is refused and nothing changes. Patch
+notes open in a dialog with a tab for the new version and one for the running one, from their
+GitHub release bodies. Downloads go through `curl`, so SebWatch carries no TLS library.
+The menu's actions are full-width buttons (`MenuAction`, the push buttons' face), the one to
+take next framed in the accent with a dot; the Network section (#70) uses the same.
+
 ## Footprint
 
 Measured 2026-11-16 on Seb's laptop (i7-11800H, RTX 3070 Laptop GPU on driver 620.70.06,

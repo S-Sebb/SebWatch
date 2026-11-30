@@ -13,6 +13,8 @@ mod sample;
 #[cfg(test)]
 mod screenshots;
 mod settings;
+mod update;
+mod version;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -415,6 +417,17 @@ fn read_loop(
     }
 }
 
+/// Saves the window's size for the next start, unless maximised or full screen: the visible
+/// window, without the room SebChat's shadow takes.
+fn save_size(component: &MainWindow) {
+    let window = component.window();
+    if !window.is_maximized() && !window.is_fullscreen() {
+        let size = window.size().to_logical(window.scale_factor());
+        let drop = component.global::<WindowFrame>().get_drop();
+        settings::save_size((size.width - drop, size.height - drop));
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let shortcut = match std::env::args().nth(1).as_deref() {
         Some("--bind-win-esc") => Some(kde::bind_win_esc()),
@@ -446,13 +459,12 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let weak = window.as_weak();
     window.window().on_close_requested(move || {
-        if let Some(component) = weak.upgrade() {
-            let window = component.window();
-            if !window.is_maximized() && !window.is_fullscreen() {
-                let size = window.size().to_logical(window.scale_factor());
-                let drop = component.global::<WindowFrame>().get_drop();
-                settings::save_size((size.width - drop, size.height - drop));
-            }
+        if let Some(window) = weak.upgrade() {
+            save_size(&window);
+        }
+        // An install running finishes first, with the window gone.
+        if version::close() {
+            let _ = slint::quit_event_loop();
         }
         slint::CloseRequestResponse::HideWindow
     });
@@ -466,6 +478,12 @@ fn main() -> Result<(), slint::PlatformError> {
             .upgrade_in_event_loop(move |window| window.global::<Theme>().set_desktop_dark(dark));
     });
     window.on_theme_chosen(settings::save_theme);
+    version::setup(
+        &window,
+        update::Install::detect(),
+        update::API,
+        settings::update_check(),
+    );
 
     let mut reader = live::Reader::new();
     let first = reader
@@ -527,7 +545,15 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = window.as_weak();
     std::thread::spawn(move || read_loop(reader, toggles, drawn, paused, weak));
 
-    window.run()
+    // Runs on after the window hides, until `quit_event_loop`: closing waits for an install.
+    window.show()?;
+    slint::run_event_loop_until_quit()?;
+    // Closed for an update: the new version starts in its place.
+    if let Some(program) = version::restart() {
+        kde::release();
+        update::restart(&program);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

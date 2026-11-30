@@ -106,7 +106,9 @@ From the top:
 3. **VRAM bar** (NVIDIA only). Each app's VRAM, naming the five biggest users, the driver's share, and free. While the GPU
    sleeps it says so, and SebWatch doesn't wake it.
 4. **Tiles** for CPU, GPU, VRAM and disk to the left of the bars, each with its last minute as a
-   small graph; two by two in a wide window. The menu button at the top right switches theme.
+   small graph; two by two in a wide window. The menu button at the top right switches theme,
+   shows the version and its patch notes, and updates SebWatch: it checks for a new release at
+   start and once a day (a dot on the button when one is out), unless you turn that off there.
 5. **App table.** Name and icon, RAM in use, swapped out, file cache, CPU in cores, disk, GPU
    and VRAM, sorted by RAM; click a column's header to sort by it, again to reverse. An app
    keeps one colour in every bar and in the table. Press Ctrl+F to find an app by name, group or

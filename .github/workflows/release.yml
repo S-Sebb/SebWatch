@@ -81,6 +81,9 @@ jobs:
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           [ "$TAG" = "v$version" ] || { echo "Tag $TAG but Cargo.toml says $version"; exit 1; }
+      # SebWatch's Update refuses a package that doesn't match this list.
+      - name: Checksums
+        run: cd packages && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - name: Attach to the release
         run: |
           gh release view "$TAG" >/dev/null 2>&1 ||

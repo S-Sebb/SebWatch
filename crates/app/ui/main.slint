@@ -513,7 +513,7 @@ component SwapExplain {
                     Text {
                         text: "i";
                         font-size: 11px;
-                        font-weight: 700;
+                        font-weight: Theme.picnic ? Theme.weight : 700;
                         color: Theme.picnic ? Theme.fg : button.has-hover ? Theme.accent : Theme.muted;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -560,7 +560,7 @@ component SwapExplain {
                                     text: "!";
                                     color: #ffffff;
                                     font-size: 9px;
-                                    font-weight: 700;
+                                    font-weight: Theme.picnic ? Theme.weight : 700;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                 }
@@ -935,8 +935,126 @@ component TileStrip inherits FocusScope {
     }
 }
 
-// The settings menu: for now only the theme. Enter, Space or Down opens it; in it, the arrows
-// move, Enter or Space picks and Escape closes.
+// The Version section's state (#97); its words come from the app.
+export enum UpdateState { idle, checking, current, available, updating, failed, check-failed }
+
+// A block of patch notes: a section's heading, an item, or a paragraph.
+export struct NoteLine {
+    heading: bool,
+    item: bool,
+    text: styled-text,
+}
+
+// The running version and its updates, for the menu and the patch notes.
+export global Updates {
+    in property <string> running;
+    in property <UpdateState> state;
+    // The newer version out, empty when there is none.
+    in property <string> latest;
+    // Built from source: no Update, the release page instead.
+    in property <bool> from-source;
+    // Beside the version: "Up to date", "0.3.0 is out", "42%", "Update failed".
+    in property <string> status;
+    // A failure's reason, in one sentence.
+    in property <string> detail;
+    // The share downloaded while updating, below 0 when unknown.
+    in property <float> progress: -1;
+    in-out property <bool> auto-check: true;
+    in property <[NoteLine]> new-notes;
+    in property <[NoteLine]> running-notes;
+    // While the running version's notes load, or why they didn't.
+    in property <string> running-notes-status;
+    in-out property <bool> notes-open;
+    callback check();
+    callback update();
+    callback release-page();
+    callback auto-check-changed(bool);
+    callback notes-opened();
+}
+
+enum VersionAction { update, notes, check, auto }
+
+// The settings menu: the theme, then the version. Enter, Space or Down opens it; in it, the
+// arrows move, Enter or Space picks and Escape closes.
+// The update's mark: on the menu button, and on the buttons that install it.
+component UpdateDot inherits Rectangle {
+    width: Theme.picnic ? 7px : 8px;
+    height: self.width;
+    border-radius: Theme.picnic ? 0 : self.width / 2;
+    background: Theme.accent;
+}
+
+// A push button's face: Breeze's frame, or SebChat's cream in a brown outline with a shadow.
+// `on` (pressed in, or the action to take next) and hover frame it in the accent.
+component ButtonFace inherits Rectangle {
+    in property <bool> hover;
+    in property <bool> on;
+    in property <bool> danger;
+    if Theme.picnic: Rectangle {
+        x: 2px;
+        y: 2px;
+        background: #5B331C30;
+    }
+    Rectangle {
+        background: root.danger ? Theme.negative : root.on ? Theme.selection : root.hover ? Theme.hover : Theme.button;
+        border-width: Theme.picnic ? 2px : 1px;
+        border-radius: Theme.picnic ? 0 : 3px;
+        border-color: root.danger ? (Theme.picnic ? Theme.outline : Theme.negative) : root.on || root.hover ? Theme.accent : Theme.button-line;
+    }
+}
+
+// A full-width button in the ☰ menu (Seb's pick, #97): the Version section's actions, and the
+// Network section's (#70). The action to take next (`primary`) is framed in the accent, with a
+// dot as on the menu button. The menu's keyboard handling moves `focused`; the button never
+// takes focus itself.
+component MenuAction inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <bool> focused;
+    callback clicked();
+    height: Theme.picnic ? 26px : 24px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+    ButtonFace {
+        hover: root.enabled && touch.has-hover;
+        on: root.primary && root.enabled;
+        opacity: root.enabled ? 1 : 0.55;
+    }
+    HorizontalLayout {
+        alignment: center;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        if root.primary && root.enabled: VerticalLayout {
+            alignment: center;
+            UpdateDot { }
+        }
+        Label {
+            text: root.text;
+            overflow: elide;
+            color: root.enabled ? Theme.fg : Theme.muted;
+            font-weight: Theme.picnic ? 800 : Theme.weight;
+        }
+    }
+    if root.focused: FocusRing {
+        width: 100%;
+        height: 100%;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 component MenuButton {
     property <[{choice: ThemeChoice, name: string, note: string}]> choices: [
         { choice: ThemeChoice.system, name: "System", note: "(follows the desktop)" },
@@ -945,16 +1063,68 @@ component MenuButton {
         { choice: ThemeChoice.sebchat, name: "SebChat", note: "" },
     ];
     in property <bool> enabled: true;
+    property <bool> has-update: Updates.latest != "";
+    // Whether the menu offers Update: taken when it opens, so a check that finds an update while
+    // it's open doesn't put Update under the pointer where Check for updates was. The dot shows
+    // at once. An update gone takes its row away at once.
+    property <bool> offered;
+    changed has-update => {
+        if !self.has-update {
+            self.offered = false;
+        }
+    }
+    property <bool> updating: Updates.state == UpdateState.updating;
+    property <bool> can-check: !self.updating && Updates.state != UpdateState.checking;
+    property <string> update-label: Updates.state == UpdateState.failed ? "Try again" : Updates.from-source ? "Open the release page ↗" : "Update to " + Updates.latest;
+    // The Version section's items, Check for updates last in both lists so a check that finds an
+    // update never puts another button where it was; the switch comes after them.
+    property <[{action: VersionAction, label: string, enabled: bool, strong: bool}]> actions: self.offered ? [
+        { action: VersionAction.update, label: self.update-label, enabled: !self.updating, strong: true },
+        { action: VersionAction.notes, label: "Patch notes", enabled: true, strong: false },
+        { action: VersionAction.check, label: "Check for updates", enabled: self.can-check, strong: false },
+    ] : [
+        { action: VersionAction.notes, label: "Patch notes", enabled: true, strong: false },
+        { action: VersionAction.check, label: "Check for updates", enabled: self.can-check, strong: false },
+    ];
     callback chosen(ThemeChoice);
-    // The item the keyboard is on.
+    // The item the keyboard is on: a theme, then a version item.
     property <int> current;
+    // The version item the keyboard is on, by what it does: when a check finds an update, the
+    // keyboard stays on Check for updates instead of landing on Update.
+    property <VersionAction> focus-action;
+    changed actions => {
+        if root.current >= root.choices.length {
+            root.current = root.choices.length + root.index-of(root.focus-action);
+        }
+    }
+
+    // Where `action` is in the Version section, the switch last; the first item if it's gone.
+    pure function index-of(action: VersionAction) -> int {
+        if action == VersionAction.auto {
+            return root.actions.length;
+        }
+        if root.actions.length > 1 && root.actions[1].action == action {
+            return 1;
+        }
+        if root.actions.length > 2 && root.actions[2].action == action {
+            return 2;
+        }
+        0
+    }
+
+    function remember() {
+        let i = root.current - root.choices.length;
+        if i >= 0 {
+            root.focus-action = i >= root.actions.length ? VersionAction.auto : root.actions[i].action;
+        }
+    }
     // Focus frames only after a key, as in KDE apps.
     property <bool> keyboard;
     width: 100%;
     height: 100%;
     accessible-role: button;
     accessible-label: "Menu";
-    accessible-description: "Theme";
+    accessible-description: "Theme and version" + (self.has-update ? ", update to " + Updates.latest + " available" : "");
     accessible-action-default => {
         root.open(false);
     }
@@ -964,16 +1134,39 @@ component MenuButton {
             return;
         }
         root.keyboard = keyboard;
+        root.offered = root.has-update;
         root.current = Theme.choice == ThemeChoice.system ? 0 : Theme.choice == ThemeChoice.light ? 1 : Theme.choice == ThemeChoice.dark ? 2 : 3;
         menu.show();
+    }
+
+    function close() {
+        menu.close();
+        if root.keyboard {
+            area.take-focus();
+        }
     }
 
     function choose(choice: ThemeChoice) {
         Theme.choice = choice;
         root.chosen(choice);
-        menu.close();
-        if root.keyboard {
-            area.take-focus();
+        root.close();
+    }
+
+    function act(action: VersionAction) {
+        if action == VersionAction.update && Updates.from-source {
+            Updates.release-page();
+            root.close();
+        } else if action == VersionAction.update {
+            Updates.update();
+        } else if action == VersionAction.notes {
+            root.close();
+            Updates.notes-open = true;
+            Updates.notes-opened();
+        } else if action == VersionAction.check {
+            Updates.check();
+        } else {
+            Updates.auto-check = !Updates.auto-check;
+            Updates.auto-check-changed(Updates.auto-check);
         }
     }
 
@@ -991,6 +1184,12 @@ component MenuButton {
         width: 16px;
         height: Theme.picnic ? 3px : 1.5px;
         background: Theme.fg;
+    }
+    // An update is out.
+    // Inside SebChat's button frame.
+    if root.has-update: UpdateDot {
+        x: root.width - self.width - (Theme.picnic ? 5px : 2px);
+        y: Theme.picnic ? 5px : 2px;
     }
     if area.has-focus && root.keyboard: FocusRing {
         width: 100%;
@@ -1019,7 +1218,51 @@ component MenuButton {
         // Below the button's frame and shadow in SebChat (3 px each).
         y: root.height + (Theme.picnic ? 8px : 2px);
         width: 230px;
-        Rectangle {
+        // Checking and updating keep it open, to show how they went.
+        close-policy: close-on-click-outside;
+        box := Rectangle {
+            // Up and Down across both sections, skipping greyed items; Home, End, Enter, Space and
+            // Escape.
+            function key(event: KeyEvent) -> EventResult {
+                let count = root.choices.length + root.actions.length + 1;
+                if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                    let step = event.text == Key.UpArrow ? -1 : 1;
+                    let one = root.current + step;
+                    let next = one >= root.choices.length && one < count - 1 && !root.actions[one - root.choices.length].enabled ? one + step : one;
+                    if next >= 0 && next < count {
+                        root.current = next;
+                    }
+                } else if event.text == Key.Home {
+                    root.current = 0;
+                } else if event.text == Key.End {
+                    root.current = count - 1;
+                } else if event.text == Key.Return || event.text == " " {
+                    root.keyboard = true;
+                    if root.current < root.choices.length {
+                        root.choose(root.choices[root.current].choice);
+                    } else if root.current == count - 1 {
+                        root.act(VersionAction.auto);
+                    } else if root.actions[root.current - root.choices.length].enabled {
+                        root.act(root.actions[root.current - root.choices.length].action);
+                    }
+                    return accept;
+                } else if event.text == Key.Escape {
+                    root.close();
+                    return accept;
+                } else {
+                    return reject;
+                }
+                root.keyboard = true;
+                root.remember();
+                // The screen reader's focus follows into the section it moved to.
+                if root.current < root.choices.length {
+                    themes.focus();
+                } else {
+                    version.focus();
+                }
+                accept
+            }
+
             background: Theme.popup;
             border-width: Theme.picnic ? 3px : 1px;
             border-color: Theme.picnic ? Theme.outline : Theme.line;
@@ -1041,7 +1284,7 @@ component MenuButton {
                     }
                 }
                 // Only the items in the scope, so the screen reader's focus follows `current`.
-                items := FocusScope {
+                themes := FocusScope {
                     accessible-role: radio-group;
                     accessible-label: "Theme";
                     accessible-delegate-focus: root.current;
@@ -1050,26 +1293,7 @@ component MenuButton {
                         self.focus();
                     }
                     key-pressed(event) => {
-                        if event.text == Key.UpArrow {
-                            root.current = Math.max(0, root.current - 1);
-                        } else if event.text == Key.DownArrow {
-                            root.current = Math.min(root.choices.length - 1, root.current + 1);
-                        } else if event.text == Key.Home {
-                            root.current = 0;
-                        } else if event.text == Key.End {
-                            root.current = root.choices.length - 1;
-                        } else if event.text == Key.Return || event.text == " " {
-                            root.choose(root.choices[root.current].choice);
-                        } else if event.text == Key.Escape {
-                            menu.close();
-                            if root.keyboard {
-                                area.take-focus();
-                            }
-                        } else {
-                            return reject;
-                        }
-                        root.keyboard = true;
-                        accept
+                        box.key(event)
                     }
                     VerticalLayout {
                         for c[i] in root.choices: Rectangle {
@@ -1102,12 +1326,148 @@ component MenuButton {
                                 }
                             }
                             if i == root.current && root.keyboard: FocusRing {
-        width: 100%;
-        height: 100%;
-    }
+                                width: 100%;
+                                height: 100%;
+                            }
                             item := TouchArea {
                                 clicked => {
                                     root.choose(c.choice);
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 9px;
+                    Rectangle {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        height: Theme.picnic ? 2px : 1px;
+                        background: Theme.line;
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    height: 24px;
+                    Muted {
+                        text: "Version";
+                        font-size: Theme.small;
+                        font-weight: Theme.picnic ? 800 : 400;
+                    }
+                }
+                // The running version and how its check or update went.
+                VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 3px;
+                    padding-bottom: 5px;
+                    spacing: 2px;
+                    accessible-role: text;
+                    accessible-label: running.text;
+                    accessible-description: Updates.status + (Updates.detail != "" ? ". " + Updates.detail : "");
+                    HorizontalLayout {
+                        spacing: 8px;
+                        running := Label {
+                            text: root.updating ? "Updating to " + Updates.latest + "…" : "SebWatch " + Updates.running;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Label {
+                            text: Updates.status;
+                            horizontal-stretch: 0;
+                            // The accent and red are too faint for text: news in the text colour.
+                            color: Updates.state == UpdateState.failed || Updates.state == UpdateState.check-failed || Updates.state == UpdateState.available ? Theme.fg : Theme.muted;
+                        }
+                    }
+                    if Updates.detail != "": Muted {
+                        text: Updates.detail;
+                        font-size: Theme.small;
+                        wrap: word-wrap;
+                    }
+                    if root.updating && Updates.progress >= 0: Rectangle {
+                        height: Theme.picnic ? 10px : 8px;
+                        Rectangle {
+                            y: parent.height - self.height;
+                            height: Theme.picnic ? 6px : 4px;
+                            border-radius: Theme.picnic ? 0 : 2px;
+                            background: Theme.track;
+                            clip: true;
+                            Rectangle {
+                                x: 0;
+                                width: parent.width * Updates.progress;
+                                background: Theme.accent;
+                            }
+                        }
+                    }
+                }
+                version := FocusScope {
+                    accessible-role: groupbox;
+                    accessible-label: "Version";
+                    accessible-delegate-focus: root.current - root.choices.length;
+                    accessible-item-count: root.actions.length + 1;
+                    key-pressed(event) => {
+                        box.key(event)
+                    }
+                    VerticalLayout {
+                        VerticalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 2px;
+                            padding-bottom: 6px;
+                            spacing: 4px;
+                            for a[i] in root.actions: MenuAction {
+                                text: a.label;
+                                enabled: a.enabled;
+                                primary: a.strong;
+                                focused: i + root.choices.length == root.current && root.keyboard;
+                                accessible-item-index: i;
+                                clicked => {
+                                    root.keyboard = false;
+                                    root.act(a.action);
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 26px;
+                            border-radius: Theme.picnic ? 0 : 3px;
+                            background: auto.has-hover ? Theme.hover : transparent;
+                            accessible-role: switch;
+                            accessible-label: "Check automatically";
+                            accessible-description: "At every start and once a day";
+                            accessible-checkable: true;
+                            accessible-checked: Updates.auto-check;
+                            accessible-item-index: root.actions.length;
+                            accessible-action-default => {
+                                root.act(VersionAction.auto);
+                            }
+                            Label {
+                                x: 10px;
+                                text: "Check automatically";
+                            }
+                            Rectangle {
+                                x: parent.width - self.width - 8px;
+                                width: 26px;
+                                height: 14px;
+                                border-radius: Theme.picnic ? 0 : 7px;
+                                background: Updates.auto-check ? Theme.accent : Theme.track;
+                                border-width: Theme.picnic ? 2px : 0;
+                                border-color: Theme.outline;
+                                Rectangle {
+                                    x: Updates.auto-check ? parent.width - self.width - 2px : 2px;
+                                    width: 10px;
+                                    height: 10px;
+                                    border-radius: Theme.picnic ? 0 : 5px;
+                                    background: Updates.auto-check || !Theme.dark ? #ffffff : Theme.muted;
+                                }
+                            }
+                            if root.current == root.choices.length + root.actions.length && root.keyboard: FocusRing {
+                                width: 100%;
+                                height: 100%;
+                            }
+                            auto := TouchArea {
+                                clicked => {
+                                    root.keyboard = false;
+                                    root.act(VersionAction.auto);
                                 }
                             }
                         }
@@ -1204,6 +1564,8 @@ component PushButton {
     in property <Glyph> glyph;
     // Pressed in: Resume while the window is paused.
     in property <bool> on;
+    // Installs the update: pressed-in look with the update's dot.
+    in property <bool> update;
     in property <bool> danger;
     // The tooltip: a first line, then muted lines; none when empty.
     in property <string> tip;
@@ -1226,21 +1588,19 @@ component PushButton {
         area.take-focus();
     }
 
-    if Theme.picnic: Rectangle {
-        x: 2px;
-        y: 2px;
-        background: #5B331C30;
-    }
-    Rectangle {
-        background: root.danger ? Theme.negative : root.on ? Theme.selection : area.has-hover ? Theme.hover : Theme.button;
-        border-width: Theme.picnic ? 2px : 1px;
-        border-radius: Theme.picnic ? 0 : 3px;
-        border-color: root.danger ? (Theme.picnic ? Theme.outline : Theme.negative) : root.on || area.has-hover ? Theme.accent : Theme.button-line;
+    ButtonFace {
+        hover: area.has-hover;
+        on: root.on || root.update;
+        danger: root.danger;
     }
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
         spacing: 6px;
+        if root.update: VerticalLayout {
+            alignment: center;
+            UpdateDot { }
+        }
         if root.glyph != Glyph.none: VerticalLayout {
             alignment: center;
             GlyphIcon {
@@ -1288,6 +1648,208 @@ component PushButton {
                 for note in root.notes: Muted {
                     text: note;
                     font-size: Theme.small;
+                }
+            }
+        }
+    }
+}
+
+// One version's patch notes, or `empty` when it has none.
+component NoteList inherits VerticalLayout {
+    in property <[NoteLine]> lines;
+    in property <string> empty;
+    // A set width, so the notes' height is measured wrapped as shown, and the dialog fits them.
+    pure function text-width(item: bool) -> length {
+        440px - 2 * 14px - (item ? 8px + 6px : 0)
+    }
+    alignment: start;
+    padding-left: 14px;
+    padding-right: 14px;
+    padding-bottom: 10px;
+    spacing: 5px;
+    if root.lines.length == 0: Muted {
+        text: root.empty;
+        wrap: word-wrap;
+    }
+    for line in root.lines: HorizontalLayout {
+        padding-top: line.heading ? 8px : 0;
+        spacing: 6px;
+        if line.item: Label {
+            width: 8px;
+            text: "•";
+            vertical-alignment: top;
+        }
+        StyledText {
+            width: root.text-width(line.item);
+            text: line.text;
+            default-color: Theme.fg;
+        }
+    }
+}
+
+// The patch notes (#97): the new version's and the running one's, from their GitHub releases.
+// Escape or a click outside closes them; Left and Right switch the tab, Up and Down scroll.
+component PatchNotes inherits Rectangle {
+    property <bool> two: Updates.latest != "";
+    // 0: the new version, 1: the running one.
+    property <int> tab: self.two ? 0 : 1;
+    // The taller tab's notes, so switching tabs doesn't resize the dialog.
+    property <length> tall: max(self.two ? fresh.min-height : 0, now.min-height);
+    property <[{index: int, name: string}]> tabs: self.two ? [
+        { index: 0, name: Updates.latest + " · new" },
+        { index: 1, name: Updates.running + " · running" },
+    ] : [{ index: 1, name: Updates.running + " · running" }];
+    background: Theme.picnic ? #5B331C55 : Theme.dark ? #00000077 : #00000044;
+    TouchArea {
+        clicked => {
+            Updates.notes-open = false;
+        }
+    }
+    FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                Updates.notes-open = false;
+            } else if event.text == Key.LeftArrow && root.two {
+                root.tab = 0;
+            } else if event.text == Key.RightArrow && root.two {
+                root.tab = 1;
+            } else if event.text == Key.UpArrow {
+                notes.content-y = min(0, notes.content-y + 40px);
+            } else if event.text == Key.DownArrow {
+                notes.content-y = max(notes.height - notes.content-height, notes.content-y - 40px);
+            } else {
+                return reject;
+            }
+            accept
+        }
+        // Clicks on the card stay on it.
+        TouchArea {
+            x: card.x;
+            y: card.y;
+            width: card.width;
+            height: card.height;
+        }
+        card := Card {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 440px;
+            // As tall as the notes, up to 460 px; longer notes scroll.
+            height: min(460px, parent.height - 40px, self.preferred-height);
+            inset: 0;
+            fill: Theme.popup;
+            accessible-role: groupbox;
+            accessible-label: "Patch notes";
+            HorizontalLayout {
+                padding: 12px;
+                padding-bottom: 6px;
+                SectionTitle {
+                    text: "Patch notes";
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    width: 24px;
+                    accessible-role: button;
+                    accessible-label: "Close";
+                    accessible-action-default => {
+                        Updates.notes-open = false;
+                    }
+                    background: shut.has-hover ? Theme.hover : transparent;
+                    border-radius: Theme.picnic ? 0 : 3px;
+                    Muted {
+                        text: "✕";
+                        horizontal-alignment: center;
+                    }
+                    shut := TouchArea {
+                        clicked => {
+                            Updates.notes-open = false;
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                alignment: start;
+                accessible-role: tab-list;
+                for t in root.tabs: Rectangle {
+                    property <bool> on: t.index == root.tab;
+                    accessible-role: AccessibleRole.tab;
+                    accessible-label: t.name;
+                    accessible-checked: self.on;
+                    accessible-action-default => {
+                        root.tab = t.index;
+                    }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 5px;
+                        padding-bottom: 7px;
+                        Label {
+                            text: t.name;
+                            color: t.index == root.tab ? Theme.fg : Theme.muted;
+                        }
+                    }
+                    Rectangle {
+                        y: parent.height - self.height;
+                        height: Theme.picnic ? 3px : 2px;
+                        background: t.index == root.tab ? Theme.accent : transparent;
+                    }
+                    TouchArea {
+                        clicked => {
+                            root.tab = t.index;
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: Theme.picnic ? 2px : 1px;
+                background: Theme.line;
+            }
+            notes := Flickable {
+                vertical-stretch: 1;
+                min-height: 60px;
+                preferred-height: root.tall;
+                content-height: max(self.height, root.tall);
+                fresh := NoteList {
+                    width: notes.width;
+                    height: notes.content-height;
+                    visible: root.tab == 0;
+                    lines: Updates.new-notes;
+                    empty: "No notes for this release.";
+                }
+                now := NoteList {
+                    width: notes.width;
+                    height: notes.content-height;
+                    visible: root.tab == 1;
+                    lines: Updates.running-notes;
+                    empty: Updates.running-notes-status;
+                }
+            }
+            Rectangle {
+                height: Theme.picnic ? 2px : 1px;
+                background: Theme.line;
+            }
+            HorizontalLayout {
+                padding: 10px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: end;
+                PushButton {
+                    text: "Close";
+                    clicked => {
+                        Updates.notes-open = false;
+                    }
+                }
+                if Updates.latest != "" && !Updates.from-source && Updates.state != UpdateState.updating: PushButton {
+                    text: "Update to " + Updates.latest;
+                    update: true;
+                    clicked => {
+                        Updates.notes-open = false;
+                        Updates.update();
+                    }
                 }
             }
         }
@@ -2674,7 +3236,7 @@ export component MainWindow inherits Window {
                                         text: "!";
                                         color: #ffffff;
                                         font-size: 11px;
-                                        font-weight: 700;
+                                        font-weight: Theme.picnic ? Theme.weight : 700;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
@@ -2887,6 +3449,13 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+
+    if Updates.notes-open: PatchNotes {
+        x: body.inner-x;
+        y: body.inner-y + title-bar.height;
+        width: body.inner-width;
+        height: body.inner-height - title-bar.height;
     }
 
     // Last, so nothing covers them.

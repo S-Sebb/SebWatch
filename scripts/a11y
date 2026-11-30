@@ -2,10 +2,10 @@
 # What a screen reader sees: runs the app on a headless KWin (`--virtual`) with its own D-Bus
 # session and accessibility bus, so nothing shows on the desktop, and reads its AT-SPI tree.
 # Checks the tiles and column headers say what they measure, that only bar sections a click acts
-# on offer an action, selects a row through AT-SPI and
-# checks the selection stays on it across a refresh, that the click doesn't expand it, that End
-# and Kill name it, that Kill asks first with Cancel focused (cancelled: nothing is ended or
-# killed), and that Pause turns into Resume with its strip. One line per check; the tree in
+# on offer an action, selects a row through AT-SPI and checks the selection stays on it across a
+# refresh, that the click doesn't expand it, that End and Kill name it, that Kill asks first with
+# Cancel focused (cancelled: nothing is ended or killed), that Pause turns into Resume with its
+# strip, and the menu's theme and version items. One line per check; the tree in
 # target/logs/a11y-tree.txt, other logs beside it.
 # SEBWATCH_PRESSURE=18 (debug builds) stands in for the memory pressure, to check the chip.
 set -u
@@ -296,6 +296,11 @@ names = [i["name"] for i in items]
 checked = [i["name"] for i in items if "checked" in i["states"]]
 check("menu items", names == ["System", "Light", "Dark", "SebChat"] and len(checked) == 1,
       f"items {names}, checked {checked}")
+# #97: the Version section's items, whether or not an update is out, and its switch.
+version = {n["name"] for n in nodes if n["role"] == "button"}
+switch = [n for n in nodes if n["name"] == "Check automatically"]
+check("version items", {"Check for updates", "Patch notes"} <= version and len(switch) == 1,
+      f"buttons {sorted(version)}, {len(switch)} switches")
 
 # #11: the ⓘ button after the Swap title opens "Memory pressure and swap"; each line reads as its
 # key and text.
