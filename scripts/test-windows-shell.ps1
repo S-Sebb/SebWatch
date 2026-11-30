@@ -5,6 +5,9 @@ param([string]$dir)
 $ErrorActionPreference = 'Stop'
 $out = "$dir\out"
 $results = "$out\results.txt"
+# A failure outside the checks (a type that doesn't compile: Windows PowerShell treats warnings as
+# errors) says so and ends.
+trap { Add-Content -Encoding UTF8 $results "FAIL run: $_"; Set-Content "$out\done.txt" 'done'; exit 1 }
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -21,7 +24,7 @@ public static class W {
     [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
-    public static IntPtr Main(uint pid) {
+    public static IntPtr Shown(uint pid) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, l) => {
             uint p; GetWindowThreadProcessId(h, out p);
@@ -51,7 +54,7 @@ function Launch($name) {
     $h = [IntPtr]::Zero
     while ($h -eq [IntPtr]::Zero -and $clock.ElapsedMilliseconds -lt 30000 -and -not $p.HasExited) {
         Start-Sleep -Milliseconds 100
-        $h = [W]::Main([uint32]$p.Id)
+        $h = [W]::Shown([uint32]$p.Id)
     }
     if ($h -eq [IntPtr]::Zero) { throw "no window for $name" }
     # Its listening window and shortcut come right after the main window.
