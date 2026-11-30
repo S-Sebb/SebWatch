@@ -156,11 +156,13 @@ the values only). A short one keeps about 8 table rows and scrolls the whole pag
 It refreshes every 2 s while visible and does nothing while minimised or hidden. On Linux a
 minimised or hidden window draws no frames, so no frame means no reading. Windows keeps drawing a
 minimised window and the software renderer reports no frames, so there it asks winit every
-half second whether the window is minimised (#136). `scripts/test-windows-renderer` checks the
-fallback, the pause, startup and the shadow in a Remote Desktop session on TCSBackEnd: no
-OpenGL there, startup 0.2–3.6 s with the failed GL attempt and the same without it (the first
-start after a copy takes 7–11 s either way), and SebChat's shadow and transparent margin
-composite over the wallpaper as on Linux.
+half second whether the window is shown and not minimised, and each refresh goes by the latest
+answer (#136). `scripts/test-windows-renderer` checks the fallback, the pause, startup and the
+shadow in a Remote Desktop session on TCSBackEnd: no OpenGL there; startup 0.15–1.9 s with the
+failed GL attempt (one start 5.6 s) and 0.12–2.9 s without it, the first start after a copy
+6.5–19.6 s either way; SebChat's shadow and transparent margin composite over the wallpaper as on
+Linux. A start that fails on Windows shows the error in a message box, as Explorer gives the app
+no stderr.
 Readings that fail say so rather than showing 0: "unavailable" in a tile, "n/a" in a table
 cell, and a KDE-style inline warning above the bars when the figures stop updating, giving the
 cause and the time of the reading shown. A system that can't split memory by app shows a plain

@@ -195,3 +195,6 @@ fn remove_appimage_launcher() -> std::io::Result<()> {
         _ => Ok(()),
     }
 }
+
+/// A start that failed: stderr, already written, says it.
+pub fn fatal(_error: &str) {}

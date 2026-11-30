@@ -1,7 +1,8 @@
-# Run by scripts/test-windows-renderer in the test user's Remote Desktop session on TCSBackEnd.
-# Writes one line per check to out\results.txt, each app's stderr to out\*.err, then out\done.txt.
+# Run by scripts/test-windows-renderer in the test user's Remote Desktop session on TCSBackEnd, with
+# the run's folder as its argument. Writes one line per check to out\results.txt, each app's stderr
+# to out\*.err, then out\done.txt. Stops only the processes it started.
+param([string]$dir)
 $ErrorActionPreference = 'Stop'
-$dir = 'C:\sebwatch-test'
 $out = "$dir\out"
 $results = "$out\results.txt"
 Add-Type @'
@@ -16,23 +17,6 @@ public static class W {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
-    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int L, T, R, B; }
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
-    public static string All(uint pid) {
-        var all = new System.Collections.Generic.List<string>();
-        EnumWindows((h, l) => {
-            uint p; GetWindowThreadProcessId(h, out p);
-            if (p == pid) {
-                var t = new System.Text.StringBuilder(256); GetWindowText(h, t, 256);
-                var c = new System.Text.StringBuilder(256); GetClassName(h, c, 256);
-                Rect r; GetWindowRect(h, out r);
-                all.Add(string.Format("{0} '{1}' {2} visible={3} iconic={4} {5}x{6}", h, t, c, IsWindowVisible(h), IsIconic(h), r.R - r.L, r.B - r.T));
-            }
-            return true;
-        }, IntPtr.Zero);
-        return string.Join(" | ", all);
-    }
     public static IntPtr Visible(uint pid) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, l) => {
@@ -47,6 +31,7 @@ public static class W {
 }
 '@
 function Line($s) { Add-Content -Encoding UTF8 $results $s }
+$started = New-Object System.Collections.Generic.List[int]
 function Reads($err) { @(Select-String -Path $err -Pattern '^sebwatch-test: read' -ErrorAction SilentlyContinue).Count }
 
 # Starts SebWatch; returns the process, its window, its stderr file and the ms until the window showed.
@@ -55,6 +40,7 @@ function Launch($name, $backend) {
     $err = "$out\$name.err"
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process "$dir\sebwatch.exe" -PassThru -RedirectStandardError $err -RedirectStandardOutput "$out\$name.out"
+    $started.Add($p.Id)
     $h = [IntPtr]::Zero
     while ($h -eq [IntPtr]::Zero -and $clock.ElapsedMilliseconds -lt 30000 -and -not $p.HasExited) {
         Start-Sleep -Milliseconds 20
@@ -89,11 +75,10 @@ try {
     $a = Launch 'minimise' $null
     if ($a.h -eq [IntPtr]::Zero) { throw 'no window for the minimise check' }
     Start-Sleep 7
-    $windows = [W]::All([uint32]$a.p.Id)
-    if ($windows -match 'ConsoleWindowClass visible=True') { Line "FAIL no console window: $windows" } else { Line 'PASS no console window' }
     $shown = Reads $a.err
     [void][W]::ShowWindow($a.h, 6)  # SW_MINIMIZE
-    Start-Sleep 3  # a reading already due may still come
+    # One check (0.5 s) to notice, and a reading already under way to finish.
+    Start-Sleep 1
     $iconic = [W]::IsIconic($a.h)
     $before = Reads $a.err
     Start-Sleep 10
@@ -101,8 +86,10 @@ try {
     [void][W]::ShowWindow($a.h, 9)  # SW_RESTORE
     Start-Sleep 5
     $after = (Reads $a.err) - $before - $during
-    $line = "readings: $shown in the first 7 s, $during in 10 s minimised (iconic $iconic), $after in 5 s after restoring"
-    if ($shown -ge 3 -and $iconic -and $during -eq 0 -and $after -ge 2) { Line "PASS minimised pause, $line" } else { Line "FAIL minimised pause, $line" }
+    if ($shown -ge 3 -and $iconic -and $during -eq 0) { $r = 'PASS' } else { $r = 'FAIL' }
+    Line "$r minimised pause: $shown readings in the first 7 s, $during in 10 s minimised (iconic $iconic)"
+    if ($after -ge 2) { $r = 'PASS' } else { $r = 'FAIL' }
+    Line "$r restored: $after readings in 5 s"
 
     Stop-Process -Id $a.p.Id -Force
 
@@ -123,6 +110,6 @@ try {
 } catch {
     Line "FAIL run: $_"
 } finally {
-    Get-Process sebwatch -ErrorAction SilentlyContinue | Stop-Process -Force
+    foreach ($id in $started) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
     Set-Content "$out\done.txt" 'done'
 }

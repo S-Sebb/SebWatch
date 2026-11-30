@@ -538,13 +538,13 @@ fn setup_pages(
     window.on_disk_crumb(move |i| act(&|d| d.crumb(i as usize)));
 }
 
-/// The reader thread: reads every 2 s while the window shows (`drawn`, set by
-/// `platform::shown`; `None` reads always), and at once when an app is expanded or folded or the window resumes; nothing
-/// while it is paused. Ends with the window.
+/// The reader thread: reads every 2 s while the window shows (`shown`, see `platform::shown`;
+/// `None` reads always), and at once when an app is expanded or folded or the window resumes;
+/// nothing while it is paused. Ends with the window.
 fn read_loop(
     mut reader: live::Reader,
     toggles: Receiver<HashSet<String>>,
-    drawn: Option<Arc<AtomicBool>>,
+    shown: Option<Arc<AtomicBool>>,
     paused: Arc<AtomicBool>,
     window: Weak<MainWindow>,
 ) {
@@ -561,10 +561,7 @@ fn read_loop(
             Ok(now) => expanded = now,
             // A minimised or hidden window reads nothing.
             Err(RecvTimeoutError::Timeout) => {
-                if drawn
-                    .as_ref()
-                    .is_some_and(|d| !d.swap(false, Ordering::Relaxed))
-                {
+                if shown.as_deref().is_some_and(|s| !platform::shown::take(s)) {
                     continue;
                 }
             }
@@ -619,7 +616,15 @@ fn save_size(component: &MainWindow) {
     }
 }
 
-fn main() -> Result<(), slint::PlatformError> {
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("sebwatch: {error}");
+        platform::shell::fatal(&error.to_string());
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), slint::PlatformError> {
     // The root half of Scan as admin, under pkexec.
     if std::env::args().nth(1).as_deref() == Some(disk::SERVE) {
         let drive = PathBuf::from(std::env::args_os().nth(2).unwrap_or_default());
@@ -690,6 +695,7 @@ fn main() -> Result<(), slint::PlatformError> {
         .read(REFRESH, &HashSet::new())
         .unwrap_or_else(|error| {
             eprintln!("sebwatch: cannot read memory use: {error}");
+            platform::shell::fatal(&error.to_string());
             std::process::exit(1);
         });
     let (toggled, toggles) = mpsc::channel();
@@ -735,13 +741,11 @@ fn main() -> Result<(), slint::PlatformError> {
         },
     );
 
-    let drawn = Arc::new(AtomicBool::new(false));
-    let notified = platform::shown::watch(&window, {
-        let drawn = drawn.clone();
+    let shown = Arc::new(AtomicBool::new(false));
+    let watched = platform::shown::watch(&window, shown.clone(), {
         let weak = window.as_weak();
         let mut scale = 0.0;
         move || {
-            drawn.store(true, Ordering::Relaxed);
             // Moved to a screen of another scale: icons for it now, even while paused.
             let Some(window) = weak.upgrade() else { return };
             if window.window().scale_factor() != scale {
@@ -755,12 +759,12 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
-    if let Err(error) = &notified {
+    if let Err(error) = &watched {
         eprintln!("sebwatch: refreshing even while hidden, no frame notifications: {error}");
     }
-    let drawn = notified.is_ok().then_some(drawn);
+    let shown = watched.is_ok().then_some(shown);
     let weak = window.as_weak();
-    std::thread::spawn(move || read_loop(reader, toggles, drawn, paused, weak));
+    std::thread::spawn(move || read_loop(reader, toggles, shown, paused, weak));
 
     // Runs on after the window hides, until `quit_event_loop`: closing waits for an install.
     window.show()?;
