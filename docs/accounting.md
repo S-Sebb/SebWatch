@@ -366,6 +366,25 @@ its PID. Only the user's own processes; SebWatch has no root.
 - After End or Kill the window checks every 250 ms whether anything is left: a unit's
   `cgroup.procs`, or the process's `/proc/<pid>/stat` (a zombie counts as gone).
 
+### On Windows (`crates/app/src/platform/windows/ending.rs`)
+
+No signals and no group to kill at once. An app is its processes as grouped in
+`crates/core/src/windows/apps.rs`, read again when End or Kill is offered; each is opened then and
+held, so a PID reused later is never touched.
+
+- **End** posts `WM_CLOSE` to the top-level windows of its processes (as `taskkill` without `/F`)
+  and stops its services (`ControlService(SERVICE_CONTROL_STOP)`). Neither: "No window".
+- **Kill** terminates its processes (`TerminateProcess`), newest first so children go before the
+  parents that would restart them, then for an app keeps terminating children started meanwhile,
+  for up to 1.5 s, while new ones appear.
+- Refused, with the reason in the row's menu: the idle process, System, `csrss`, `wininit`,
+  `winlogon`, `smss`, `lsass` and `services` ("System process"); processes whose token's user
+  isn't this one, or which can't be read and are outside this session ("Another user's"); this
+  user's that can't be opened to terminate (elevated, "Needs admin"); a service this user may not
+  stop ("Needs admin"). Kill on a service's process, which is the system's: "Another user's".
+- End asks first for `explorer`, `dwm`, `sihost` and `ShellExperienceHost`.
+- After End or Kill: every 250 ms, a 0 ms wait on each held process and the services' state.
+
 ## In the window (`crates/app/src/model.rs`, `live.rs`)
 
 - **RAM bar**: what is in use, then what the kernel frees on its own, then Free: the five
