@@ -2065,10 +2065,10 @@ mod tests {
         assert_eq!(
             popup_lines(&info),
             [
-                "Pressure: None · 0% waiting",
-                "Swap: 15.6 GB of 32.0 GB",
-                "zswap: 6.1 GB in 1.9 GB of RAM",
-                "On disk: 9.5 GB"
+                "Pressure: None · 0% waiting".to_string(),
+                format!("{}: 15.6 GB of 32.0 GB", LABELS.swap),
+                "zswap: 6.1 GB in 1.9 GB of RAM".into(),
+                "On disk: 9.5 GB".into()
             ]
         );
         // Claude agents has the most RAM, the emulator the most swap. Each with its RAM in use
