@@ -1,8 +1,9 @@
-anon 20600
+anon 20000
 file 7800
-kernel 600
+kernel 1100
 kernel_stack 7
-shmem 50
+slab_reclaimable 300
+shmem 250
 zswap 1200
 zswapped 99999
 file_mapped 3

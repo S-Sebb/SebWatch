@@ -22,8 +22,9 @@ pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// The live procfs.
 pub const PROC_ROOT: &str = "/proc";
 /// The entry for memory still charged to groups whose processes all exited, outside any
-/// running app's unit or slice. It has no groups.
-pub const CLOSED_APPS: &str = "Closed apps (cache)";
+/// running app's unit or slice. It has no groups. Its RAM in use is what the kernel can't free
+/// on its own: files in RAM-backed folders and kernel memory; its file cache is in File cache.
+pub const CLOSED_APPS: &str = "Left by closed apps";
 
 /// One refresh of the memory accounting.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,9 +49,9 @@ pub struct MemorySnapshot {
 pub struct AppMemory {
     /// Cleaned name, see [`clean_name`] (the key apps are grouped by); AppImage groups use their main process name.
     pub name: String,
-    /// RAM in use: `anon + shmem + kernel + zswap`.
+    /// RAM in use: `anon + shmem + zswap` and the kernel memory the kernel can't reclaim.
     pub ram: u64,
-    /// File cache: `file - shmem`, freed on demand.
+    /// File cache: `file - shmem` and reclaimable slab, both freed on demand.
     pub file_cache: u64,
     /// Swapped out: `memory.swap.current`.
     pub swap: u64,
@@ -68,6 +69,10 @@ pub struct Exited {
     /// Relative to the cgroup root.
     pub group: PathBuf,
     pub ram: u64,
+    /// The part of `ram` in RAM-backed files (tmpfs) and shared memory: `shmem`.
+    pub shmem: u64,
+    /// The part of `ram` in kernel memory the kernel can't reclaim.
+    pub kernel: u64,
     pub file_cache: u64,
     pub swap: u64,
 }
@@ -192,6 +197,8 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
             entry.expect("just added").exited.push(Exited {
                 group: group.clone(),
                 ram: own.ram(),
+                shmem: own.shmem,
+                kernel: own.kernel_unreclaimable(),
                 file_cache: own.file_cache(),
                 swap: own.swap,
             });
@@ -265,7 +272,8 @@ pub fn splits_by_app(cgroup_root: &Path) -> bool {
 pub struct Totals {
     pub total: u64,
     pub free: u64,
-    /// Page cache, `Active(file) + Inactive(file)`.
+    /// What the kernel frees on its own: page cache, `Active(file) + Inactive(file)`, and
+    /// reclaimable slab, `SReclaimable`.
     pub file_cache: u64,
     pub zswap_pool: u64,
 }
@@ -276,9 +284,51 @@ pub fn totals(proc_root: &Path) -> io::Result<Totals> {
     Ok(Totals {
         total: kb("MemTotal")?,
         free: kb("MemFree")?,
-        file_cache: kb("Active(file)")? + kb("Inactive(file)")?,
+        file_cache: kb("Active(file)")? + kb("Inactive(file)")? + kb("SReclaimable").unwrap_or(0),
         zswap_pool: kb("Zswap").unwrap_or(0),
     })
+}
+
+/// A RAM-backed folder (a tmpfs mount) and how much its files take.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RamFolder {
+    pub path: PathBuf,
+    pub used: u64,
+}
+
+/// The tmpfs mounts in `<proc_root>/mounts` holding any files, most used first. Their files are
+/// `shmem` in the groups that wrote them; the kernel can't drop them, only swap them out.
+pub fn ram_folders(proc_root: &Path) -> Vec<RamFolder> {
+    let mounts = fs::read_to_string(proc_root.join("mounts")).unwrap_or_default();
+    let mut folders: Vec<RamFolder> = Vec::new();
+    for line in mounts.lines() {
+        let mut fields = line.split(' ');
+        let (Some(_), Some(path), Some("tmpfs")) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        // Spaces and tabs in mount points are octal escapes.
+        let path = PathBuf::from(path.replace("\\040", " ").replace("\\011", "\t"));
+        if folders.iter().any(|f| f.path == path) {
+            continue;
+        }
+        if let Some(used) = used_space(&path).filter(|&u| u > 0) {
+            folders.push(RamFolder { path, used });
+        }
+    }
+    folders.sort_by(|a, b| b.used.cmp(&a.used).then_with(|| a.path.cmp(&b.path)));
+    folders
+}
+
+fn used_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid NUL-terminated path and a statvfs the call fills in.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    Some((stat.f_blocks - stat.f_bfree) as u64 * stat.f_frsize as u64)
 }
 
 /// Share of the last 10 s some task waited for memory, 0–100: `some avg10` of
@@ -323,6 +373,8 @@ struct Charge {
     anon: u64,
     file: u64,
     kernel: u64,
+    /// Part of `kernel`: dentry and inode caches, which the kernel drops under pressure.
+    slab_reclaimable: u64,
     shmem: u64,
     zswap: u64,
     swap: u64,
@@ -346,26 +398,33 @@ impl Charge {
             anon: get("anon"),
             file: get("file"),
             kernel: get("kernel"),
+            slab_reclaimable: get("slab_reclaimable"),
             shmem: get("shmem"),
             zswap: get("zswap"),
             swap,
         })
     }
 
-    /// RAM in use: `anon + shmem + kernel + zswap`.
+    /// RAM in use: `anon + shmem + zswap` and the kernel memory that can't be reclaimed.
     fn ram(&self) -> u64 {
-        self.anon + self.shmem + self.kernel + self.zswap
+        self.anon + self.shmem + self.kernel_unreclaimable() + self.zswap
     }
 
-    /// `file - shmem`: shmem is counted in `file` too.
+    /// `file - shmem` (shmem is counted in `file` too) plus reclaimable slab: all of it the
+    /// kernel frees on its own when it needs the room.
     fn file_cache(&self) -> u64 {
-        self.file.saturating_sub(self.shmem)
+        self.file.saturating_sub(self.shmem) + self.slab_reclaimable.min(self.kernel)
+    }
+
+    fn kernel_unreclaimable(&self) -> u64 {
+        self.kernel.saturating_sub(self.slab_reclaimable)
     }
 
     fn add(&mut self, o: &Charge) {
         self.anon += o.anon;
         self.file += o.file;
         self.kernel += o.kernel;
+        self.slab_reclaimable += o.slab_reclaimable;
         self.shmem += o.shmem;
         self.zswap += o.zswap;
         self.swap += o.swap;
@@ -377,6 +436,7 @@ impl Charge {
             anon: self.anon.saturating_sub(o.anon),
             file: self.file.saturating_sub(o.file),
             kernel: self.kernel.saturating_sub(o.kernel),
+            slab_reclaimable: self.slab_reclaimable.saturating_sub(o.slab_reclaimable),
             shmem: self.shmem.saturating_sub(o.shmem),
             zswap: self.zswap.saturating_sub(o.zswap),
             swap: self.swap.saturating_sub(o.swap),
