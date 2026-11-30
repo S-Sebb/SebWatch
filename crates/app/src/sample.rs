@@ -54,6 +54,8 @@ fn app(
 
 /// A unit of this user's systemd, as End and Kill find it.
 fn unit(leaf: &str) -> sebwatch_core::model::GroupKey {
+    // This user's, so End and Kill on Linux take the sample's units for theirs; any number
+    // elsewhere, as nothing there reads it.
     #[cfg(target_os = "linux")]
     let uid = crate::ending::System::new().uid;
     #[cfg(not(target_os = "linux"))]

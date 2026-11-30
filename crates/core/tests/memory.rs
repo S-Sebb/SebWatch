@@ -1,14 +1,46 @@
 //! The Linux reader on a recorded cgroup tree and /proc.
 #![cfg(target_os = "linux")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sebwatch_core::linux::memory::{pressure, read, zswap};
 use sebwatch_core::model::{CLOSED_APPS, GroupKey, Zswap};
 
+/// Copies `from` into `to`, folder by folder.
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}
+
+/// The `memory` fixture in `dir`, with the AppImage unit's dash escaped as systemd names it
+/// (`\x2d`). Git keeps it without the backslash, which Windows can't check out.
+fn escaped_fixture(dir: &Path) -> PathBuf {
+    let fixtures = dir.join("memory");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory"),
+        &fixtures,
+    );
+    let slice = fixtures.join("cgroup/user.slice/app.slice");
+    std::fs::rename(
+        slice.join("app-appimagekit_ab12cd34-x2dT3_Code@deadbeef.service"),
+        slice.join(r"app-appimagekit_ab12cd34\x2dT3_Code@deadbeef.service"),
+    )
+    .unwrap();
+    fixtures
+}
+
 #[test]
 fn fixture_sums_exactly_to_mem_total() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory");
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = escaped_fixture(dir.path());
     let m = read(&fixtures.join("cgroup"), &fixtures.join("proc")).unwrap();
 
     let apps: Vec<_> = m

@@ -6,11 +6,26 @@
 use std::path::{Path, PathBuf};
 
 use sebwatch_core::model::SERVICE_ICON;
+use slint::Image;
 
-use crate::icons::Want;
+/// An icon's size: in device pixels, and the scale of the theme folders that fit it best.
+#[derive(Clone, Copy)]
+struct Want {
+    px: u32,
+    scale: u32,
+}
 
-/// The file for `icon` at the wanted size; None for the shipped generic one.
-pub fn find(icon: &str, want: Want) -> Option<PathBuf> {
+/// `icon` at `px` device pixels square for a window at `scale`; None for the shipped generic one.
+pub fn find(icon: &str, px: u32, scale: f32) -> Option<Image> {
+    let want = Want {
+        px,
+        scale: scale.ceil().max(1.0) as u32,
+    };
+    crate::icons::load(&path(icon, want)?, px)
+}
+
+/// The file for `icon` at the wanted size.
+fn path(icon: &str, want: Want) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();

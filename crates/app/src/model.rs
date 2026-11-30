@@ -2455,13 +2455,24 @@ mod tests {
         );
     }
 
-    // Group keys that aren't UTF-8 are Unix's.
-    #[cfg(unix)]
     #[test]
     fn groups_whose_names_show_alike_are_rows_of_their_own_and_end_apart() {
-        use std::os::unix::ffi::OsStrExt;
-        let raw = GroupKey::new(std::ffi::OsStr::from_bytes(b"app.slice/app-\xff.scope"));
-        let shown = GroupKey::from("app.slice/app-\u{fffd}.scope");
+        named_alike("a/foo".into(), "b/foo".into(), "foo");
+        // Group keys that aren't UTF-8 are Unix's.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = GroupKey::new(std::ffi::OsStr::from_bytes(b"app.slice/app-\xff.scope"));
+            named_alike(
+                raw,
+                "app.slice/app-\u{fffd}.scope".into(),
+                "app-\u{fffd}.scope",
+            );
+        }
+    }
+
+    /// Two groups of one app whose rows read `name`: each is picked and ended on its own.
+    fn named_alike(raw: GroupKey, shown: GroupKey, name: &str) {
         let mut s = crate::sample::snapshot();
         let emulator = &mut s.apps[1];
         emulator.group_keys = vec![raw.clone(), shown.clone()];
@@ -2485,7 +2496,7 @@ mod tests {
         for row in [2, 3] {
             view.pick(row);
             let picked = view.render().selected.unwrap();
-            assert_eq!(picked.name, "app-\u{fffd}.scope");
+            assert_eq!(picked.name, name);
             ended.push(picked.endable);
         }
         assert_eq!(
@@ -2930,7 +2941,12 @@ mod tests {
         assert!(shown.rows.is_empty());
         assert_eq!(
             names(&shown.memory),
-            ["Used, not split by app", "Zswap pool", "File cache", "Free"]
+            [
+                "Used, not split by app",
+                LABELS.compressed,
+                LABELS.file_cache,
+                "Free"
+            ]
         );
         let sum: f32 = slint::Model::iter(&shown.memory.segments)
             .map(|s| s.fraction)

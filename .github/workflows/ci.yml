@@ -30,18 +30,9 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      # The commit's files rather than actions/checkout: git on Windows refuses a path with a
-      # backslash even outside a sparse checkout, and the cgroup fixtures have systemd's escaped
-      # names. Only Linux's memory test reads them. CLAUDE.md is a link Windows needn't make.
-      - name: Get the source
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          curl -sSfL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" |
-            tar -xz --strip-components=1 \
-              --exclude='*/crates/core/tests/fixtures/memory' --exclude='*/CLAUDE.md'
+      # The files as on Linux: tests compare texts with Unix line endings.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

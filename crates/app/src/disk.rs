@@ -168,14 +168,24 @@ impl Scan {
 }
 
 /// Where a drive's scan is kept: `sebwatch/disk/<mount point>` in the user's cache folder
-/// (`$XDG_CACHE_HOME`), its slashes written as `%2F`.
+/// (`$XDG_CACHE_HOME`).
 fn saved(drive: &Path) -> Option<PathBuf> {
-    let cache = crate::platform::files::cache_dir()?;
-    let name = drive
+    Some(
+        crate::platform::files::cache_dir()?
+            .join("sebwatch/disk")
+            .join(file_name(drive)),
+    )
+}
+
+/// The mount point as one file name: `/`, `\` and `:` (Windows' `C:\`) written as `%2F`, `%5C`
+/// and `%3A`.
+fn file_name(drive: &Path) -> String {
+    drive
         .to_string_lossy()
         .replace('%', "%25")
-        .replace('/', "%2F");
-    Some(cache.join("sebwatch/disk").join(name))
+        .replace('/', "%2F")
+        .replace('\\', "%5C")
+        .replace(':', "%3A")
 }
 
 /// How a scan ended.
@@ -1379,6 +1389,13 @@ pub mod tests {
     }
 
     #[test]
+    fn a_drive_is_one_file_name() {
+        assert_eq!(file_name(Path::new("/")), "%2F");
+        assert_eq!(file_name(Path::new("/media/50%")), "%2Fmedia%2F50%25");
+        assert_eq!(file_name(Path::new(r"C:\")), "C%3A%5C");
+    }
+
+    #[test]
     fn a_scan_saves_as_text_and_comes_back_the_same() {
         let (_, mut scan) = sample();
         scan.at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
@@ -1490,6 +1507,8 @@ pub mod tests {
     }
 
     /// The root half writes what the app half reads.
+    // Windows' scanner is a stub so far.
+    #[cfg(target_os = "linux")]
     #[test]
     fn serve_writes_progress_lines_then_the_scan() {
         let root = tempfile::tempdir().unwrap();
@@ -1533,7 +1552,9 @@ pub mod tests {
         // The centre names the folder it goes back from, for a chart too small to show it.
         disk.point(0.5, 0.5);
         let view = disk.render(SystemTime::now());
-        assert_eq!(view.tip_title, "/home/tony · 266.0 GB");
+        // Joined with the platform's separator, as a real drive's path is.
+        let tony = Path::new("/").join("home").join("tony");
+        assert_eq!(view.tip_title, format!("{} · 266.0 GB", tony.display()));
         assert!(disk.click());
         assert_eq!(disk.render(SystemTime::now()).centre_name, "home");
         assert!(disk.crumb(0));

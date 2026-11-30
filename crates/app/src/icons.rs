@@ -1,5 +1,5 @@
-//! App icons: the file the platform finds for an icon's name (`platform::icons`), else a generic
-//! app icon shipped in the app. A bitmap is taken at the size the row shows in device pixels, as
+//! App icons: the image the platform finds for an icon's name (`platform::icons`), else a
+//! generic app icon shipped in the app. A bitmap is taken at the size the row shows in device pixels, as
 //! Plasma does, and shrunk to it by averaging: the renderer samples it bilinearly without
 //! mipmaps, so a 256 px icon drawn at 22 px looks harsh. Loaded once per name and scale.
 
@@ -26,17 +26,6 @@ impl Default for Icons {
     }
 }
 
-/// An icon's size: in device pixels, and the scale of the theme folders that fit it best.
-#[derive(Clone, Copy)]
-pub struct Want {
-    pub px: u32,
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "for icon themes, Linux's")
-    )]
-    pub scale: u32,
-}
-
 impl Icons {
     /// Follows the window's scale factor, loading the icons again when it changes; whether it did.
     pub fn scale(&mut self, scale_factor: f32) -> bool {
@@ -49,23 +38,19 @@ impl Icons {
     }
 
     pub fn get(&mut self, icon: &str) -> Image {
-        let want = Want {
-            px: (ROW_ICON * self.scale).round() as u32,
-            scale: self.scale.ceil().max(1.0) as u32,
-        };
+        let px = (ROW_ICON * self.scale).round() as u32;
         self.loaded
             .entry(icon.to_string())
             .or_insert_with(|| {
-                crate::platform::icons::find(icon, want)
-                    .and_then(|path| load(&path, want.px))
-                    .unwrap_or_else(generic)
+                crate::platform::icons::find(icon, px, self.scale).unwrap_or_else(generic)
             })
             .clone()
     }
 }
 
 /// The image at `path`, a bitmap larger than `px` square shrunk to fit it.
-fn load(path: &Path, px: u32) -> Option<Image> {
+#[cfg_attr(windows, expect(dead_code, reason = "Windows' icons come with #115"))]
+pub fn load(path: &Path, px: u32) -> Option<Image> {
     let image = Image::load_from_path(path).ok()?;
     if path.extension().is_some_and(|e| e == "svg") {
         return Some(image);
