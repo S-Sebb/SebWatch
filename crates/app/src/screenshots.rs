@@ -795,6 +795,82 @@ fn bar_section_hover_and_click() {
     short.pointer(x, y, true);
     assert_eq!(ui.get_current(), 1);
     assert!(swatch(&short.render()), "the row scrolled into sight");
+
+    // #71: a jump past an expanded app of 200 processes, rows with a details line, lands on the
+    // row: clicking T3 Code's section shows its swatch. T3 Code is expanded too, so its row is
+    // far from the table's end, where a list view's guess would be put right.
+    shot.window
+        .set_size(PhysicalSize::new(shot.width, shot.height));
+    let mut long = crate::sample::snapshot();
+    let processes = || {
+        (0..200)
+            .map(|pid| crate::model::Part {
+                group: false,
+                name: "node".into(),
+                detail: pid.to_string(),
+                about: format!("started 09:12 · node worker.js --id {pid}"),
+                ram: Some(1 << 20),
+                swap: Some(0),
+                cpu: 0.0,
+                disk_per_s: None,
+            })
+            .collect()
+    };
+    long.apps[1].parts = processes();
+    long.apps[3].parts = processes();
+    crate::present(&ui, long);
+    toggle(&ui, "Android emulator");
+    toggle(&ui, "T3 Code");
+    let t3 = theme.get_series().row_data(3).unwrap();
+    let in_sight = |pixels: &[Rgb8Pixel]| {
+        (0..pixels.len()).any(|i| (i as u32 % shot.width) < 60 && same(pixels[i], t3))
+    };
+    let pixels = shot.render();
+    assert!(!in_sight(&pixels), "T3 Code's row starts out of sight");
+    let (x, y) = find(&pixels, shot.width, t3);
+    shot.pointer(x, y, true);
+    assert_eq!(ui.get_end_name().as_str(), "T3 Code");
+    assert!(
+        in_sight(&shot.render()),
+        "T3 Code's row scrolled into sight"
+    );
+    // A refresh that keeps the rows' number but moves the 200 detailed rows from below the view
+    // to above it, the table scrolled 100 rows down: rows are still drawn in the view (the
+    // name column holds text), not where the old order put them.
+    shot.tap(Key::Escape);
+    toggle(&ui, "T3 Code");
+    toggle(&ui, "Claude agents");
+    let mut plain = crate::sample::snapshot();
+    plain.apps[0].parts = processes();
+    plain.apps[0].parts.iter_mut().for_each(|p| p.about.clear());
+    plain.apps[1].parts = processes();
+    crate::present(&ui, plain);
+    let rows = ui.get_rows().row_count();
+    let scroll = |delta_y: f32| {
+        shot.window.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(300.0, 700.0),
+            delta_x: 0.0,
+            delta_y,
+        });
+        shot.window.dispatch_event(WindowEvent::PointerExited);
+    };
+    scroll(100_000.0);
+    scroll(-100.0 * 28.0);
+    let text = |pixels: &[Rgb8Pixel]| {
+        (500..820)
+            .flat_map(|y| (90..330).map(move |x| pixels[y * shot.width as usize + x]))
+            .filter(|p| p.r > 200 && p.g > 200 && p.b > 200)
+            .count()
+    };
+    assert!(text(&shot.render()) > 200, "rows in view before");
+    let mut moved = crate::sample::snapshot();
+    moved.apps[0].parts = processes();
+    moved.apps[0].parts.iter_mut().for_each(|p| p.about.clear());
+    moved.apps[1].parts = processes();
+    moved.apps[1].ram = 40 << 30;
+    crate::present(&ui, moved);
+    assert_eq!(ui.get_rows().row_count(), rows);
+    assert!(text(&shot.render()) > 200, "rows in view after the reorder");
 }
 
 /// #99: one pointer click on a button acts, though it hasn't the focus: the menu button opens

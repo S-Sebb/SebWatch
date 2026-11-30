@@ -67,3 +67,7 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   moves from every app's RAM in use to its file cache, not only closed apps': the kernel drops
   it under pressure, and closing the app doesn't free it, the same as page cache. So does
   reclaimable slab charged to no cgroup (`SReclaimable` minus the apps').
+- **Process details line:** each process row of an expanded app has a second muted line across
+  the whole row: its user (only when not you), "started <time>" and its command line with the
+  home folder as `~`, cut off at the window edge; not a tooltip, so same-name processes tell
+  apart at a glance (mockup approved, #71). Seb, 2026-11-30.

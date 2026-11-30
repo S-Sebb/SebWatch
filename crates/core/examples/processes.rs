@@ -12,9 +12,9 @@ fn main() -> std::io::Result<()> {
     let mib = |b: u64| b as f64 / 1048576.0;
     for app in read(cgroup, proc)?.apps.iter().take(3) {
         let start = Instant::now();
-        let first = read_sample(cgroup, proc, &app.cgroups);
+        let first = read_sample(cgroup, proc, &app.cgroups, &Default::default());
         std::thread::sleep(Duration::from_secs(1));
-        let second = read_sample(cgroup, proc, &app.cgroups);
+        let second = read_sample(cgroup, proc, &app.cgroups, &first);
         let d = drill_down(app.ram, &first, &second, start.elapsed());
         println!("{} ({:.1} MiB RAM in use)", app.name, mib(app.ram));
         for g in &d.groups {
