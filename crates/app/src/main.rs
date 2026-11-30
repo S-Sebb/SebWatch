@@ -684,6 +684,7 @@ fn run() -> Result<(), slint::PlatformError> {
             .upgrade_in_event_loop(move |window| window.global::<Theme>().set_desktop_dark(dark));
     });
     window.on_theme_chosen(settings::save_theme);
+    platform::shell::serve(&window);
     version::setup(
         &window,
         update::Install::detect(),

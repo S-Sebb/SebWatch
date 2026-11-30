@@ -45,6 +45,13 @@ Android emulators never appear.
   uninstall (`sebwatch --bind-win-esc`, `--unbind-win-esc`). One SebWatch at a time: it owns
   the D-Bus name `io.github.S_Sebb.SebWatch`, and a second start raises the first one's window
   through a KWin script (Wayland lets no app raise another's window) and exits.
+- **SebWatch's own shortcut on Windows** (#120): Win+Esc, or Ctrl+Alt+Esc where Windows or
+  another app keeps Win+Esc, a hotkey (`RegisterHotKey`) changed or turned off in the ☰ menu's
+  Shortcut section and kept in `%APPDATA%\sebwatch\settings`. One SebWatch at a time there too:
+  the first holds the mutex `Local\io.github.S_Sebb.SebWatch` and a message-only window, which
+  receives the hotkey and a second start's message to raise the window; the second start lets
+  the first take the foreground (`AllowSetForegroundWindow`) and exits. The exe's icon is
+  `art/sebwatch.ico`, made from `art/icons` by `art/make-icon.py`.
 
 ## Main window
 
