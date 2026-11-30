@@ -1,8 +1,9 @@
 //! Friendly name and icon name for a cgroup leaf (see docs/accounting.md, "Apps are cgroups").
 //!
-//! Order: a running Android emulator gets its own name; then the `.desktop` file of the desktop
-//! or Flatpak id in the leaf name; then the unit file's `Description=`, or for a `systemd-run`
-//! unit (whose Description is its command line) the program it runs; then the cleaned name.
+//! Order: a running Android emulator gets its own name; then a Steam game its shortcut or manifest
+//! name; then the `.desktop` file of the desktop or Flatpak id in the leaf name; then the unit
+//! file's `Description=`, or for a `systemd-run` unit (whose Description is its command line) the
+//! program it runs; then the cleaned name.
 //! Everything is read from files, once per leaf name. Files are found by the leaf's own bytes:
 //! a leaf that isn't UTF-8 has no desktop or unit file (systemd escapes unit names), so it is
 //! named from its cleaned name alone, never from a file another leaf shows alike.
@@ -19,23 +20,31 @@ use crate::model::{AGENT_ICON, AppName, SERVICE_ICON};
 pub struct Naming {
     desktop_dirs: Vec<PathBuf>,
     unit_dirs: Vec<PathBuf>,
+    /// Steam installs, each holding `steamapps/libraryfolders.vdf`.
+    steam_dirs: Vec<PathBuf>,
     /// By leaf, its own bytes.
     cache: HashMap<OsString, AppName>,
 }
 
 impl Naming {
     /// `desktop_dirs` hold `.desktop` files directly (`…/share/applications`); `unit_dirs` hold
-    /// systemd unit files. Earlier directories win.
-    pub fn new(desktop_dirs: Vec<PathBuf>, unit_dirs: Vec<PathBuf>) -> Self {
+    /// systemd unit files; `steam_dirs` are Steam installs. Earlier directories win.
+    pub fn new(
+        desktop_dirs: Vec<PathBuf>,
+        unit_dirs: Vec<PathBuf>,
+        steam_dirs: Vec<PathBuf>,
+    ) -> Self {
         Self {
             desktop_dirs,
             unit_dirs,
+            steam_dirs,
             cache: HashMap::new(),
         }
     }
 
     /// The XDG data directories plus both Flatpak export directories, and the user and system
-    /// unit directories (user first: app groups live under the user manager).
+    /// unit directories (user first: app groups live under the user manager), and the native and
+    /// Flatpak Steam installs.
     pub fn from_env() -> Self {
         let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
         let data_home =
@@ -79,7 +88,13 @@ impl Naming {
         ] {
             unit_dirs.push(dir.into());
         }
-        Self::new(desktop_dirs, unit_dirs)
+        // `~/.steam/steam` points at any native install (Debian's included); Steam ignores
+        // XDG_DATA_HOME.
+        let steam_dirs = vec![
+            home.join(".steam/steam"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        ];
+        Self::new(desktop_dirs, unit_dirs, steam_dirs)
     }
 
     /// Name and icon for a group such as `…/app-flatpak-app.zen_browser.zen-1234.scope`,
@@ -112,6 +127,9 @@ impl Naming {
         let Some(leaf) = leaf.to_str() else {
             return generic(cleaned);
         };
+        if let Some(app) = steam_game(leaf).and_then(|id| self.steam_game(id)) {
+            return app;
+        }
         if let Some(app) = app_id_bytes(leaf).and_then(|id| self.desktop_entry(id)) {
             return app;
         }
@@ -152,6 +170,53 @@ impl Naming {
         })
     }
 
+    /// A Steam game's shortcut (the `.desktop` file whose `Exec` runs `steam://rungameid/<id>`),
+    /// else the `name` in its manifest in any of Steam's libraries, with Steam's icon for it.
+    fn steam_game(&self, id: &str) -> Option<AppName> {
+        let url = format!("steam://rungameid/{id}");
+        let runs_game = |text: &str| {
+            group_value(text, "Desktop Entry", "Exec")
+                .is_some_and(|exec| exec.split_whitespace().any(|word| word == url))
+        };
+        let shortcut = self
+            .desktop_dirs
+            .iter()
+            .filter_map(|dir| fs::read_dir(dir).ok())
+            .flat_map(|entries| entries.flatten())
+            .filter(|entry| entry.path().extension() == Some(OsStr::new("desktop")))
+            .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+            .find(|text| runs_game(text) && group_value(text, "Desktop Entry", "Name").is_some());
+        let icon = format!("steam_icon_{id}");
+        if let Some(text) = shortcut {
+            let name = group_value(&text, "Desktop Entry", "Name")?;
+            let icon = group_value(&text, "Desktop Entry", "Icon").unwrap_or(&icon);
+            return Some(AppName {
+                name: name.into(),
+                icon: icon.into(),
+                agents: false,
+                detail: None,
+            });
+        }
+        let manifest = format!("steamapps/appmanifest_{id}.acf");
+        let name = self
+            .steam_dirs
+            .iter()
+            .filter_map(|dir| fs::read_to_string(dir.join("steamapps/libraryfolders.vdf")).ok())
+            .flat_map(|vdf| {
+                vdf_values(&vdf, "path")
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>()
+            })
+            .find_map(|library| fs::read_to_string(library.join(&manifest)).ok())
+            .and_then(|text| vdf_values(&text, "name").next().map(str::to_owned))?;
+        Some(AppName {
+            name,
+            icon,
+            agents: false,
+            detail: None,
+        })
+    }
+
     /// `Description=` from the unit file, or from its template for `foo@instance.service`.
     fn unit_description(&self, leaf: &str) -> Option<String> {
         let mut files = vec![leaf.to_owned()];
@@ -179,6 +244,20 @@ fn command_program(command: &str) -> Option<String> {
                 && !matches!(*word, "setsid" | "env" | "nohup")
         })
         .map(str::to_owned)
+}
+
+/// The AppId in a Steam game's scope, `app-steam-app<AppId>-<pid>.scope`.
+fn steam_game(leaf: &str) -> Option<&str> {
+    let id = strip_tail(leaf.strip_suffix(".scope")?).strip_prefix("app-steam-app")?;
+    Some(id).filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The values of `"key" "value"` lines in a Valve KeyValues file, at any depth.
+fn vdf_values<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {
+    text.lines().filter_map(move |line| {
+        let mut words = line.split('"').skip(1).step_by(2);
+        (words.next()? == key).then(|| words.next()).flatten()
+    })
 }
 
 /// Programs whose product name isn't the program name with a capital first letter.
@@ -319,16 +398,33 @@ mod tests {
 
     /// A desktop dir and a unit dir under a fresh temp dir, filled with `files`.
     fn fixture(test: &str, desktop: &[(&str, &str)], units: &[(&str, &str)]) -> Naming {
+        fixture_with_steam(test, desktop, units, &[])
+    }
+
+    /// [`fixture`] plus a Steam dir holding `steam`, relative paths such as
+    /// `steamapps/libraryfolders.vdf`. `{root}` in a file stands for the fixture's root.
+    fn fixture_with_steam(
+        test: &str,
+        desktop: &[(&str, &str)],
+        units: &[(&str, &str)],
+        steam: &[(&str, &str)],
+    ) -> Naming {
         let root = env::temp_dir().join(format!("sebwatch-naming-{test}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let (apps, unit_dir) = (root.join("applications"), root.join("units"));
-        for (dir, files) in [(&apps, desktop), (&unit_dir, units)] {
-            fs::create_dir_all(dir).unwrap();
+        let (apps, unit_dir, steam_dir) = (
+            root.join("applications"),
+            root.join("units"),
+            root.join("steam"),
+        );
+        for (dir, files) in [(&apps, desktop), (&unit_dir, units), (&steam_dir, steam)] {
             for (name, text) in files {
-                fs::write(dir.join(name), text).unwrap();
+                let path = dir.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text.replace("{root}", &root.to_string_lossy())).unwrap();
             }
+            fs::create_dir_all(dir).unwrap();
         }
-        Naming::new(vec![apps], vec![unit_dir])
+        Naming::new(vec![apps], vec![unit_dir], vec![steam_dir])
     }
 
     fn app(name: &str, icon: &str) -> AppName {
@@ -536,6 +632,53 @@ mod tests {
         assert_eq!(
             naming.name("app.slice/run-u42.service", None),
             &app("sebchat", SERVICE_ICON)
+        );
+    }
+
+    /// Steam runs each game in `app-steam-app<AppId>-<pid>.scope` with its `reaper` as main
+    /// process (#148): named from the game's Steam shortcut, else from its manifest.
+    #[test]
+    fn steam_games_are_named_from_their_shortcut_or_manifest() {
+        let mut naming = fixture_with_steam(
+            "steam",
+            &[
+                (
+                    "Phantom Blade Zero.desktop",
+                    "[Desktop Entry]\nName=Phantom Blade Zero\nComment=Play this game on Steam\nExec=steam steam://rungameid/4115450\nIcon=steam_icon_4115450\nTerminal=false\nType=Application\nCategories=Game;\n",
+                ),
+                (
+                    "Other.desktop",
+                    "[Desktop Entry]\nName=Other\nExec=steam steam://rungameid/41154501\n",
+                ),
+                // A shortcut without a name doesn't hide the manifest.
+                (
+                    "Nameless.desktop",
+                    "[Desktop Entry]\nExec=steam steam://rungameid/292030\n",
+                ),
+            ],
+            &[],
+            &[
+                (
+                    "steamapps/libraryfolders.vdf",
+                    "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"{root}/steam\"\n\t\t\"apps\"\n\t\t{\n\t\t\t\"4115450\"\t\t\"150630799723\"\n\t\t}\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"{root}/games\"\n\t}\n}\n",
+                ),
+                (
+                    "../games/steamapps/appmanifest_292030.acf",
+                    "\"AppState\"\n{\n\t\"appid\"\t\t\"292030\"\n\t\"universe\"\t\t\"1\"\n\t\"name\"\t\t\"The Witcher 3: Wild Hunt\"\n}\n",
+                ),
+            ],
+        );
+        assert_eq!(
+            naming.name(
+                "app.slice/app-steam-app4115450-483823.scope",
+                Some("reaper")
+            ),
+            &app("Phantom Blade Zero", "steam_icon_4115450")
+        );
+        // No shortcut: the manifest in another library, with Steam's icon for the game.
+        assert_eq!(
+            naming.name("app.slice/app-steam-app292030-22700.scope", Some("reaper")),
+            &app("The Witcher 3: Wild Hunt", "steam_icon_292030")
         );
     }
 }
