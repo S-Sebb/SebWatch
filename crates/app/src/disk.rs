@@ -1457,7 +1457,13 @@ pub mod tests {
             let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
             std::fs::set_permissions(&stub, executable).unwrap();
             let progress = Progress::default();
-            let ended = as_admin(&[stub.as_os_str()], Path::new("/"), &progress);
+            // Run by sh rather than executed: a file just written can't be run while another test's
+            // fork still holds it open for writing (ETXTBSY).
+            let ended = as_admin(
+                &["sh".as_ref(), stub.as_os_str()],
+                Path::new("/"),
+                &progress,
+            );
             (ended, progress.files.load(Ordering::Relaxed))
         };
         let shown = format!(
@@ -1500,7 +1506,11 @@ pub mod tests {
                 std::thread::sleep(Duration::from_millis(200));
                 progress.cancel.store(true, Ordering::Relaxed);
             });
-            as_admin(&[stub.as_os_str()], Path::new("/"), &progress)
+            as_admin(
+                &["sh".as_ref(), stub.as_os_str()],
+                Path::new("/"),
+                &progress,
+            )
         });
         assert_eq!(ended, Ended::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(5));
