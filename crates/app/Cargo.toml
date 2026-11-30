@@ -22,5 +22,3 @@ png = "0.18"
 # the slint release it ships with: update the two together, or `cargo update` stays on this slint.
 i-slint-backend-testing = "=1.18.1"
 tempfile = "3"
-i-slint-backend-testing = "=1.18.1"
-tempfile = "3"

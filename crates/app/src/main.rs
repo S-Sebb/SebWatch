@@ -518,7 +518,7 @@ mod tests {
     )]
     fn header_reads_name_first() {
         use i_slint_backend_testing::{AccessibleRole, ElementHandle};
-        use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
+        use slint::{ComponentHandle, LogicalSize, Model};
         i_slint_backend_testing::init_no_event_loop();
         let ui = crate::MainWindow::new().unwrap();
         let cells = |ui: &crate::MainWindow| {
@@ -552,25 +552,36 @@ mod tests {
             .collect();
         assert_eq!(read, expected);
 
-        // Narrow and scrolled sideways: the header under a point just left of the name column's
-        // edge is the last one whose bounds hold it, as AccessKit looks.
+        // Narrow: what a screen reader finds under a point is the last header whose bounds hold
+        // it, as AccessKit looks, and only where that header shows.
         ui.window().set_size(LogicalSize::new(600.0, 800.0));
+        let hit = |x: f32, y: f32| {
+            cells(&ui)
+                .iter()
+                .rev()
+                .find(|e| {
+                    let (p, s) = (e.absolute_position(), e.size());
+                    (p.x..p.x + s.width).contains(&x) && (p.y..p.y + s.height).contains(&y)
+                })
+                .map(|e| e.accessible_label().unwrap())
+        };
+        let list = ElementHandle::find_by_accessible_label(&ui, "Columns")
+            .next()
+            .unwrap();
+        let (top, size) = (list.absolute_position(), list.size());
+        let y = top.y + size.height / 2.0;
+        // The card's margin right of the table, over the header cut off there.
+        assert_eq!(hit(top.x + size.width + 2.0, y), None);
+
+        // Scrolled sideways, just left of the name column's edge, over the cut-off figures.
         let view = ElementHandle::find_by_element_id(&ui, "Table::view")
             .next()
             .unwrap();
         view.scroll(-150.0, 0.0);
         let cells = cells(&ui);
         let name = &cells[0];
-        let point = LogicalPosition::new(
-            name.absolute_position().x + name.size().width - 30.0,
-            name.absolute_position().y + name.size().height / 2.0,
-        );
-        let ram = &cells[1];
-        assert!(ram.absolute_position().x < name.absolute_position().x + name.size().width);
-        let hit = cells.iter().rev().find(|e| {
-            let (p, s) = (e.absolute_position(), e.size());
-            (p.x..p.x + s.width).contains(&point.x) && (p.y..p.y + s.height).contains(&point.y)
-        });
-        assert_eq!(hit.unwrap().accessible_label().unwrap(), "Name");
+        let edge = name.absolute_position().x + name.size().width;
+        assert!(cells[1].absolute_position().x < edge, "not scrolled");
+        assert_eq!(hit(edge - 30.0, y).as_deref(), Some("Name"));
     }
 }

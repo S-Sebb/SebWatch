@@ -1402,14 +1402,16 @@ component HeaderCell inherits Rectangle {
     in property <bool> sorted;
     in property <bool> ascending;
     in property <bool> focused;
-    // How much of its left end has scrolled under the name column.
-    in property <length> hidden;
+    // How much of its ends lies outside the header: the left under the name column, the right
+    // past the table's edge.
+    in property <length> hidden-left;
+    in property <length> hidden-right;
     callback clicked();
     // Only the part in view: screen readers find a header under the pointer by its bounds,
     // which no clip cuts (#82). What it draws stays where it was.
     Rectangle {
-        x: root.hidden;
-        width: max(0, root.width - root.hidden);
+        x: root.hidden-left;
+        width: max(0, root.width - root.hidden-left - root.hidden-right);
         accessible-role: list-item;
         accessible-label: root.title;
         accessible-description: root.about;
@@ -1418,7 +1420,7 @@ component HeaderCell inherits Rectangle {
             root.clicked();
         }
         Rectangle {
-            x: -1px - root.hidden;
+            x: -1px - root.hidden-left;
             width: 1px;
             y: 1px;
             height: parent.height - 2px;
@@ -1426,7 +1428,7 @@ component HeaderCell inherits Rectangle {
             background: Theme.line;
         }
         HorizontalLayout {
-            x: -root.hidden;
+            x: -root.hidden-left;
             width: root.width;
             padding-left: root.name ? 8px : 0;
             padding-right: root.name ? 0 : 8px;
@@ -1457,7 +1459,7 @@ component HeaderCell inherits Rectangle {
             }
         }
         if root.focused: FocusRing {
-            x: -root.hidden;
+            x: -root.hidden-left;
             width: root.width;
             height: 100%;
         }
@@ -2165,7 +2167,8 @@ component Table {
                     height: Theme.picnic ? 3px : 1px;
                     background: Theme.line;
                 }
-                // Stays put, opaque between the header's lines once the figures scroll.
+                // Gives the pinned column an opaque fill in the SebChat theme once the figures
+                // scroll, as its rows have (the clip below already hides the figures).
                 if root.scrolled: Rectangle {
                     x: 0;
                     y: Theme.picnic ? 0 : 1px;
@@ -2185,7 +2188,7 @@ component Table {
                 // The figures' headers, cut off at the name column rather than drawn under it:
                 // Slint gives screen readers the elements in drawing order, so Name, drawn first,
                 // is read first (#82).
-                Rectangle {
+                figures := Rectangle {
                     x: root.name-width;
                     width: parent.width - self.x;
                     clip: true;
@@ -2200,7 +2203,8 @@ component Table {
                             title: title;
                             about: Columns.abouts[i];
                             index: i + 1;
-                            hidden: max(0, -parent.x - self.x);
+                            hidden-left: max(0, -parent.x - self.x);
+                            hidden-right: max(0, parent.x + self.x + self.width - figures.width);
                             sorted: i == root.sort-column;
                             ascending: root.sort-ascending;
                             focused: header.has-focus && root.column == i + 1;

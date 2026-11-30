@@ -174,12 +174,11 @@ check("tiles have names, values and what they measure",
       and tiles[-1]["description"].endswith(". Data read and written per second on all disks."),
       tiles)
 headers = items_of("Columns")
-# The pinned Name cell is drawn over the scrolling ones (#78), so it comes last in the tree; the
-# keyboard still moves through the columns in order (accessible-item-index).
 about = {h["name"]: h["description"] for h in headers}
-figures = [h["name"] for h in headers if h["name"] != "Name"]
-check("headers say what they measure",
-      about.get("Name") == "An app and everything it started; the arrow shows its processes."
+figures = [h["name"] for h in headers[1:]]
+check("headers say what they measure, Name first",
+      [h["name"] for h in headers][:1] == ["Name"]
+      and about["Name"] == "An app and everything it started; the arrow shows its processes."
       and figures[:1] == ["RAM in use"] and figures[-1:] == ["VRAM"]
       and about["RAM in use"] == "RAM the app holds, counting its kernel memory and zswap."
       and about["VRAM"] == "Dedicated GPU memory the app holds.",
