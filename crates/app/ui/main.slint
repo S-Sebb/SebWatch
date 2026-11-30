@@ -1402,61 +1402,72 @@ component HeaderCell inherits Rectangle {
     in property <bool> sorted;
     in property <bool> ascending;
     in property <bool> focused;
+    // How much of its left end has scrolled under the name column.
+    in property <length> hidden;
     callback clicked();
-    accessible-role: list-item;
-    accessible-label: self.title;
-    accessible-description: self.about;
-    accessible-item-index: self.index;
-    accessible-action-default => {
-        self.clicked();
-    }
+    // Only the part in view: screen readers find a header under the pointer by its bounds,
+    // which no clip cuts (#82). What it draws stays where it was.
     Rectangle {
-        x: -1px;
-        width: 1px;
-        y: 1px;
-        height: parent.height - 2px;
-        visible: !Theme.picnic && !root.name;
-        background: Theme.line;
-    }
-    HorizontalLayout {
-        padding-left: root.name ? 8px : 0;
-        padding-right: root.name ? 0 : 8px;
-        spacing: 4px;
-        alignment: root.name ? start : end;
-        Label {
-            text: root.title;
-            font-size: Theme.picnic ? Theme.small : Theme.font-size;
-            font-weight: Theme.picnic ? 800 : 400;
-            color: Theme.picnic ? Theme.muted : Theme.fg;
-        }
-        // Down: largest first.
-        if root.sorted: VerticalLayout {
-            alignment: center;
-            Chevron {
-                width: 10px;
-                height: 10px;
-                open: true;
-                up: root.ascending;
-                color: Theme.picnic ? Theme.muted : Theme.fg;
-            }
-        }
-    }
-    TouchArea {
-        mouse-cursor: root.name ? default : pointer;
-        clicked => {
+        x: root.hidden;
+        width: max(0, root.width - root.hidden);
+        accessible-role: list-item;
+        accessible-label: root.title;
+        accessible-description: root.about;
+        accessible-item-index: root.index;
+        accessible-action-default => {
             root.clicked();
         }
-    }
-    if root.focused: FocusRing {
-        width: 100%;
-        height: 100%;
-    }
-    // The focused header's tooltip is already open.
-    if !root.focused: Tooltip {
-        AboutTip {
-            inset: 8px;
-            title: root.title;
-            about: root.about;
+        Rectangle {
+            x: -1px - root.hidden;
+            width: 1px;
+            y: 1px;
+            height: parent.height - 2px;
+            visible: !Theme.picnic && !root.name;
+            background: Theme.line;
+        }
+        HorizontalLayout {
+            x: -root.hidden;
+            width: root.width;
+            padding-left: root.name ? 8px : 0;
+            padding-right: root.name ? 0 : 8px;
+            spacing: 4px;
+            alignment: root.name ? start : end;
+            Label {
+                text: root.title;
+                font-size: Theme.picnic ? Theme.small : Theme.font-size;
+                font-weight: Theme.picnic ? 800 : 400;
+                color: Theme.picnic ? Theme.muted : Theme.fg;
+            }
+            // Down: largest first.
+            if root.sorted: VerticalLayout {
+                alignment: center;
+                Chevron {
+                    width: 10px;
+                    height: 10px;
+                    open: true;
+                    up: root.ascending;
+                    color: Theme.picnic ? Theme.muted : Theme.fg;
+                }
+            }
+        }
+        TouchArea {
+            mouse-cursor: root.name ? default : pointer;
+            clicked => {
+                root.clicked();
+            }
+        }
+        if root.focused: FocusRing {
+            x: -root.hidden;
+            width: root.width;
+            height: 100%;
+        }
+        // The focused header's tooltip is already open.
+        if !root.focused: Tooltip {
+            AboutTip {
+                inset: 8px;
+                title: root.title;
+                about: root.about;
+            }
         }
     }
 }
@@ -2189,6 +2200,7 @@ component Table {
                             title: title;
                             about: Columns.abouts[i];
                             index: i + 1;
+                            hidden: max(0, -parent.x - self.x);
                             sorted: i == root.sort-column;
                             ascending: root.sort-ascending;
                             focused: header.has-focus && root.column == i + 1;

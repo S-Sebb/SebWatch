@@ -510,20 +510,39 @@ mod tests {
     }
 
     /// A screen reader walking the header row hears Name first, then the figures in their
-    /// visual order (#82).
+    /// visual order, and finds Name under the pointer once the figures scroll under it (#82).
     #[test]
+    #[cfg_attr(
+        not(slint_debug_info),
+        ignore = "needs Slint's debug info: debug builds only"
+    )]
     fn header_reads_name_first() {
         use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
         i_slint_backend_testing::init_no_event_loop();
         let ui = crate::MainWindow::new().unwrap();
-        let header = ElementHandle::find_by_accessible_label(&ui, "Columns")
-            .find(|e| e.accessible_role() == Some(AccessibleRole::List))
-            .unwrap();
-        let cells: Vec<_> = header
-            .query_descendants()
-            .match_accessible_role(AccessibleRole::ListItem)
-            .find_all()
-            .into_iter()
+        let cells = |ui: &crate::MainWindow| {
+            ElementHandle::find_by_accessible_label(ui, "Columns")
+                .find(|e| e.accessible_role() == Some(AccessibleRole::List))
+                .unwrap()
+                .query_descendants()
+                .match_accessible_role(AccessibleRole::ListItem)
+                .find_all()
+        };
+
+        // Wide enough for every column: the integrated GPU's, absent here, is left out.
+        ui.window().set_size(LogicalSize::new(1000.0, 800.0));
+        let columns = ui.global::<crate::Columns>();
+        let (titles, widths) = (columns.get_titles(), columns.get_widths());
+        let expected: Vec<_> = std::iter::once((0, "Name".into()))
+            .chain(
+                (0..titles.row_count())
+                    .filter(|&i| widths.row_data(i).unwrap() > 0.0)
+                    .map(|i| (i + 1, titles.row_data(i).unwrap())),
+            )
+            .collect();
+        let read: Vec<_> = cells(&ui)
+            .iter()
             .map(|e| {
                 (
                     e.accessible_item_index().unwrap(),
@@ -531,8 +550,27 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(cells[0], (0, "Name".into()));
-        // Hidden columns (here the integrated GPU and VRAM) are left out.
-        assert!(cells.len() > 5 && cells.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(read, expected);
+
+        // Narrow and scrolled sideways: the header under a point just left of the name column's
+        // edge is the last one whose bounds hold it, as AccessKit looks.
+        ui.window().set_size(LogicalSize::new(600.0, 800.0));
+        let view = ElementHandle::find_by_element_id(&ui, "Table::view")
+            .next()
+            .unwrap();
+        view.scroll(-150.0, 0.0);
+        let cells = cells(&ui);
+        let name = &cells[0];
+        let point = LogicalPosition::new(
+            name.absolute_position().x + name.size().width - 30.0,
+            name.absolute_position().y + name.size().height / 2.0,
+        );
+        let ram = &cells[1];
+        assert!(ram.absolute_position().x < name.absolute_position().x + name.size().width);
+        let hit = cells.iter().rev().find(|e| {
+            let (p, s) = (e.absolute_position(), e.size());
+            (p.x..p.x + s.width).contains(&point.x) && (p.y..p.y + s.height).contains(&point.y)
+        });
+        assert_eq!(hit.unwrap().accessible_label().unwrap(), "Name");
     }
 }
