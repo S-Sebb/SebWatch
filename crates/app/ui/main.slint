@@ -1402,61 +1402,74 @@ component HeaderCell inherits Rectangle {
     in property <bool> sorted;
     in property <bool> ascending;
     in property <bool> focused;
+    // How much of its ends lies outside the header: the left under the name column, the right
+    // past the table's edge.
+    in property <length> hidden-left;
+    in property <length> hidden-right;
     callback clicked();
-    accessible-role: list-item;
-    accessible-label: self.title;
-    accessible-description: self.about;
-    accessible-item-index: self.index;
-    accessible-action-default => {
-        self.clicked();
-    }
+    // Only the part in view: screen readers find a header under the pointer by its bounds,
+    // which no clip cuts (#82). What it draws stays where it was.
     Rectangle {
-        x: -1px;
-        width: 1px;
-        y: 1px;
-        height: parent.height - 2px;
-        visible: !Theme.picnic && !root.name;
-        background: Theme.line;
-    }
-    HorizontalLayout {
-        padding-left: root.name ? 8px : 0;
-        padding-right: root.name ? 0 : 8px;
-        spacing: 4px;
-        alignment: root.name ? start : end;
-        Label {
-            text: root.title;
-            font-size: Theme.picnic ? Theme.small : Theme.font-size;
-            font-weight: Theme.picnic ? 800 : 400;
-            color: Theme.picnic ? Theme.muted : Theme.fg;
-        }
-        // Down: largest first.
-        if root.sorted: VerticalLayout {
-            alignment: center;
-            Chevron {
-                width: 10px;
-                height: 10px;
-                open: true;
-                up: root.ascending;
-                color: Theme.picnic ? Theme.muted : Theme.fg;
-            }
-        }
-    }
-    TouchArea {
-        mouse-cursor: root.name ? default : pointer;
-        clicked => {
+        x: root.hidden-left;
+        width: max(0, root.width - root.hidden-left - root.hidden-right);
+        accessible-role: list-item;
+        accessible-label: root.title;
+        accessible-description: root.about;
+        accessible-item-index: root.index;
+        accessible-action-default => {
             root.clicked();
         }
-    }
-    if root.focused: FocusRing {
-        width: 100%;
-        height: 100%;
-    }
-    // The focused header's tooltip is already open.
-    if !root.focused: Tooltip {
-        AboutTip {
-            inset: 8px;
-            title: root.title;
-            about: root.about;
+        Rectangle {
+            x: -1px - root.hidden-left;
+            width: 1px;
+            y: 1px;
+            height: parent.height - 2px;
+            visible: !Theme.picnic && !root.name;
+            background: Theme.line;
+        }
+        HorizontalLayout {
+            x: -root.hidden-left;
+            width: root.width;
+            padding-left: root.name ? 8px : 0;
+            padding-right: root.name ? 0 : 8px;
+            spacing: 4px;
+            alignment: root.name ? start : end;
+            Label {
+                text: root.title;
+                font-size: Theme.picnic ? Theme.small : Theme.font-size;
+                font-weight: Theme.picnic ? 800 : 400;
+                color: Theme.picnic ? Theme.muted : Theme.fg;
+            }
+            // Down: largest first.
+            if root.sorted: VerticalLayout {
+                alignment: center;
+                Chevron {
+                    width: 10px;
+                    height: 10px;
+                    open: true;
+                    up: root.ascending;
+                    color: Theme.picnic ? Theme.muted : Theme.fg;
+                }
+            }
+        }
+        TouchArea {
+            mouse-cursor: root.name ? default : pointer;
+            clicked => {
+                root.clicked();
+            }
+        }
+        if root.focused: FocusRing {
+            x: -root.hidden-left;
+            width: root.width;
+            height: 100%;
+        }
+        // The focused header's tooltip is already open.
+        if !root.focused: Tooltip {
+            AboutTip {
+                inset: 8px;
+                title: root.title;
+                about: root.about;
+            }
         }
     }
 }
@@ -2154,26 +2167,8 @@ component Table {
                     height: Theme.picnic ? 3px : 1px;
                     background: Theme.line;
                 }
-                // Scrolls sideways with the rows. Its columns end 8 px right of the rows' cells, so
-                // the titles, padded 8 px, end where the figures do.
-                HorizontalLayout {
-                    x: view.content-x + root.content-width - Columns.total;
-                    width: Columns.total;
-                    for title[i] in Columns.titles: HeaderCell {
-                        width: Columns.widths[i];
-                        visible: self.width > 0;
-                        title: title;
-                        about: Columns.abouts[i];
-                        index: i + 1;
-                        sorted: i == root.sort-column;
-                        ascending: root.sort-ascending;
-                        focused: header.has-focus && root.column == i + 1;
-                        clicked => {
-                            root.sort(i);
-                        }
-                    }
-                }
-                // Stays put over the figures, opaque between the header's lines once they scroll.
+                // Gives the pinned column an opaque fill in the SebChat theme once the figures
+                // scroll, as its rows have (the clip below already hides the figures).
                 if root.scrolled: Rectangle {
                     x: 0;
                     y: Theme.picnic ? 0 : 1px;
@@ -2189,6 +2184,35 @@ component Table {
                     about: Columns.name-about;
                     index: 0;
                     focused: header.has-focus && root.column == 0;
+                }
+                // The figures' headers, cut off at the name column rather than drawn under it:
+                // Slint gives screen readers the elements in drawing order, so Name, drawn first,
+                // is read first (#82).
+                figures := Rectangle {
+                    x: root.name-width;
+                    width: parent.width - self.x;
+                    clip: true;
+                    // Scrolls sideways with the rows. Its columns end 8 px right of the rows'
+                    // cells, so the titles, padded 8 px, end where the figures do.
+                    HorizontalLayout {
+                        x: view.content-x + 8px;
+                        width: Columns.total;
+                        for title[i] in Columns.titles: HeaderCell {
+                            width: Columns.widths[i];
+                            visible: self.width > 0;
+                            title: title;
+                            about: Columns.abouts[i];
+                            index: i + 1;
+                            hidden-left: max(0, -parent.x - self.x);
+                            hidden-right: max(0, parent.x + self.x + self.width - figures.width);
+                            sorted: i == root.sort-column;
+                            ascending: root.sort-ascending;
+                            focused: header.has-focus && root.column == i + 1;
+                            clicked => {
+                                root.sort(i);
+                            }
+                        }
+                    }
                 }
                 NameEdge {
                     x: root.name-width;

@@ -508,4 +508,80 @@ mod tests {
             assert_eq!(model.iter().collect::<Vec<_>>(), items);
         }
     }
+
+    /// A screen reader walking the header row hears Name first, then the figures in their
+    /// visual order, and finds Name under the pointer once the figures scroll under it (#82).
+    #[test]
+    #[cfg_attr(
+        not(slint_debug_info),
+        ignore = "needs Slint's debug info: debug builds only"
+    )]
+    fn header_reads_name_first() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::{ComponentHandle, LogicalSize, Model};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = crate::MainWindow::new().unwrap();
+        let cells = |ui: &crate::MainWindow| {
+            ElementHandle::find_by_accessible_label(ui, "Columns")
+                .find(|e| e.accessible_role() == Some(AccessibleRole::List))
+                .unwrap()
+                .query_descendants()
+                .match_accessible_role(AccessibleRole::ListItem)
+                .find_all()
+        };
+
+        // Wide enough for every column: the integrated GPU's, absent here, is left out.
+        ui.window().set_size(LogicalSize::new(1000.0, 800.0));
+        let columns = ui.global::<crate::Columns>();
+        let (titles, widths) = (columns.get_titles(), columns.get_widths());
+        let expected: Vec<_> = std::iter::once((0, "Name".into()))
+            .chain(
+                (0..titles.row_count())
+                    .filter(|&i| widths.row_data(i).unwrap() > 0.0)
+                    .map(|i| (i + 1, titles.row_data(i).unwrap())),
+            )
+            .collect();
+        let read: Vec<_> = cells(&ui)
+            .iter()
+            .map(|e| {
+                (
+                    e.accessible_item_index().unwrap(),
+                    e.accessible_label().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(read, expected);
+
+        // Narrow: what a screen reader finds under a point is the last header whose bounds hold
+        // it, as AccessKit looks, and only where that header shows.
+        ui.window().set_size(LogicalSize::new(600.0, 800.0));
+        let hit = |x: f32, y: f32| {
+            cells(&ui)
+                .iter()
+                .rev()
+                .find(|e| {
+                    let (p, s) = (e.absolute_position(), e.size());
+                    (p.x..p.x + s.width).contains(&x) && (p.y..p.y + s.height).contains(&y)
+                })
+                .map(|e| e.accessible_label().unwrap())
+        };
+        let list = ElementHandle::find_by_accessible_label(&ui, "Columns")
+            .next()
+            .unwrap();
+        let (top, size) = (list.absolute_position(), list.size());
+        let y = top.y + size.height / 2.0;
+        // The card's margin right of the table, over the header cut off there.
+        assert_eq!(hit(top.x + size.width + 2.0, y), None);
+
+        // Scrolled sideways, just left of the name column's edge, over the cut-off figures.
+        let view = ElementHandle::find_by_element_id(&ui, "Table::view")
+            .next()
+            .unwrap();
+        view.scroll(-150.0, 0.0);
+        let cells = cells(&ui);
+        let name = &cells[0];
+        let edge = name.absolute_position().x + name.size().width;
+        assert!(cells[1].absolute_position().x < edge, "not scrolled");
+        assert_eq!(hit(edge - 30.0, y).as_deref(), Some("Name"));
+    }
 }
