@@ -2781,15 +2781,16 @@ component MenuItem inherits Rectangle {
 // With an Intel or AMD GPU (`igpu` names it) the GPU column becomes two, that GPU's and NVIDIA's.
 // Download and Upload show only while the network helper answers (`net`); Swapped out and File
 // cache only where the system splits them by app (`swap-and-cache`), CPU (cores) and Disk only
-// where it reads them by app (`cpu-and-disk`): neither yet on Windows.
+// where it reads them by app (`cpu`, `disk`): neither split nor Disk yet on Windows.
 export global Columns {
     in property <string> igpu;
     in property <bool> net;
     in property <bool> swap-and-cache: true;
-    in property <bool> cpu-and-disk: true;
+    in property <bool> cpu: true;
+    in property <bool> disk: true;
     // An app's row opens to its processes where they can be listed.
     in property <bool> apps-open: true;
-    out property <[length]> widths: [110px, self.swap-and-cache ? 112px : 0, self.swap-and-cache ? 90px : 0, self.cpu-and-disk ? 94px : 0, self.cpu-and-disk ? 84px : 0, self.net ? 92px : 0, self.net ? 84px : 0, self.igpu == "" ? 0 : 52px, self.igpu == "" ? 46px : 62px, 60px];
+    out property <[length]> widths: [110px, self.swap-and-cache ? 112px : 0, self.swap-and-cache ? 90px : 0, self.cpu ? 94px : 0, self.disk ? 84px : 0, self.net ? 92px : 0, self.net ? 84px : 0, self.igpu == "" ? 0 : 52px, self.igpu == "" ? 46px : 62px, 60px];
     out property <[string]> titles: ["RAM in use", "Swapped out", "File cache", "CPU (cores)", "Disk", "Download", "Upload", self.igpu, self.igpu == "" ? "GPU" : "NVIDIA", "VRAM"];
     // The widths' sum.
     out property <length> total: self.tails[0];
@@ -2941,7 +2942,7 @@ component RowView inherits Rectangle {
     accessible-label: self.entry.detail == "" ? self.entry.name : self.entry.name + " " + self.entry.detail;
     // AT-SPI (AccessKit 0.24) passes on neither text values nor the expanded state, so the
     // description says both, then the tooltip.
-    accessible-description: (!self.opens ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + (self.entry.about == "" ? "" : self.entry.about + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + (Columns.swap-and-cache ? Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " : "") + (Columns.cpu-and-disk ? Columns.titles[3] + " " + self.entry.cpu + ", " + Columns.titles[4] + " " + self.entry.disk + ", " : "") + (Columns.net ? "Download " + self.entry.down + ", Upload " + self.entry.up + ", " : "") + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[9] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
+    accessible-description: (!self.opens ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + (self.entry.about == "" ? "" : self.entry.about + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + (Columns.swap-and-cache ? Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " : "") + (Columns.cpu ? Columns.titles[3] + " " + self.entry.cpu + ", " : "") + (Columns.disk ? Columns.titles[4] + " " + self.entry.disk + ", " : "") + (Columns.net ? "Download " + self.entry.down + ", Upload " + self.entry.up + ", " : "") + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[9] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
     accessible-expandable: self.opens;
     accessible-expanded: self.entry.expanded;
     accessible-item-selectable: true;
@@ -2986,13 +2987,13 @@ component RowView inherits Rectangle {
         Cell {
             column: 3;
             muted: root.muted;
-            text: Columns.cpu-and-disk ? root.entry.cpu : "";
+            text: Columns.cpu ? root.entry.cpu : "";
             font-size: root.small;
         }
         Cell {
             column: 4;
             muted: root.muted;
-            text: Columns.cpu-and-disk ? root.entry.disk : "";
+            text: Columns.disk ? root.entry.disk : "";
             font-size: root.small;
         }
         Cell {

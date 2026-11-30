@@ -132,7 +132,9 @@ impl Reader {
             drills: HashMap::new(),
             cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
             gpu: None,
-            home: std::env::var("HOME").unwrap_or_default(),
+            home: std::env::home_dir()
+                .map(|h| h.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             net: None,
         }
     }
@@ -171,8 +173,9 @@ impl Reader {
         gpu_reading(nvidia)
     }
 
-    /// CPU and disk rates of `groups` since the last call, and the whole CPU and disk use: None
-    /// when no group's CPU, or no group's disk, could be read. The first call shows no use: rates
+    /// CPU and disk rates of `groups` since the last call, and the whole CPU and disk use: the
+    /// whole system's (the empty key) where the host reads it, else the groups' sums; None when
+    /// no group's CPU, or no group's disk, could be read. The first call shows no use: rates
     /// need two samples.
     fn rates<'a>(
         &mut self,
@@ -184,9 +187,23 @@ impl Reader {
             Some((then, before)) => accounting::rates(before, &sample, now - *then),
             None => BTreeMap::new(),
         };
-        let cpu = (!sample.is_empty()).then(|| rates.values().map(|r| r.cpu_cores).sum::<f64>());
-        let io = sample.values().any(|c| c.io.is_some());
-        let disk = io.then(|| rates.values().filter_map(disk).sum());
+        let whole = GroupKey::default();
+        let (cpu, disk) = match sample.get(&whole) {
+            Some(counters) => {
+                let rate = rates.get(&whole).copied().unwrap_or_default();
+                (
+                    Some(rate.cpu_cores),
+                    counters.io.map(|_| disk(&rate).unwrap_or(0)),
+                )
+            }
+            None => {
+                let io = sample.values().any(|c| c.io.is_some());
+                (
+                    (!sample.is_empty()).then(|| rates.values().map(|r| r.cpu_cores).sum()),
+                    io.then(|| rates.values().filter_map(disk).sum()),
+                )
+            }
+        };
         self.last = Some((now, sample));
         (now, rates, cpu.map(|c| c as f32), disk)
     }
@@ -524,12 +541,15 @@ fn vram_of_igpu(nvidia: bool, igpu: Option<&IgpuReading>) -> Option<(u64, u64)> 
     igpu.filter(|_| !nvidia)?.vram
 }
 
-/// The arguments joined by spaces, each one in the folder `home` starting with `~` instead.
+/// The arguments joined by spaces, each one in the folder `home` starting with `~` instead. On
+/// Windows `args` may be the image path alone; either slash ends the home folder's name.
 fn home_as_tilde(args: &[String], home: &str) -> String {
     let args: Vec<_> = args
         .iter()
         .map(|arg| match arg.strip_prefix(home) {
-            Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            Some(rest)
+                if !home.is_empty() && (rest.is_empty() || rest.starts_with(['/', '\\'])) =>
+            {
                 format!("~{rest}")
             }
             _ => arg.clone(),
@@ -639,6 +659,10 @@ mod tests {
         assert_eq!(
             home_as_tilde(&args("vim|/home/my seb/notes.md"), "/home/my seb"),
             "vim ~/notes.md"
+        );
+        assert_eq!(
+            home_as_tilde(&args(r"C:\Users\seb\AppData\Code.exe"), r"C:\Users\seb"),
+            r"~\AppData\Code.exe"
         );
     }
 }

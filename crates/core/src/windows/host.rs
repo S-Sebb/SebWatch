@@ -16,11 +16,12 @@ use crate::model::{
 use crate::net;
 
 use super::apps::{self, Extra, Service};
+use super::cpu::{self, Cpu};
 use super::gpu::{self, Adapter, Card, GpuQuery};
 use super::memory::{self, Counters, Performance};
 use super::naming;
 use super::ntprocess::{self, NtProcess};
-use super::pdh::Lazy;
+use super::pdh::{Lazy, Query};
 
 pub struct Windows {
     /// Drive letters and their devices, for image paths.
@@ -35,6 +36,11 @@ pub struct Windows {
     /// The page lists: without them memory isn't split by app.
     pdh: Lazy<Counters>,
     gpu: Lazy<Gpu>,
+    cpu: Cpu,
+    /// The disks' byte counts: without them the Disk tile is unavailable.
+    disk: Lazy<Query>,
+    /// The last disk counters read.
+    disk_read: Option<(u64, u64)>,
     /// `GetPerformanceInfo` as the last memory reading read it, for the page file and commit.
     perf: Option<Performance>,
 }
@@ -123,6 +129,7 @@ impl Windows {
             );
         }
         self.groups = apps::group(&self.table, &extra);
+        self.cpu.update(&self.table, &self.groups);
         Ok(())
     }
 
@@ -257,6 +264,9 @@ impl Host for Windows {
             names: HashMap::new(),
             pdh: Lazy::NotBuilt,
             gpu: Lazy::NotBuilt,
+            cpu: Cpu::default(),
+            disk: Lazy::NotBuilt,
+            disk_read: None,
             perf: None,
         }
     }
@@ -265,13 +275,18 @@ impl Host for Windows {
         Capabilities {
             splits_by_app: !self.pdh.failed(),
             app_swap_and_cache: false,
-            // Until their readers land (#117).
-            cpu_io: false,
-            processes: false,
+            app_cpu: true,
+            // Until the ETW helper reads it (#124).
+            app_disk: false,
+            processes: true,
         }
     }
 
     fn memory(&mut self) -> io::Result<MemorySnapshot> {
+        // The queries first: the table's CPU times must be read as close as can be to when the
+        // window takes the time of the reading.
+        self.pdh.get(Counters::new)?;
+        let _ = self.disk.get(cpu::disk_query);
         self.refresh()?;
         let perf = *self.perf.insert(memory::performance()?);
         let system = self.pdh.get(Counters::new)?.system(&perf)?;
@@ -280,6 +295,7 @@ impl Host for Windows {
 
     /// Without the page lists: free and standby pages are one, Free.
     fn totals(&mut self) -> io::Result<Totals> {
+        let _ = self.disk.get(cpu::disk_query);
         self.refresh()?;
         let perf = *self.perf.insert(memory::performance()?);
         Ok(Totals {
@@ -308,8 +324,16 @@ impl Host for Windows {
         None
     }
 
-    fn cpu_io<'a>(&mut self, _groups: impl IntoIterator<Item = &'a GroupKey>) -> CpuIoSample {
-        CpuIoSample::new()
+    /// The groups' CPU from the last table, without disk counters, and always the whole
+    /// system's CPU and disk under the empty key. The disk query is built by the last reading.
+    fn cpu_io<'a>(&mut self, groups: impl IntoIterator<Item = &'a GroupKey>) -> CpuIoSample {
+        let mut sample = self.cpu.sample(groups);
+        let read = self.disk.get(cpu::disk_query).and_then(cpu::disk);
+        let disk = cpu::disk_or_last(read, &mut self.disk_read);
+        if let Ok(busy) = cpu::busy() {
+            sample.insert(GroupKey::default(), cpu::cpu_io(busy, disk));
+        }
+        sample
     }
 
     fn pids(&self, group: &GroupKey) -> Vec<u32> {
@@ -332,12 +356,15 @@ impl Host for Windows {
         name
     }
 
-    fn processes(&mut self, _groups: &[GroupKey], _prev: &ProcessSample) -> ProcessSample {
-        ProcessSample::new()
+    /// From the last table, so an app's processes sum to its RAM.
+    fn processes(&mut self, groups: &[GroupKey], _prev: &ProcessSample) -> ProcessSample {
+        cpu::processes(&self.table, &self.groups, groups, |p| {
+            self.known.get(&(p.pid, p.create_time))?.path.clone()
+        })
     }
 
-    fn started_at(&self, _process: &ProcessRow) -> Option<u64> {
-        None
+    fn started_at(&self, process: &ProcessRow) -> Option<u64> {
+        Some(cpu::unix_seconds(process.start))
     }
 
     fn owner(&mut self, _process: &ProcessRow) -> Option<String> {

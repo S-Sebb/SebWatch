@@ -841,7 +841,8 @@ impl View {
             Column::Download | Column::Upload => s.net.is_none(),
             Column::Igpu => s.igpu.is_none(),
             Column::Swap | Column::Cache => !s.capabilities.app_swap_and_cache,
-            Column::Cpu | Column::Disk => !s.capabilities.cpu_io,
+            Column::Cpu => !s.capabilities.app_cpu,
+            Column::Disk => !s.capabilities.app_disk,
             _ => false,
         };
         if hidden { Sort::default() } else { self.sort }
@@ -2920,11 +2921,14 @@ mod tests {
             ..View::default()
         };
         let shown = view.update(crate::sample::windows());
-        assert!(!shown.capabilities.app_swap_and_cache && !shown.capabilities.cpu_io);
-        // A hidden column doesn't sort.
+        assert!(!shown.capabilities.app_swap_and_cache && !shown.capabilities.app_disk);
+        // A hidden column doesn't sort; CPU does.
         assert_eq!(shown.sort, Sort::default());
-        view.sort = Sort::default().click(Column::Cpu);
+        view.sort = Sort::default().click(Column::Disk);
         assert_eq!(view.render().sort, Sort::default());
+        view.sort = Sort::default().click(Column::Cpu);
+        assert_eq!(view.render().sort, view.sort);
+        view.sort = Sort::default();
 
         assert_eq!(names(&shown.swap), ["In use", "Free"]);
         assert_eq!(shown.swap.total, "3.4 GB used of 9.5 GB");
@@ -2954,13 +2958,19 @@ mod tests {
             );
         }
 
-        // Apps don't open: their processes can't be listed yet.
-        let rows = app_rows(&mut view);
-        assert!(rows.iter().all(|r| !r.expanded));
-        assert!(!view.expand(0));
-        view.focus_on(0);
-        assert!(!view.press(TableKey::Right));
-        assert!(view.expanded().is_empty());
+        // An app opens to its processes, which sum to it: no "Not attributed to processes".
+        let collapsed = view.render().rows.len();
+        view.toggle("Android emulator");
+        let rows = view.render().rows;
+        let parts: Vec<_> = rows
+            .iter()
+            .skip_while(|r| r.depth == 0)
+            .take_while(|r| r.depth == 1)
+            .map(|r| r.name.to_string())
+            .collect();
+        assert_eq!(parts, ["qemu-system-x86_64", "netsimd", "crashpad_handler"]);
+        assert_eq!(rows.len(), collapsed + 3);
+        assert!(rows.iter().all(|r| r.kind != RowKind::Kernel));
     }
 
     #[test]

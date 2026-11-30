@@ -81,7 +81,8 @@ impl Host for Linux {
             capabilities: Capabilities {
                 splits_by_app: memory::splits_by_app(cgroup_root()),
                 app_swap_and_cache: true,
-                cpu_io: true,
+                app_cpu: true,
+                app_disk: true,
                 processes: true,
             },
             igpu: IgpuReader::new(),

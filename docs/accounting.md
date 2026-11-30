@@ -157,8 +157,26 @@ What Windows can't give, so it is hidden rather than shown as "n/a" (Seb's decis
 7. **Integrated GPUs' memory** is system RAM the graphics kernel allocates, in no working set:
    it lands in the remainder.
 
-Until their readers land (#117), CPU (cores) and Disk are hidden too
-(`Capabilities::cpu_io`), and apps don't open to their processes (`Capabilities::processes`).
+Until the ETW helper reads it (#124), the Disk column is hidden too (`Capabilities::app_disk`).
+
+## CPU and processes on Windows (`crates/core/src/windows/cpu.rs`)
+
+| Figure | Source |
+|---|---|
+| App's CPU | each process's `KernelTime + UserTime` from the process table, in cores. Processes come and go, so a group's sum isn't a counter: each process's increase since the last table, matched by PID and `CreateTime`, is added to its group's running total, and the rate is that total's increase. A process not in the last table started since, so all its time counts; what a process used between the last table and its exit is lost |
+| CPU tile | `GetSystemTimes`: kernel plus user less idle time over every CPU, so interrupts, DPCs and the kernel's own processes count, which no app does |
+| Disk tile | PDH `PhysicalDisk(_Total)\Disk Read Bytes/sec` and `Disk Write Bytes/sec` read raw: a byte count's raw value is its running total. A reading PDH doesn't mark valid keeps the last one, so that refresh shows no disk use rather than the next one jumping |
+| Process rows | the app's processes from the same table as its RAM: name (`ImageName`), PID, RAM (`WorkingSetPrivateSize`), CPU (as on Linux: two reads one refresh apart) |
+| Details line | started: `CreateTime` in local time; the image path in place of the command line (#71), the home folder as `~`; no user |
+
+An app's RAM is its processes' sum from one table, so its processes add up to it exactly: no
+"Not attributed to processes" row for memory. Checked on YukaROG (16 threads, 2026-11-30)
+against Windows' own counters (`scripts/test-windows-cpu.ps1`: a one-core busy loop and a
+steady 8 MB/s writer over 8 s): the loop's row 1.01 cores (`TotalProcessorTime`: 1.00), the
+whole system 3.14 cores (`Processor(_Total)`: 3.34, its window a little longer), the Disk tile
+8.1 MB/s (`PhysicalDisk(_Total)`: 8.1), start time to the second, the apps' sum within the
+whole. The query builds come before the table is read, so the first interval isn't
+stretched by them.
 
 ## Drill-down: processes inside an app
 
@@ -556,14 +574,15 @@ opened then and held, so a PID reused later is never touched.
   shows it inside too.
 - Sizes are binary with KDE's short names (1 GB = 1024 MB); a unit steps up at 1000 of the one
   below, so no figure has four digits.
-- CPU tile: the apps' CPU summed, of the logical cores. GPU tile: the NVIDIA device's busy %;
+- CPU tile: on Linux the apps' CPU summed, of the logical cores (on Windows the whole system's:
+  see CPU and processes on Windows). GPU tile: the NVIDIA device's busy %;
   with an Intel or AMD GPU, that GPU's busy % first and the NVIDIA one's beside it, each named
   by vendor ("Intel", "NVIDIA") with a dot keyed to its graph line, and the table's GPU column
   becomes two headed "Intel" (or "AMD") and "NVIDIA". With only an Intel or AMD GPU the tile
   shows it alone. A sleeping NVIDIA GPU isn't read: the GPU and VRAM tiles say it is asleep
   ("NVIDIA asleep" beside the Intel figure), and the table's NVIDIA and VRAM columns show "—";
-  an NVIDIA driver that doesn't answer leaves "NVIDIA n/a" beside it. Disk tile: every app's
-  read + write.
+  an NVIDIA driver that doesn't answer leaves "NVIDIA n/a" beside it. Disk tile: on Linux every
+  app's read + write; on Windows every physical disk's (see CPU and processes on Windows).
 - **Search** matches an app's display name, its grouping name and its groups' names (part of
   them, any case), or a whole PID from its groups' `cgroup.procs`, read every refresh for every
   app (the first group's was already read to name the app).
@@ -575,8 +594,9 @@ opened then and held, so a PID reused later is never touched.
 - **Zero, unavailable and stale.** "0" is a reading of zero and "—" a figure that doesn't apply
   (a process's disk, an app's GPU when it uses none). A figure that couldn't be read says so: a
   group without `io.stat` (the io controller off) has disk "n/a" (on Seb's PC, the services in
-  systemd's `session.slice`: plasmashell, KWin, the portals, WirePlumber); the Disk tile sums the
-  groups that have it, and with none anywhere says "unavailable"; an NVIDIA GPU that is awake but whose NVML doesn't start or
+  systemd's `session.slice`: plasmashell, KWin, the portals, WirePlumber); on Linux the Disk tile
+  sums the groups that have it, and with none anywhere says "unavailable" (on Windows: until the
+  disk counters are first read); an NVIDIA GPU that is awake but whose NVML doesn't start or
   answer (the library is there, so it isn't "no NVIDIA driver") makes the GPU and VRAM tiles say
   "unavailable", the VRAM bar "The NVIDIA driver is not answering" and the GPU and VRAM cells
   "n/a"; no readable `cpu.stat` makes the CPU tile "unavailable". An unavailable tile has no

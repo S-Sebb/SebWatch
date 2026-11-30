@@ -217,7 +217,8 @@ fn show(window: &MainWindow, shown: model::Shown) {
     window.global::<Columns>().set_net(shown.net.is_some());
     let columns = window.global::<Columns>();
     columns.set_swap_and_cache(shown.capabilities.app_swap_and_cache);
-    columns.set_cpu_and_disk(shown.capabilities.cpu_io);
+    columns.set_cpu(shown.capabilities.app_cpu);
+    columns.set_disk(shown.capabilities.app_disk);
     columns.set_apps_open(shown.capabilities.processes);
     net_helper::show(window, shown.net.as_deref());
     if let Some(new) = refill(&window.get_tiles(), shown.tiles) {
