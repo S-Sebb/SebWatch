@@ -205,21 +205,61 @@ export struct Row {
     ended: bool,
 }
 
-// One line of text. Segoe UI's lines are shorter than Noto Sans's: in Windows Light and Dark a
-// line takes Breeze's height, so the containers keep Breeze's sizes. Elsewhere the font's line
-// (`ascent - descent`, which is Slint's own height for a line in a font without line gap). A
-// Text without its own size reads 0, the window's default.
-component Label inherits Text {
-    color: Theme.fg;
-    vertical-alignment: center;
-    min-height: Theme.fluent && self.font-size == Theme.small ? Theme.breeze-small-line : Theme.fluent && (self.font-size == 0 || self.font-size == Theme.font-size) ? Theme.breeze-line : ceil((self.font-metrics.ascent - self.font-metrics.descent) / 1px) * 1px;
-    preferred-height: self.min-height;
+// One line of text, laid out in the room Breeze's text takes. Windows Light and Dark draw it in
+// Segoe UI but size it as the system's sans at Breeze's 10 pt (small 9 pt), so every element sits
+// where it does in Breeze (#114); elsewhere the two are the same text.
+component Label {
+    in property <string> text;
+    in property <string> font-family: Theme.font;
+    in property <length> font-size: Theme.font-size;
+    in property <int> font-weight: Theme.weight;
+    in property <color> color: Theme.fg;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <TextVerticalAlignment> vertical-alignment: center;
+    in property <TextOverflow> overflow: clip;
+    in property <TextWrap> wrap: no-wrap;
+    out property <FontMetrics> font-metrics: probe.font-metrics;
+    min-width: probe.min-width;
+    preferred-width: probe.preferred-width;
+    min-height: probe.min-height;
+    preferred-height: probe.preferred-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    accessible-role: AccessibleRole.text;
+    accessible-label: self.text;
+
+    probe := Text {
+        visible: false;
+        accessible-role: none;
+        text: root.text;
+        font-family: Theme.fluent ? "" : root.font-family;
+        font-size: !Theme.fluent ? root.font-size : root.font-size == Theme.small ? 12px : root.font-size == Theme.font-size ? 13.33px : root.font-size;
+        font-weight: root.font-weight;
+        overflow: root.overflow;
+        wrap: root.wrap;
+        // A wrapped text's height at the width it is given.
+        width: root.width;
+    }
+    Text {
+        width: 100%;
+        height: 100%;
+        accessible-role: none;
+        text: root.text;
+        font-family: root.font-family;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        color: root.color;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: root.vertical-alignment;
+        overflow: root.overflow;
+        wrap: root.wrap;
+    }
+    @children
 }
 
-// Text that wraps, at its own height.
-component Paragraph inherits Text {
-    color: Theme.fg;
-    vertical-alignment: center;
+// Text that wraps.
+component Paragraph inherits Label {
+    wrap: word-wrap;
 }
 
 component Muted inherits Label {
@@ -230,10 +270,9 @@ component SectionTitle inherits Label {
     font-family: Theme.title-font;
     font-size: Theme.title-size;
     font-weight: Theme.title-weight;
-    // SebChat's and Segoe UI's line set to Breeze's (`Theme.title-line`); Breeze's left to its
-    // font. No maximum, which would cap a taller row it sits in (the swap bar's, with its ⓘ
-    // button).
-    preferred-height: Theme.picnic || Theme.fluent ? Theme.title-line : ceil((self.font-metrics.ascent - self.font-metrics.descent) / 1px) * 1px;
+    // SebChat's line cut to Breeze's (`Theme.title-line`); Breeze's left to its font. No
+    // maximum, which would cap a taller row it sits in (the swap bar's, with its ⓘ button).
+    preferred-height: Theme.picnic ? Theme.title-line : ceil((self.font-metrics.ascent - self.font-metrics.descent) / 1px) * 1px;
     min-height: self.preferred-height;
 }
 
@@ -784,7 +823,7 @@ component SwapExplain {
                                     y: 4px;
                                     height: 9px;
                                     text: "!";
-                                    color: #ffffff;
+                                    color: Theme.fill-ink;
                                     font-size: 9px;
                                     font-weight: Theme.picnic ? Theme.weight : 700;
                                     horizontal-alignment: center;
@@ -1299,8 +1338,8 @@ component MenuAction inherits Rectangle {
 component MenuButton {
     property <[{choice: ThemeChoice, name: string, note: string}]> choices: [
         { choice: ThemeChoice.system, name: "System", note: Theme.windows ? "(follows Windows)" : "(follows the desktop)" },
-        { choice: ThemeChoice.light, name: "Light", note: "" },
-        { choice: ThemeChoice.dark, name: "Dark", note: "" },
+        { choice: ThemeChoice.light, name: Theme.windows ? "Windows Light" : "Light", note: "" },
+        { choice: ThemeChoice.dark, name: Theme.windows ? "Windows Dark" : "Dark", note: "" },
         { choice: ThemeChoice.sebchat, name: "SebChat", note: "" },
     ];
     in property <bool> enabled: true;
@@ -1865,7 +1904,7 @@ component GlyphIcon {
         viewbox-width: 16;
         viewbox-height: 16;
         commands: "M 5.5 5.5 L 10.5 10.5 M 10.5 5.5 L 5.5 10.5";
-        stroke: #ffffff;
+        stroke: Theme.fill-ink;
         stroke-width: 1.6px;
     }
     if root.glyph == Glyph.info: Path {
@@ -1874,7 +1913,7 @@ component GlyphIcon {
         viewbox-width: 16;
         viewbox-height: 16;
         commands: "M 8 7 L 8 12 M 8 4 L 8 5.6";
-        stroke: #ffffff;
+        stroke: Theme.fill-ink;
         stroke-width: 1.6px;
     }
     if root.glyph == Glyph.warn: Path {
@@ -1891,7 +1930,7 @@ component GlyphIcon {
         viewbox-width: 32;
         viewbox-height: 32;
         commands: "M 16 11 L 16 20 M 16 22 L 16 24.4";
-        stroke: #ffffff;
+        stroke: Theme.fill-ink;
         stroke-width: 2.4px;
     }
     if root.glyph == Glyph.pause: Path {
@@ -1982,7 +2021,7 @@ component PushButton {
         Label {
             text: root.text;
             overflow: elide;
-            color: root.danger ? #ffffff : Theme.fg;
+            color: root.danger ? Theme.fill-ink : Theme.fg;
             font-weight: Theme.picnic ? 800 : Theme.weight;
         }
     }
@@ -4214,7 +4253,7 @@ export component MainWindow inherits Window {
                                             y: 4px;
                                             height: 12px;
                                             text: "!";
-                                            color: #ffffff;
+                                            color: Theme.fill-ink;
                                             font-size: 11px;
                                             font-weight: Theme.picnic ? Theme.weight : 700;
                                             horizontal-alignment: center;

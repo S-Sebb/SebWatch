@@ -1725,11 +1725,6 @@ fn sebchat_lines_up_with_breeze() {
         ] {
             let down = names.iter().map(|n| n.to_string()).zip(down).chain(short);
             for ((name, a), b) in down.zip(&light_down) {
-                // Segoe UI's narrower words fit the long legend in fewer lines, so that page
-                // isn't the tallest in Windows Light.
-                if theme == "Windows Light" && name.ends_with("the GPU page the tallest") {
-                    continue;
-                }
                 assert!(
                     (a - b).abs() <= 1.0,
                     "{name}: {theme} {a}, Breeze Light {b}"
@@ -1833,6 +1828,32 @@ fn sebchat_lines_up_with_breeze() {
         };
         light.window.set_size(PhysicalSize::new(width, height));
         let breeze = pages(&ui, &light);
+        // #114: Windows Light and Dark, in the narrowest window: the pages and what they hold,
+        // and the search field below them, where Breeze Light has them.
+        if width == 760 {
+            let search = |ui: &MainWindow| {
+                let f = ElementHandle::find_by_accessible_label(ui, "Search apps, groups or PIDs")
+                    .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+                    .unwrap();
+                (f.absolute_position(), f.size())
+            };
+            let field = search(&ui);
+            for choice in [ThemeChoice::Light, ThemeChoice::Dark] {
+                ui.global::<Theme>().set_choice(choice);
+                ui.global::<Theme>().set_windows(true);
+                assert!(
+                    pages(&ui, &light) == breeze,
+                    "the pages in Windows {choice:?} at {width}×{height}"
+                );
+                light.render();
+                assert_eq!(
+                    search(&ui),
+                    field,
+                    "the search field in Windows {choice:?} at {width}×{height}"
+                );
+            }
+            ui.global::<Theme>().set_windows(false);
+        }
         ui.global::<Theme>().set_choice(ThemeChoice::Sebchat);
         let sebchat = Shot {
             width: width + drop,
@@ -1860,6 +1881,72 @@ fn sebchat_lines_up_with_breeze() {
         eprintln!("the sunburst at {width}×{height}: {chart} px");
         if width == 1000 {
             assert_eq!(chart, 270.0, "the sunburst at {width}×{height}");
+        }
+    }
+}
+
+/// #114: Windows Light and Dark draw Segoe UI but lay everything out where Breeze Light does:
+/// every element a screen reader sees, in each page, at the default size and the smallest.
+#[test]
+fn windows_lines_up_with_breeze() {
+    let (shot, ui) = sample_window();
+    let theme = ui.global::<Theme>();
+    let geometry = |ui: &MainWindow| -> Vec<(String, [f32; 4])> {
+        i_slint_backend_testing::ElementQuery::from_root(ui)
+            .match_predicate(|e| {
+                e.accessible_role()
+                    .is_some_and(|r| r != AccessibleRole::None)
+            })
+            .find_all()
+            .iter()
+            .map(|e| {
+                let (p, s) = (e.absolute_position(), e.size());
+                (
+                    format!("{:?} {:?}", e.accessible_role(), e.accessible_label()),
+                    [p.x, p.y, s.width, s.height],
+                )
+            })
+            .collect()
+    };
+    for (width, height) in [(1000, 844), (760, 480)] {
+        shot.window.set_size(PhysicalSize::new(width, height));
+        for page in 0..3 {
+            ui.set_page(page);
+            let mut seen = Vec::new();
+            for (choice, windows) in [
+                (ThemeChoice::Light, false),
+                (ThemeChoice::Light, true),
+                (ThemeChoice::Dark, true),
+            ] {
+                theme.set_choice(choice);
+                theme.set_windows(windows);
+                shot.render();
+                seen.push(geometry(&ui));
+            }
+            for (name, windows) in [("Windows Light", &seen[1]), ("Windows Dark", &seen[2])] {
+                let keys =
+                    |g: &[(String, [f32; 4])]| g.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+                let (a, b) = (keys(&seen[0]), keys(windows));
+                assert_eq!(
+                    a.iter()
+                        .filter(|k| !b.contains(k))
+                        .chain(b.iter().filter(|k| !a.contains(k)))
+                        .collect::<Vec<_>>(),
+                    Vec::<&String>::new(),
+                    "{name}, page {page}, {width}×{height}: the same elements"
+                );
+                let moved: Vec<_> = seen[0]
+                    .iter()
+                    .zip(windows)
+                    .filter(|(a, b)| a != b)
+                    .map(|((k, a), (_, b))| format!("{k}: {a:?} -> {b:?}"))
+                    .collect();
+                assert!(
+                    moved.is_empty(),
+                    "{name}, page {page}, {width}×{height}: moved from Breeze Light:\n{}",
+                    moved.join("\n")
+                );
+            }
         }
     }
 }

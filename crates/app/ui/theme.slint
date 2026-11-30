@@ -55,6 +55,8 @@ export global Theme {
     // KMessageWidget's warning colours (Breeze "neutral").
     out property <color> warning: self.picnic ? #C77A1E : self.fluent ? (self.dark ? #fce100 : #9d5d00) : #f67400;
     out property <color> warning-bg: self.picnic ? #FCE3BF : self.fluent ? (self.dark ? #433519 : #fff4ce) : self.dark ? #f6740033 : #f6740026;
+    // Ink on the accent, warning and negative fills: white, or black on Windows Dark's light ones.
+    out property <color> fill-ink: self.fluent && self.dark ? #000000 : #ffffff;
     // Breeze's negative text colour: Kill, and a failed End.
     out property <color> negative: self.picnic ? #B8445F : self.fluent ? (self.dark ? #ff99a4 : #c42b1c) : #da4453;
     out property <color> negative-bg: self.picnic ? #FDE0E6 : self.fluent ? (self.dark ? #442726 : #fde7e9) : self.dark ? #da445333 : #da445326;
@@ -91,10 +93,7 @@ export global Theme {
     // it crisp; its line is cut to Breeze's (`title-line`), as its leading is empty (#132).
     out property <string> title-font: self.picnic ? "Jersey 10" : self.font;
     out property <length> title-size: self.picnic ? 20px : self.font-size;
-    // A line of Breeze's text and small text in Noto Sans, Plasma's sans.
-    out property <length> breeze-line: 19px;
-    out property <length> breeze-small-line: 17px;
-    // The line of Breeze's bold 10 pt title, the height a SebChat or Windows title takes.
+    // The line of Breeze's bold 10 pt title, the height a SebChat title takes.
     out property <length> title-line: 19px;
     out property <int> title-weight: self.picnic ? 400 : 700;
     // Square corners in SebChat.

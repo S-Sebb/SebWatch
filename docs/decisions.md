@@ -102,13 +102,16 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   them). The ☰ menu gets a Shortcut section with the full-width buttons; the default shortcut is
   Win+Esc, or Ctrl+Alt+Esc if Windows won't let an app register Win+Esc (checked on TCSBackEnd).
   Seb, 2026-11-30.
-- **Windows Light and Dark are Breeze Light and Dark recoloured (#114):** the same `Theme.light`
-  and `dark` choices, drawn in Windows 11's colours and Segoe UI 9 pt when the app runs on
-  Windows (`Theme.windows`); System follows `AppsUseLightTheme`. A line of text takes Breeze's
-  height (19 px, small 17 px) so every container keeps Breeze's size, and
-  `sebchat_lines_up_with_breeze` checks Windows Light as it does SebChat. The title bar keeps
-  Breeze's 29 px and buttons until the Windows title bar (#121); here it only takes the window's
-  colour.
+- **Windows Light and Dark are Breeze Light and Dark recoloured (#114):** the same saved
+  `light` and `dark` choices, named Windows Light and Windows Dark in the menu and drawn in
+  Windows 11's colours and Segoe UI 9 pt when the app runs on Windows (`Theme.windows`); System
+  follows `AppsUseLightTheme`. Every text is laid out as the system's sans at Breeze's 10 pt
+  (small 9 pt) would be, and drawn in Segoe UI inside that room, so every element keeps
+  Breeze's position and size: `windows_lines_up_with_breeze` compares every accessible element
+  with Breeze Light in each page at 1000 × 844 and 760 × 480, and `sebchat_lines_up_with_breeze`
+  checks Windows Light as it does SebChat. On Windows Dark's light accent, warning and negative
+  fills the ink is black. The title bar keeps Breeze's 29 px and buttons until the Windows title
+  bar (#121); here it only takes the window's colour.
 - **Network traffic per app and per process with a BPF helper (mockup approved, #70):** Download
   and Upload columns after Disk, sortable like the others, per process in expanded apps, from
   `sebwatch-net`, a small helper running as root with only CAP_BPF and CAP_NET_ADMIN that systemd
