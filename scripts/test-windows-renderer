@@ -8,8 +8,8 @@
 # and resume after; no "refreshing even while hidden"; no console window. A capture of the session
 # in SebChat's theme over the wallpaper, as Remote Desktop sends it, shows the transparent margin
 # and the shadow (judged by eye).
-# Until #116 reads memory on Windows, the app ends at start, so the test build stubs the whole
-# system's totals and prints "sebwatch-test: read" per reading (applied to a copy, never committed).
+# The test build prints "sebwatch-test: read" per reading, from the NVIDIA reader's stub, which every
+# reading calls while it finds no GPU (patched into a copy, never committed).
 # Builds sebwatch.exe in a MinGW container (podman), then runs the rest under tcs-run (device lock,
 # VPN). Usage: scripts/test-windows-renderer   SCALE=125 sets the session's scaling.
 # One line per check; logs in target/logs/windows-renderer/. Exit 0 only if all pass.
@@ -27,18 +27,16 @@ if [ -z "${IN_TCS_RUN:-}" ]; then
     src=$cache/test-windows-renderer-src
     rm -rf "$src" && mkdir -p "$src"
     git -C "$repo" ls-files -z | (cd "$repo" && xargs -0 tar -c) | tar -x -C "$src"
-    python3 - "$src/crates/core/src/windows/mod.rs" <<'EOF'
+    python3 - "$src/crates/core/src/windows/host.rs" >"$logs/patch.log" 2>&1 <<'EOF' || { echo "FAIL patch (see $logs/patch.log)"; exit 1; }
 import sys
 p = sys.argv[1]
 s = open(p).read()
-old = """    fn totals(&mut self) -> io::Result<Totals> {
-        Err(unsupported())
-    }"""
-assert old in s, "totals() stub changed: update the test patch"
-s = s.replace(old, """    fn totals(&mut self) -> io::Result<Totals> {
+old = """    fn nvidia(&mut self, _window: Duration) -> Option<Nvidia> {
+        None"""
+assert old in s, "nvidia() stub changed: update the test patch"
+s = s.replace(old, """    fn nvidia(&mut self, _window: Duration) -> Option<Nvidia> {
         eprintln!("sebwatch-test: read");
-        Ok(Totals { total: 8 << 30, free: 4 << 30, file_cache: 2 << 30, kernel_caches: 0, zswap_pool: 0 })
-    }""")
+        None""")
 open(p, "w").write(s)
 EOF
     if ! podman image exists localhost/sebwatch-mingw; then
