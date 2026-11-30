@@ -649,11 +649,9 @@ fn screenshots() {
     shot.save(&shot.render(), &dir.join("live-light.png"));
 }
 
-/// #86: a bar segment's hover ring and tooltip stay while the pointer rests on it through
-/// refreshes. #88: a click on it selects its app's row, scrolled into view. The only test here
-/// that runs by default, so the only one in a plain `cargo test` to set the platform.
-#[test]
-fn bar_section_hover_and_click() {
+/// The sample in Breeze Dark, 1000 by 844, for the tests that run by default; each test runs on
+/// a thread of its own, so each sets the platform.
+fn sample_window() -> (Shot, MainWindow) {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let now = Rc::new(Cell::new(Duration::ZERO));
     slint::platform::set_platform(Box::new(Offscreen {
@@ -680,6 +678,14 @@ fn bar_section_hover_and_click() {
     );
     ui.show().unwrap();
     window.set_size(PhysicalSize::new(shot.width, shot.height));
+    (shot, ui)
+}
+
+/// #86: a bar segment's hover ring and tooltip stay while the pointer rests on it through
+/// refreshes. #88: a click on it selects its app's row, scrolled into view.
+#[test]
+fn bar_section_hover_and_click() {
+    let (shot, ui) = sample_window();
     let theme = ui.global::<Theme>();
     let android = theme.get_series().row_data(1).unwrap();
     let (x, y) = find(&shot.render(), shot.width, android);
@@ -734,11 +740,11 @@ fn bar_section_hover_and_click() {
 
     // In the shortest window the page scrolls to the row too: its swatch, left of the name,
     // comes into sight.
-    window.set_size(PhysicalSize::new(shot.width, 480));
+    shot.window.set_size(PhysicalSize::new(shot.width, 480));
     let short = Shot {
         height: 480,
         now: shot.now.clone(),
-        window: window.clone(),
+        window: shot.window.clone(),
         ..shot
     };
     let swatch = |pixels: &[Rgb8Pixel]| {
@@ -751,47 +757,43 @@ fn bar_section_hover_and_click() {
     assert!(swatch(&short.render()), "the row scrolled into sight");
 }
 
-/// #99: one pointer click on a PushButton acts, even one without focus: Kill opens its
-/// question, and the question's Kill kills. By then nothing in this /proc can be ended, so
-/// nothing is signalled and the strip says why.
+/// #99: one pointer click on a button acts, though it hasn't the focus: the menu button opens
+/// the theme menu, the ⓘ button the swap popup, Kill its question, and the question's Kill
+/// kills. Nothing can be ended in a /proc that doesn't exist, so nothing is signalled and the
+/// strip says why.
 #[test]
-fn kill_by_pointer() {
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    let now = Rc::new(Cell::new(Duration::ZERO));
-    slint::platform::set_platform(Box::new(Offscreen {
-        window: window.clone(),
-        now: now.clone(),
-    }))
-    .unwrap();
-    let shot = Shot {
-        window: window.clone(),
-        now,
-        width: 1000,
-        height: 844,
+fn one_click_acts() {
+    let (shot, ui) = sample_window();
+    let theme = ui.global::<Theme>();
+    let popup = |pixels: &[Rgb8Pixel]| {
+        pixels
+            .iter()
+            .filter(|&&p| same(p, theme.get_popup()))
+            .count()
     };
-    let ui = MainWindow::new().unwrap();
-    ui.global::<Theme>().set_choice(ThemeChoice::Dark);
-    crate::setup(
-        &ui,
-        crate::sample::snapshot(),
-        Default::default(),
-        sample_system(),
-        |_| {},
-        |_| {},
-        |_| {},
-    );
-    ui.show().unwrap();
-    window.set_size(PhysicalSize::new(shot.width, shot.height));
+    let closed = popup(&shot.render());
+    for (name, x, y) in [("menu", 1000.0 - 16.0 - 15.0, 29.0), ("ⓘ", 268.0, 180.0)] {
+        shot.pointer(x, y, true);
+        assert!(
+            popup(&shot.render()) > closed + 5000,
+            "one click on {name} opens it"
+        );
+        shot.tap(Key::Escape);
+        assert_eq!(popup(&shot.render()), closed, "Escape closes {name}");
+    }
+
     toggle(&ui, "Android emulator");
     ui.invoke_pick(2);
     assert_eq!(ui.get_end_full(), "qemu-system-x86_64 (4130176)");
+    crate::ENDING.with_borrow_mut(|e| {
+        e.system.proc_root = std::env::temp_dir().join("sebwatch-no-proc");
+    });
     // Kill's glyph is the only thing in the theme's red: beside the search field, then, under
     // the question's dimming, on its Kill button.
-    let red = ui.global::<Theme>().get_negative();
     let glyph = |pixels: &[Rgb8Pixel]| {
         let i = pixels
             .iter()
-            .position(|&p| same(p, red))
+            .position(|&p| same(p, theme.get_negative()))
             .expect("Kill's glyph");
         (
             (i as u32 % shot.width) as f32,
@@ -802,17 +804,12 @@ fn kill_by_pointer() {
     shot.pointer(x, y, true);
     let (qx, qy) = glyph(&shot.render());
     assert!(qy > y, "one click on Kill opens the question");
-
-    let empty = std::env::temp_dir().join(format!("sebwatch-empty-{}", std::process::id()));
-    std::fs::create_dir_all(&empty).unwrap();
-    crate::ENDING.with_borrow_mut(|e| e.system.proc_root = empty.clone());
     shot.pointer(qx, qy, true);
     assert_eq!(
         ui.get_strip(),
         "Could not kill qemu-system-x86_64: Nothing to end: it has exited.",
         "one click on the question's Kill acts"
     );
-    std::fs::remove_dir(&empty).unwrap();
 }
 
 /// `scripts/bench processes`: the CPU one refresh costs, reading and showing it, with the app
