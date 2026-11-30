@@ -102,3 +102,21 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   them). The ☰ menu gets a Shortcut section with the full-width buttons; the default shortcut is
   Win+Esc, or Ctrl+Alt+Esc if Windows won't let an app register Win+Esc (checked on TCSBackEnd).
   Seb, 2026-11-30.
+- **Network traffic per app and per process with a BPF helper (mockup approved, #70):** Download
+  and Upload columns after Disk, sortable like the others, per process in expanded apps, from
+  `sebwatch-net`, a small helper running as root with only CAP_BPF and CAP_NET_ADMIN that systemd
+  starts from its socket when SebWatch connects and that exits a minute after the last
+  connection; its BPF programs stay attached (pinned) so new connections are tagged while
+  SebWatch is closed. BPF over packet capture (KDE's ksystemstats, nethogs): one map add per
+  packet instead of copying every packet and rescanning every process's sockets, and no missed
+  short connections. The programs are assembled in Rust against the stable UAPI, so the build
+  needs no BPF toolchain. The rpm installs and starts it; without it the columns are hidden
+  (there is no user column hiding), and the ☰ menu's Network section offers Enable… (admin
+  password) where the helper sits beside the app, and Update to <version> when the one
+  answering is older than the app's. Seb, 2026-11-30.
+- **The network helper's protocol is OS-neutral** so Windows' ETW helper (#64) can speak it: on
+  each connection the helper writes `sebwatch-net 1 <its version>`, then cumulative byte
+  counters, one line each, `group <id> <received> <sent>` and
+  `process <pid> <group id> <received> <sent>`, then `end`, and closes; the app turns two answers
+  into rates (`crates/core/src/net.rs`) and drops an answer without `end`. A group's id is
+  whatever the OS groups an app by (Linux: the cgroup's inode). Seb, 2026-11-30.

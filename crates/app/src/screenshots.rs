@@ -300,6 +300,24 @@ fn screenshots() {
         crate::present(&ui, crate::sample::unsplit());
         shot.save(&shot.render(), &dir.join(format!("unaccounted-{name}.png")));
 
+        // #70: no network helper: Download and Upload hidden, the Enable chip by the search field.
+        let mut no_net = crate::sample::snapshot();
+        no_net.net = false;
+        for app in &mut no_net.apps {
+            app.net_per_s = None;
+        }
+        crate::VIEW.with_borrow_mut(|view| view.deselect());
+        ui.set_net_can_enable(true);
+        crate::present(&ui, no_net);
+        shot.save(&shot.render(), &dir.join(format!("no-net-{name}.png")));
+        ui.set_net_error("Couldn't enable the network helper: installing it failed".into());
+        shot.save(
+            &shot.render(),
+            &dir.join(format!("no-net-failed-{name}.png")),
+        );
+        ui.set_net_error("".into());
+        ui.set_net_can_enable(false);
+
         // #98: Close under the pointer, then the window maximised: no shadow, outline or edges.
         crate::present(&ui, crate::sample::snapshot());
         let frame = ui.global::<WindowFrame>();

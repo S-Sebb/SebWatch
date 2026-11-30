@@ -9,6 +9,7 @@ use sebwatch_core::cpu_io::{self, Rates, Sample};
 use sebwatch_core::drm;
 use sebwatch_core::memory::{self, CGROUP_ROOT, PROC_ROOT};
 use sebwatch_core::naming::Naming;
+use sebwatch_core::net;
 use sebwatch_core::nvidia::{self, Nvidia};
 use sebwatch_core::processes;
 
@@ -33,6 +34,35 @@ pub struct Reader {
     uid: u32,
     home: String,
     users: HashMap<u32, String>,
+    /// The network helper's last counters, to turn the next ones into rates.
+    net: Option<(Instant, net::Counters)>,
+}
+
+/// Network rates since the last refresh, bytes/s received and sent, from the helper.
+#[derive(Default)]
+struct NetRates {
+    cgroups: HashMap<u64, (f64, f64)>,
+    /// Keyed by (cgroup id, PID).
+    processes: HashMap<(u64, u32), (f64, f64)>,
+}
+
+impl NetRates {
+    fn group(&self, dir: &Path) -> (u64, u64) {
+        net::cgroup_id(dir)
+            .and_then(|id| self.cgroups.get(&id))
+            .map_or((0, 0), |&(rx, tx)| (rx as u64, tx as u64))
+    }
+
+    /// A process's traffic on its sockets in `group` (the one it is listed under).
+    fn process(&self, group: &Path, pid: u32) -> (u64, u64) {
+        net::cgroup_id(group)
+            .and_then(|id| self.processes.get(&(id, pid)))
+            .map_or((0, 0), |&(rx, tx)| (rx as u64, tx as u64))
+    }
+}
+
+fn add((a, b): (u64, u64), (c, d): (u64, u64)) -> (u64, u64) {
+    (a + c, b + d)
 }
 
 struct IgpuReader {
@@ -153,7 +183,28 @@ impl Reader {
             uid: unsafe { libc::getuid() },
             home: std::env::var("HOME").unwrap_or_default(),
             users: HashMap::new(),
+            net: None,
         }
+    }
+
+    /// Rates from the network helper, None when it isn't installed or doesn't answer. The first
+    /// answer shows no traffic: rates need two.
+    fn read_net(&mut self) -> Option<NetRates> {
+        let Ok(counters) = net::read(Path::new(net::SOCKET)) else {
+            self.net = None;
+            return None;
+        };
+        let now = Instant::now();
+        let (prev, secs) = match &self.net {
+            Some((then, prev)) => (prev, (now - *then).as_secs_f64()),
+            None => (&counters, 0.0),
+        };
+        let rates = NetRates {
+            cgroups: net::rates(&prev.groups, &counters.groups, secs),
+            processes: net::rates(&prev.processes, &counters.processes, secs),
+        };
+        self.net = Some((now, counters));
+        Some(rates)
     }
 
     /// The NVIDIA GPU this refresh: read anew when due (`nvml_due`), else the last reading.
@@ -229,6 +280,7 @@ impl Reader {
             unavailable,
         } = self.read_gpu(interval);
         let igpu = self.igpu.as_mut().map(IgpuReader::read);
+        let traffic = self.read_net();
 
         let rate = |group: &PathBuf| rates.get(group).copied().unwrap_or_default();
         // Processes are read only for expanded apps; one that folds up forgets its last sample.
@@ -292,18 +344,24 @@ impl Reader {
                             swap: Some(group.swap),
                             cpu: group.cpu_cores as f32,
                             disk_per_s: disk(&rate(&group.path)),
+                            net_per_s: traffic.as_ref().map(|t| t.group(&root.join(&group.path))),
                         });
                     }
-                    parts.extend(group.processes.iter().map(|p| Part {
-                        group: false,
-                        name: p.name.clone(),
-                        detail: p.pid.to_string(),
-                        about: self.about(p),
-                        ram: p.ram,
-                        swap: p.swap,
-                        cpu: p.cpu_cores as f32,
-                        // Known per group only; an app of one group shows it on the app's row.
-                        disk_per_s: None,
+                    parts.extend(group.processes.iter().map(|p| {
+                        Part {
+                            group: false,
+                            name: p.name.clone(),
+                            detail: p.pid.to_string(),
+                            about: self.about(p),
+                            ram: p.ram,
+                            swap: p.swap,
+                            cpu: p.cpu_cores as f32,
+                            // Known per group only; an app of one group shows it on the app's row.
+                            disk_per_s: None,
+                            net_per_s: traffic
+                                .as_ref()
+                                .map(|t| t.process(&root.join(&group.path), p.pid)),
+                        }
                     }));
                 }
                 unattributed_ram = drill.not_attributed;
@@ -342,6 +400,12 @@ impl Reader {
                 file_cache: app.file_cache,
                 cpu: app.cgroups.iter().map(|g| rate(g).cpu_cores as f32).sum(),
                 disk_per_s: sum_known(app.cgroups.iter().map(|g| disk(&rate(g)))),
+                net_per_s: traffic.as_ref().map(|t| {
+                    app.cgroups
+                        .iter()
+                        .map(|g| t.group(&root.join(g)))
+                        .fold((0, 0), add)
+                }),
                 gpu_percent: usage(|u| u.sm_percent).map(|p| p as f32),
                 igpu_percent,
                 igpu_unreadable,
@@ -378,6 +442,7 @@ impl Reader {
             gpu_asleep: asleep,
             nvidia_unavailable: unavailable,
             disk_per_s,
+            net: traffic.is_some(),
             pressure: pressure(),
             zswap: memory::zswap(Path::new(PROC_ROOT), Path::new("/sys")),
             unsplit: None,
@@ -422,6 +487,7 @@ impl Reader {
             gpu_asleep: asleep,
             nvidia_unavailable: unavailable,
             disk_per_s,
+            net: false,
             pressure: pressure(),
             zswap: memory::zswap(Path::new(PROC_ROOT), Path::new("/sys")),
             unsplit: Some(Unsplit {

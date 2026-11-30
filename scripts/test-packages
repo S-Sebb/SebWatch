@@ -74,6 +74,8 @@ if [ "${1:-}" = --inside ]; then
         check rpm-install 600 dnf -y install "$package"
         check rpm-files 10 bash -c 'rpm -ql sebwatch >/tmp/files &&
             grep -qx /usr/bin/sebwatch /tmp/files &&
+            grep -qx /usr/libexec/sebwatch-net /tmp/files &&
+            grep -qx /usr/lib/systemd/system/sebwatch-net.socket /tmp/files &&
             grep -qx /usr/share/applications/sebwatch.desktop /tmp/files &&
             [ "$(grep -c "^/usr/share/icons/hicolor/.*/apps/sebwatch.png$" /tmp/files)" = 9 ] &&
             while read -r f; do [ -e "$f" ] || { echo "missing $f"; exit 1; }; done </tmp/files'
@@ -89,6 +91,8 @@ if [ "${1:-}" = --inside ]; then
         check desktop-tools 600 desktop
         # Containers have no FUSE: the AppImage unpacks itself to a temporary folder instead.
         check starts 30 starts "$package" --appimage-extract-and-run
+        check appimage-net-helper 60 bash -c 'cd /tmp && "$0" --appimage-extract >/dev/null &&
+            [ -x squashfs-root/usr/bin/sebwatch-net ]' "$package"
         ;;
     esac
     exit $status

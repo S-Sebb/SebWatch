@@ -1,0 +1,11 @@
+[package]
+name = "sebwatch-net"
+description = "Privileged helper: counts network traffic per cgroup and per process with BPF."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sebwatch-core = { path = "../core" }
+libc = "0.2"

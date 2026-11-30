@@ -7,7 +7,12 @@ prefix=${1:-$HOME/.local}
 if [ "$prefix" = "$HOME/.local" ] && [ -x "$prefix/bin/sebwatch" ]; then
     "$prefix/bin/sebwatch" --unbind-win-esc && echo "Win+Esc opens System Monitor again" || echo "Win+Esc unchanged (KDE Plasma only)"
 fi
-rm -f "$prefix/bin/sebwatch" "$prefix/share/applications/sebwatch.desktop"
+# The network helper Enable installed as a system service, if any: removing it asks for the
+# admin password.
+if [ -e /etc/systemd/system/sebwatch-net.socket ] && [ -x "$prefix/bin/sebwatch-net" ]; then
+    pkexec "$prefix/bin/sebwatch-net" --uninstall && echo "Removed the network helper" || echo "The network helper stays installed"
+fi
+rm -f "$prefix/bin/sebwatch" "$prefix/bin/sebwatch-net" "$prefix/share/applications/sebwatch.desktop"
 for icon in art/icons/hicolor/*/apps/sebwatch.png; do
     rm -f "$prefix/share/icons/${icon#art/icons/}"
 done

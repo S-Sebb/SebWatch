@@ -128,6 +128,44 @@ the cgroup root, the same key the memory numbers use.
   life, not the interval. A group that vanished is dropped. A counter that went down (a new
   group reusing the path) counts as zero.
 
+## Network (`crates/net`, `crates/core/src/net.rs`)
+
+Linux keeps no per-app or per-process network counters a user can read, so a small privileged
+helper, `sebwatch-net`, counts them with BPF programs attached to the root cgroup
+(`crates/net/src/bpf.rs`), and the app reads its counters each refresh over
+`/run/sebwatch/net.sock`. Rates are two reads apart, as for CPU and disk (`net::rates`).
+
+| Column | Source |
+|---|---|
+| Download | `cgroup_skb` ingress: the length of every packet received, IP header included, bytes/s |
+| Upload | `cgroup_skb` egress: the same for every packet sent |
+
+- **Per app**: each packet is charged to its socket's cgroup (`bpf_skb_cgroup_id`), keyed by
+  the cgroup directory's inode; an app sums its groups.
+- **Per process**: a `cgroup/sock_create` program tags each new inet socket with the PID that
+  made it; a socket a listener accepts takes its listener's. Each packet adds to its socket's
+  (cgroup, PID), and a process row shows the pair of the group it is listed under, so a process
+  moved to another group keeps its older sockets' traffic in the first. Traffic on sockets whose
+  maker has exited, or handed over from another app, goes to "Not attributed to processes", so
+  an expanded app's rows still sum to its total. The helper drops processes that have exited
+  from its counters each time it answers.
+- **Connections older than the helper**: sockets made before its first start have no PID tag,
+  so their traffic counts for their app but goes to "Not attributed to processes" until they
+  close. The programs and counters are pinned in `/sys/fs/bpf/sebwatch-net-<n>`, so they stay
+  attached when the helper exits a minute after SebWatch closes, and new sockets are tagged in
+  the meantime; uninstalling detaches them.
+- **Not counted**: loopback (`ifindex` 1), which is all traffic to this PC's own addresses;
+  traffic with no socket of a process (forwarded packets, NFS and WireGuard's outer packets in
+  the kernel). A userspace VPN (Zscaler) shows the traffic under the app and again, encrypted,
+  under the VPN client.
+- A key new since the last read shows zero for one refresh; a counter that went down (the
+  programs reattached, or an entry evicted from its maps of 8192 groups and 8192 processes)
+  counts as zero.
+- **Without the helper** (not installed, or its programs failed to load): the Download and
+  Upload columns are hidden. Where the helper sits beside the app (the AppImage, `scripts/install`)
+  a chip by the search field offers **Enable…**, which asks for the admin password (`pkexec`) and
+  runs `sebwatch-net --install`.
+
 ## GPU
 
 - **NVIDIA** (`crates/core/src/nvidia.rs`): first the dGPU's runtime PM status
@@ -305,4 +343,5 @@ its PID. Only the user's own processes; SebWatch has no root.
   its processes' swap. It adds " · N unreadable" when N processes couldn't be read, and
   " · processes show X more" when their RAM exceeds the app's (its RAM is 0 then); hovering it
   explains what it holds and names the unreadable processes and why. An app of several groups lists each group, then its
-  processes; disk is known per group, so a process shows none.
+  processes; disk is known per group, so a process shows none. Download and Upload are known
+  per process (see Network); "Not attributed to processes" shows the rest of the app's traffic.

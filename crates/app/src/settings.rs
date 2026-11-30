@@ -21,12 +21,14 @@ const THEMES: [(ThemeChoice, &str); 4] = [
     (ThemeChoice::Sebchat, "sebchat"),
 ];
 
-const COLUMNS: [(Column, &str); 8] = [
+const COLUMNS: [(Column, &str); 10] = [
     (Column::Ram, "ram"),
     (Column::Swap, "swap"),
     (Column::Cache, "cache"),
     (Column::Cpu, "cpu"),
     (Column::Disk, "disk"),
+    (Column::Download, "download"),
+    (Column::Upload, "upload"),
     (Column::Igpu, "igpu"),
     (Column::Gpu, "gpu"),
     (Column::Vram, "vram"),

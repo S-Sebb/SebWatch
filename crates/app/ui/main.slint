@@ -121,6 +121,9 @@ export struct Row {
     cache: string,
     cpu: string,
     disk: string,
+    // Network received and sent per second.
+    down: string,
+    up: string,
     // The Intel or AMD GPU; empty without one.
     igpu: string,
     // Why that figure is "n/a" (KWin hides its GPU use); empty otherwise.
@@ -1938,14 +1941,16 @@ component MenuItem inherits Rectangle {
 
 // Table column widths after the stretching name column.
 // With an Intel or AMD GPU (`igpu` names it) the GPU column becomes two, that GPU's and NVIDIA's.
+// Download and Upload show only while the network helper answers (`net`).
 export global Columns {
     in property <string> igpu;
-    out property <[length]> widths: [110px, 112px, 90px, 94px, 84px, self.igpu == "" ? 0 : 52px, self.igpu == "" ? 46px : 62px, 60px];
-    out property <[string]> titles: ["RAM in use", "Swapped out", "File cache", "CPU (cores)", "Disk", self.igpu, self.igpu == "" ? "GPU" : "NVIDIA", "VRAM"];
+    in property <bool> net;
+    out property <[length]> widths: [110px, 112px, 90px, 94px, 84px, self.net ? 92px : 0, self.net ? 84px : 0, self.igpu == "" ? 0 : 52px, self.igpu == "" ? 46px : 62px, 60px];
+    out property <[string]> titles: ["RAM in use", "Swapped out", "File cache", "CPU (cores)", "Disk", "Download", "Upload", self.igpu, self.igpu == "" ? "GPU" : "NVIDIA", "VRAM"];
     // The widths' sum.
-    out property <length> total: self.igpu == "" ? 596px : 664px;
+    out property <length> total: 490px + (self.net ? 176px : 0) + (self.igpu == "" ? 106px : 174px);
     // The widths from each column to the table's right end, then none.
-    out property <[length]> tails: [self.total, self.total - 110px, self.total - 222px, self.total - 312px, self.total - 406px, self.total - 490px, 60px + self.widths[6], 60px, 0];
+    out property <[length]> tails: [self.total, self.total - 110px, self.total - 222px, self.total - 312px, self.total - 406px, self.total - 490px, self.total - 490px - self.widths[5], self.total - 490px - self.widths[5] - self.widths[6], 60px + self.widths[8], 60px, 0];
     // What each column measures, on its header (Seb's wording, #41).
     out property <string> name-about: "An app and everything it started; the arrow shows its processes.";
     out property <[string]> abouts: [
@@ -1954,6 +1959,8 @@ export global Columns {
         "Files kept in RAM for speed, freed when memory runs short.",
         "How busy the app kept the CPU; 1.00 is one full core.",
         "Data the app reads and writes per second.",
+        "Data the app receives from the network per second.",
+        "Data the app sends to the network per second.",
         "How busy the app kept the " + self.igpu + " GPU.",
         self.igpu == "" ? "How busy the app kept the GPU." : "How busy the app kept the NVIDIA GPU.",
         "Dedicated GPU memory the app holds.",
@@ -2078,7 +2085,7 @@ component RowView inherits Rectangle {
     accessible-label: self.entry.detail == "" ? self.entry.name : self.entry.name + " " + self.entry.detail;
     // AT-SPI (AccessKit 0.24) passes on neither text values nor the expanded state, so the
     // description says both, then the tooltip.
-    accessible-description: (!self.top ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + (self.entry.about == "" ? "" : self.entry.about + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " + Columns.titles[3] + " " + self.entry.cpu + ", " + Columns.titles[4] + " " + self.entry.disk + ", " + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[7] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
+    accessible-description: (!self.top ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + (self.entry.about == "" ? "" : self.entry.about + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " + Columns.titles[3] + " " + self.entry.cpu + ", " + Columns.titles[4] + " " + self.entry.disk + ", " + (Columns.net ? "Download " + self.entry.down + ", Upload " + self.entry.up + ", " : "") + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[9] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
     accessible-expandable: self.top;
     accessible-expanded: self.entry.expanded;
     accessible-item-selectable: true;
@@ -2132,20 +2139,32 @@ component RowView inherits Rectangle {
             text: root.entry.disk;
             font-size: root.small;
         }
-        igpu-cell := Cell {
+        Cell {
             column: 5;
             muted: root.muted;
-            text: Columns.igpu == "" ? "" : root.entry.igpu;
+            text: Columns.net ? root.entry.down : "";
             font-size: root.small;
         }
         Cell {
             column: 6;
             muted: root.muted;
+            text: Columns.net ? root.entry.up : "";
+            font-size: root.small;
+        }
+        igpu-cell := Cell {
+            column: 7;
+            muted: root.muted;
+            text: Columns.igpu == "" ? "" : root.entry.igpu;
+            font-size: root.small;
+        }
+        Cell {
+            column: 8;
+            muted: root.muted;
             text: root.entry.gpu;
             font-size: root.small;
         }
         Cell {
-            column: 7;
+            column: 9;
             muted: root.muted;
             text: root.entry.vram;
             font-size: root.small;
@@ -2475,6 +2494,12 @@ component Table {
     in-out property <string> search;
     callback sort(int);
     callback searched(string);
+    // The network helper isn't running but can be installed (#70): a chip offers it.
+    in property <bool> net-can-enable;
+    in property <bool> net-enabling;
+    // Why enabling failed, empty for none.
+    in property <string> net-error;
+    callback enable-net();
     // Focus frames only after a key, as in KDE apps.
     property <bool> keyboard;
     // The header the keyboard is on: 0 for the name, then the figures' columns.
@@ -2538,12 +2563,27 @@ component Table {
     }
 
     // Left or Right along the headers, over a column a PC without that GPU hides.
+    // Up to three columns in a row can be hidden: Download, Upload and the Intel or AMD GPU's.
     function move-column(by: int) {
         root.column = max(0, min(Columns.titles.length, root.column + by));
         if root.column > 0 && Columns.widths[root.column - 1] == 0 {
             root.column += by;
         }
+        if root.column > 0 && Columns.widths[root.column - 1] == 0 {
+            root.column += by;
+        }
+        if root.column > 0 && Columns.widths[root.column - 1] == 0 {
+            root.column += by;
+        }
         root.reveal-column();
+    }
+
+    // A header the keyboard is on that hides (the network helper stopped) hands it to the left.
+    property <[length]> widths: Columns.widths;
+    changed widths => {
+        if root.column > 0 && Columns.widths[root.column - 1] == 0 {
+            root.move-column(-1);
+        }
     }
 
     // Scrolls the keyboard's column out from under the name column, or in from the right.
@@ -3050,6 +3090,10 @@ export component MainWindow inherits Window {
     in property <bool> sort-ascending;
     in property <string> filtered;
     in-out property <string> search;
+    in property <bool> net-can-enable;
+    in property <bool> net-enabling;
+    in property <string> net-error;
+    callback enable-net();
     callback pick(int);
     callback key(TableKey);
     // A click on a bar's section, by its key: selects or deselects its app's row, or opens the
@@ -3335,6 +3379,12 @@ export component MainWindow inherits Window {
                             }
                             filtered: root.filtered;
                             search <=> root.search;
+                            net-can-enable: root.net-can-enable;
+                            net-enabling: root.net-enabling;
+                            net-error: root.net-error;
+                            enable-net => {
+                                root.enable-net();
+                            }
                             searched(text) => {
                                 root.searched(text);
                             }

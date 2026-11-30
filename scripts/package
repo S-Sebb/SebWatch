@@ -12,7 +12,7 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Carg
 out=$PWD/target/packages
 mkdir -p "$out"
 
-cargo build --release --locked -p sebwatch
+cargo build --release --locked -p sebwatch -p sebwatch-net
 
 case $kind in
 rpm)
@@ -37,6 +37,8 @@ appimage)
     for icon in art/icons/hicolor/*/apps/sebwatch.png; do
         install -Dm644 "$icon" "$appdir/usr/share/icons/${icon#art/icons/}"
     done
+    # Beside the app, which offers to install it as a system service (Enable…).
+    install -Dm755 target/release/sebwatch-net "$appdir/usr/bin/sebwatch-net"
     # linuxdeploy copies the libraries the binary links, minus those every desktop has (glibc,
     # GL, X11, Wayland, fontconfig, its excludelist), so the host's GL driver is the one used.
     cd "$out"

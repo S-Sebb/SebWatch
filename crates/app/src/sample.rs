@@ -38,6 +38,7 @@ fn app(
         file_cache: cache,
         cpu,
         disk_per_s: Some(disk),
+        net_per_s: Some((0, 0)),
         gpu_percent: None,
         igpu_percent: None,
         igpu_unreadable: false,
@@ -67,6 +68,7 @@ fn part(name: &str, pid: u32, about: &str, ram: u64, swap: u64, cpu: f32) -> Par
         cpu,
         // Known per group only, as in `live`.
         disk_per_s: None,
+        net_per_s: Some((0, 0)),
     }
 }
 
@@ -84,24 +86,31 @@ pub fn snapshot() -> Snapshot {
         ),
         App {
             zswap: Some(b(461.0, M)),
+            net_per_s: Some((b(1.2, M), b(45.0, K))),
             parts: vec![
-                part(
-                    "qemu-system-x86_64",
-                    4130176,
-                    "started 09:12 · ~/Android/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 \
+                Part {
+                    net_per_s: Some((b(1.1, M), b(40.0, K))),
+                    ..part(
+                        "qemu-system-x86_64",
+                        4130176,
+                        "started 09:12 · ~/Android/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 \
                      -netdelay none -netspeed full -avd guide35 -no-snapshot-load",
-                    b(1.5, G),
-                    b(2.6, G),
-                    0.85,
-                ),
-                part(
-                    "netsimd",
-                    4130291,
-                    "started 09:12 · ~/Android/Sdk/emulator/netsimd -s {\"name\":\"guide35\"}",
-                    b(5.8, M),
-                    b(4.2, M),
-                    0.01,
-                ),
+                        b(1.5, G),
+                        b(2.6, G),
+                        0.85,
+                    )
+                },
+                Part {
+                    net_per_s: Some((b(12.0, K), b(3.0, K))),
+                    ..part(
+                        "netsimd",
+                        4130291,
+                        "started 09:12 · ~/Android/Sdk/emulator/netsimd -s {\"name\":\"guide35\"}",
+                        b(5.8, M),
+                        b(4.2, M),
+                        0.01,
+                    )
+                },
                 part(
                     "crashpad_handler",
                     4130195,
@@ -335,6 +344,17 @@ pub fn snapshot() -> Snapshot {
         app.file_cache += caches;
     }
     apps.sort_by_key(|a| std::cmp::Reverse(a.ram));
+    // Received and sent per second, as in the approved mockup (#70).
+    for (name, down, up) in [
+        ("Claude agents", b(38.0, K), b(9.0, K)),
+        ("Zen Browser", b(2.4, M), b(61.0, K)),
+        ("T3 Code", b(4.1, K), b(2.0, K)),
+        ("Discord", b(5.8, K), b(1.4, K)),
+    ] {
+        if let Some(app) = apps.iter_mut().find(|a| a.name == name) {
+            app.net_per_s = Some((down, up));
+        }
+    }
 
     let ram_total = b(15.3, G);
     let (zswap_pool, free) = (b(50.0, M), b(868.0, M));
@@ -365,6 +385,7 @@ pub fn snapshot() -> Snapshot {
         gpu_asleep: false,
         nvidia_unavailable: false,
         disk_per_s: Some(b(9.0, M)),
+        net: true,
         pressure: Some(0.0),
         zswap: Some(sebwatch_core::memory::Zswap {
             stored: b(6.1, G),
