@@ -8,13 +8,14 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use sebwatch_core::memory::{CGROUP_ROOT, PROC_ROOT};
+use sebwatch_core::linux::{CGROUP_ROOT, PROC_ROOT};
+use sebwatch_core::model::GroupKey;
 
 /// What a row stands for, as far as ending it goes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Endable {
     /// An app or one of its groups: cgroups relative to the cgroup root.
-    Groups(Vec<PathBuf>),
+    Groups(Vec<GroupKey>),
     Process(u32),
     /// Nothing to end, and why.
     Nothing(String),
@@ -71,7 +72,7 @@ impl System {
             Endable::Groups(groups) => {
                 let mut targets = Vec::new();
                 let mut others = None;
-                for group in groups {
+                for group in groups.iter().map(|g| Path::new(g.as_str())) {
                     if group.ends_with(format!("{}/init.scope", self.manager())) {
                         return Err(
                             "Nothing to end: this is the systemd that runs your session.".into(),
@@ -80,7 +81,7 @@ impl System {
                     if let Some(name) = self.unit(group) {
                         targets.push(Target::Unit {
                             name,
-                            cgroup: group.clone(),
+                            cgroup: group.into(),
                         });
                         continue;
                     }
@@ -100,7 +101,7 @@ impl System {
                 }
                 Ok(Plan {
                     targets,
-                    desktop: groups.iter().any(|g| self.desktop(g)),
+                    desktop: groups.iter().any(|g| self.desktop(Path::new(g.as_str()))),
                 })
             }
         }
@@ -247,7 +248,7 @@ mod tests {
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
 
-    use super::{Endable, Plan, System, Target};
+    use super::{Endable, GroupKey, Plan, System, Target};
 
     /// A fake cgroup tree and /proc in a folder of its own: groups with their processes, every
     /// file owned by the user running the test, while SebWatch runs as `uid`.
@@ -440,7 +441,11 @@ mod tests {
             &format!("sebwatch-test-end-{tag}"),
             "sleep 600 & sleep 600 & wait",
         );
-        let plan = system.plan(&Endable::Groups(vec![group])).unwrap();
+        let plan = system
+            .plan(&Endable::Groups(vec![GroupKey::new(
+                group.to_string_lossy(),
+            )]))
+            .unwrap();
         assert!(
             matches!(plan.targets[..], [Target::Unit { .. }]),
             "{plan:?}"
@@ -454,7 +459,11 @@ mod tests {
             &format!("sebwatch-test-kill-{tag}"),
             "trap '' TERM; sleep 600 & wait",
         );
-        let plan = system.plan(&Endable::Groups(vec![group])).unwrap();
+        let plan = system
+            .plan(&Endable::Groups(vec![GroupKey::new(
+                group.to_string_lossy(),
+            )]))
+            .unwrap();
         system.kill(&plan).unwrap();
         assert!(gone(child, &system, &plan), "the scope survived Kill");
 

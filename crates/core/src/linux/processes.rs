@@ -1,47 +1,19 @@
-//! Drill-down: the processes inside one app, read only while its row is expanded.
-//!
-//! [`read_sample`] reads every process of the app's groups (`AppMemory::cgroups`); [`drill_down`]
-//! turns two samples one refresh apart into rows whose RAM plus
-//! [`DrillDown::not_attributed`] sums to the app's RAM in use. Sizes are bytes.
+//! The processes inside one app, read only while its row is expanded: [`read_sample`] reads every
+//! process of the app's groups from procfs; [`crate::accounting::drill_down`] turns two samples
+//! one refresh apart into rows. A process's RAM is `Pss_Anon + Pss_Shmem` of `smaps_rollup`, its
+//! swap `SwapPss`, its CPU `utime + stime` of `stat`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
+
+use crate::model::{GroupKey, Process, ProcessRow, ProcessSample};
 
 /// `USER_HZ`, the unit of `utime`/`stime` in `/proc/<pid>/stat`: 100 on every architecture
 /// Linux desktops run on, fixed by the ABI.
-const TICKS_PER_SEC: f64 = 100.0;
-
-/// One process at one moment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Process {
-    pub pid: u32,
-    /// See [`full_name`].
-    pub name: String,
-    /// `Pss_Anon + Pss_Shmem`: the process's share of the app's RAM in use. `None` when
-    /// `smaps_rollup` is unreadable, see `unreadable`.
-    pub ram: Option<u64>,
-    /// `SwapPss`. `None` as for `ram`.
-    pub swap: Option<u64>,
-    /// Why `smaps_rollup` couldn't be read: `PermissionDenied` for another user's process.
-    pub unreadable: Option<io::ErrorKind>,
-    /// Its command line, `cmdline`'s NUL-separated arguments, empty ones left out. Empty for a
-    /// kernel thread or a zombie.
-    pub args: Vec<String>,
-    /// The real user ID, from `status`; `None` if that couldn't be read.
-    pub uid: Option<u32>,
-    /// `stat`'s `comm`, which `name` was made from.
-    comm: String,
-    /// `utime + stime`, all threads, in ticks.
-    cpu_ticks: u64,
-    /// Start time in ticks since boot: tells a reused PID from the process seen before.
-    start_time: u64,
-}
-
-/// The processes of each group, keyed by the group's path relative to the cgroup root.
-pub type Sample = BTreeMap<PathBuf, Vec<Process>>;
+const TICKS_PER_SEC: u64 = 100;
 
 /// Reads every process in `groups` (relative to `cgroup_root`) from `proc_root`. A group or
 /// process that is gone mid-read is left out. A process already in `prev` (the same PID, start
@@ -51,17 +23,18 @@ pub type Sample = BTreeMap<PathBuf, Vec<Process>>;
 pub fn read_sample(
     cgroup_root: &Path,
     proc_root: &Path,
-    groups: &[PathBuf],
-    prev: &Sample,
-) -> Sample {
+    groups: &[GroupKey],
+    prev: &ProcessSample,
+) -> ProcessSample {
     let known: HashMap<(u32, u64), &Process> = prev
         .values()
         .flatten()
-        .map(|p| ((p.pid, p.start_time), p))
+        .map(|p| ((p.pid, p.start), p))
         .collect();
-    let mut sample = Sample::new();
+    let mut sample = ProcessSample::new();
     for group in groups {
-        let Ok(procs) = fs::read_to_string(cgroup_root.join(group).join("cgroup.procs")) else {
+        let Ok(procs) = fs::read_to_string(cgroup_root.join(group.as_str()).join("cgroup.procs"))
+        else {
             continue;
         };
         let processes = procs
@@ -103,7 +76,7 @@ fn read_process(dir: &Path, pid: u32, known: &HashMap<(u32, u64), &Process>) -> 
         Err(e) => (None, None, Some(e.kind())),
     };
     let (name, args, uid) = match known.get(&(pid, start_time)) {
-        Some(p) if p.comm == comm => (p.name.clone(), p.args.clone(), p.uid),
+        Some(p) if p.short_name == comm => (p.name.clone(), p.args.clone(), p.uid),
         _ => {
             let cmdline = fs::read(dir.join("cmdline")).ok();
             let uid = fs::read_to_string(dir.join("status"))
@@ -124,9 +97,9 @@ fn read_process(dir: &Path, pid: u32, known: &HashMap<(u32, u64), &Process>) -> 
         unreadable,
         args,
         uid,
-        comm: comm.to_owned(),
-        cpu_ticks,
-        start_time,
+        short_name: comm.to_owned(),
+        cpu_time: Duration::from_millis(cpu_ticks * 1000 / TICKS_PER_SEC),
+        start: start_time,
     })
 }
 
@@ -151,7 +124,7 @@ fn real_uid(status: &str) -> Option<u32> {
 }
 
 /// When the system booted, in seconds since the Unix epoch: `btime` in `/proc/stat`. A process's
-/// [`Process::start_time`] counts from it.
+/// start (`starttime` in ticks) counts from it.
 pub fn boot_time(proc_root: &Path) -> Option<u64> {
     fs::read_to_string(proc_root.join("stat"))
         .ok()?
@@ -164,7 +137,7 @@ pub fn boot_time(proc_root: &Path) -> Option<u64> {
 
 /// A process's start in seconds since the Unix epoch, from [`boot_time`].
 pub fn started_at(boot_time: u64, p: &ProcessRow) -> u64 {
-    boot_time + p.start_time / TICKS_PER_SEC as u64
+    boot_time + p.start / TICKS_PER_SEC
 }
 
 /// `comm` is the kernel's process name cut to 15 bytes. A name that long may be cut, so it is
@@ -204,109 +177,12 @@ fn complete_name(dir: &Path, comm: &str, cmdline: Option<&[u8]>) -> String {
         .unwrap_or_else(|| comm.to_owned())
 }
 
-/// The rows under an expanded app.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DrillDown {
-    /// The app's groups, biggest RAM first; an app of one group has one.
-    pub groups: Vec<GroupRows>,
-    /// "Not attributed to processes": the app's RAM in use minus its processes' RAM, so the
-    /// rows sum to the app's total. It holds the groups' kernel memory and zswap, which no
-    /// process owns, and the memory of processes that couldn't be read
-    /// ([`ProcessRow::unreadable`]).
-    pub not_attributed: u64,
-    /// How far the processes' RAM exceeds the app's, where it does (`not_attributed` is 0 then):
-    /// PSS splits pages shared with other apps' processes, while the cgroup charges each page to
-    /// one group.
-    pub over_charge: u64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct GroupRows {
-    /// Relative to the cgroup root.
-    pub path: PathBuf,
-    /// Biggest RAM first.
-    pub processes: Vec<ProcessRow>,
-    /// Sums over `processes` (unreadable ones count as 0).
-    pub ram: u64,
-    pub swap: u64,
-    pub cpu_cores: f64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProcessRow {
-    pub pid: u32,
-    pub name: String,
-    pub ram: Option<u64>,
-    pub swap: Option<u64>,
-    /// See [`Process::unreadable`].
-    pub unreadable: Option<io::ErrorKind>,
-    pub args: Vec<String>,
-    pub uid: Option<u32>,
-    /// See [`Process::start_time`]; [`started_at`] turns it into a time.
-    start_time: u64,
-    /// 1.0 = one core busy for the whole interval.
-    pub cpu_cores: f64,
-}
-
-/// Rows for the processes in `cur`, CPU over `elapsed` since `prev` (empty on the first read).
-/// A process new since `prev`, or a PID reused by a new process, shows zero CPU this round;
-/// a process that exited is dropped. `app_ram` is the app's [`crate::memory::AppMemory::ram`].
-pub fn drill_down(app_ram: u64, prev: &Sample, cur: &Sample, elapsed: Duration) -> DrillDown {
-    let secs = elapsed.as_secs_f64();
-    let mut groups: Vec<GroupRows> = cur
-        .iter()
-        .map(|(path, procs)| {
-            // A group can hold thousands of processes: look them up, don't scan.
-            let before: HashMap<(u32, u64), u64> = prev
-                .get(path)
-                .into_iter()
-                .flatten()
-                .map(|b| ((b.pid, b.start_time), b.cpu_ticks))
-                .collect();
-            let mut processes: Vec<ProcessRow> = procs
-                .iter()
-                .map(|p| {
-                    let cpu_cores = match before.get(&(p.pid, p.start_time)) {
-                        Some(&ticks) if secs > 0.0 => {
-                            p.cpu_ticks.saturating_sub(ticks) as f64 / TICKS_PER_SEC / secs
-                        }
-                        _ => 0.0,
-                    };
-                    ProcessRow {
-                        pid: p.pid,
-                        name: p.name.clone(),
-                        ram: p.ram,
-                        swap: p.swap,
-                        unreadable: p.unreadable,
-                        args: p.args.clone(),
-                        uid: p.uid,
-                        start_time: p.start_time,
-                        cpu_cores,
-                    }
-                })
-                .collect();
-            processes.sort_by(|a, b| b.ram.cmp(&a.ram).then_with(|| a.pid.cmp(&b.pid)));
-            GroupRows {
-                path: path.clone(),
-                ram: processes.iter().filter_map(|p| p.ram).sum(),
-                swap: processes.iter().filter_map(|p| p.swap).sum(),
-                cpu_cores: processes.iter().map(|p| p.cpu_cores).sum(),
-                processes,
-            }
-        })
-        .collect();
-    groups.sort_by(|a, b| b.ram.cmp(&a.ram).then_with(|| a.path.cmp(&b.path)));
-    let processes_ram: u64 = groups.iter().map(|g| g.ram).sum();
-    DrillDown {
-        groups,
-        not_attributed: app_ram.saturating_sub(processes_ram),
-        over_charge: processes_ram.saturating_sub(app_ram),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::accounting::drill_down;
 
     struct Fixture(PathBuf);
 
@@ -371,11 +247,11 @@ mod tests {
             fs::remove_dir_all(self.0.join("proc").join(pid.to_string())).unwrap();
         }
 
-        fn sample(&self, groups: &[PathBuf]) -> Sample {
-            self.sample_after(groups, &Sample::new())
+        fn sample(&self, groups: &[GroupKey]) -> ProcessSample {
+            self.sample_after(groups, &ProcessSample::new())
         }
 
-        fn sample_after(&self, groups: &[PathBuf], prev: &Sample) -> Sample {
+        fn sample_after(&self, groups: &[GroupKey], prev: &ProcessSample) -> ProcessSample {
             read_sample(&self.0.join("cgroup"), &self.0.join("proc"), groups, prev)
         }
     }
@@ -390,13 +266,13 @@ mod tests {
     fn rows_sum_to_app_ram_across_groups_and_exits() {
         let fx = Fixture::new("sum");
         let (agent_a, agent_b) = (
-            PathBuf::from("user.slice/app-claude-1.scope"),
-            PathBuf::from("user.slice/app-claude-2.scope"),
+            GroupKey::from("user.slice/app-claude-1.scope"),
+            GroupKey::from("user.slice/app-claude-2.scope"),
         );
         let groups = [
             agent_a.clone(),
             agent_b.clone(),
-            PathBuf::from("gone.scope"),
+            GroupKey::from("gone.scope"),
         ];
         fx.group("user.slice/app-claude-1.scope", &[100, 101, 102]);
         fx.group("user.slice/app-claude-2.scope", &[200]);
@@ -424,7 +300,7 @@ mod tests {
             .iter()
             .map(|p| (p.pid, p.name.as_str(), p.ram, p.swap, p.cpu_cores))
             .collect();
-        assert_eq!(d.groups[0].path, agent_a);
+        assert_eq!(d.groups[0].group, agent_a);
         assert_eq!(
             rows,
             [
@@ -435,7 +311,7 @@ mod tests {
         );
         assert_eq!((d.groups[0].ram, d.groups[0].swap), (92 * 1024, 4 * 1024));
         // The other user's process is listed with its CPU but no memory.
-        assert_eq!(d.groups[1].path, agent_b);
+        assert_eq!(d.groups[1].group, agent_b);
         assert_eq!(d.groups[1].processes[0].ram, None);
         assert!(d.groups[1].processes[0].unreadable.is_some());
         assert_eq!(d.groups[0].processes[0].unreadable, None);
@@ -451,11 +327,11 @@ mod tests {
     #[test]
     fn first_read_shows_no_cpu() {
         let fx = Fixture::new("first");
-        let group = PathBuf::from("app.scope");
+        let group = GroupKey::from("app.scope");
         fx.group("app.scope", &[1]);
         fx.process(1, "app", 10_000, 1, Some((1, 0, 0)));
         let cur = fx.sample(std::slice::from_ref(&group));
-        let d = drill_down(0, &Sample::new(), &cur, Duration::from_secs(1));
+        let d = drill_down(0, &ProcessSample::new(), &cur, Duration::from_secs(1));
         assert_eq!(d.groups[0].cpu_cores, 0.0);
         // Processes over the app's charge (pages shared across apps): no remainder, no
         // underflow, and the excess is reported.
@@ -465,7 +341,7 @@ mod tests {
     #[test]
     fn cut_names_are_completed_from_cmdline_or_exe() {
         let fx = Fixture::new("names");
-        let group = PathBuf::from("app.scope");
+        let group = GroupKey::from("app.scope");
         fx.group("app.scope", &[1, 2, 3, 4, 5]);
         for (pid, comm) in [
             (1, "xdg-desktop-por"),
@@ -511,7 +387,7 @@ mod tests {
     #[test]
     fn command_line_user_and_start() {
         let fx = Fixture::new("details");
-        let group = PathBuf::from("app.scope");
+        let group = GroupKey::from("app.scope");
         fx.group("app.scope", &[1, 2]);
         fx.process(1, "python3", 0, 12_345, Some((1, 0, 0)));
         fx.process(2, "kworker/0:1", 0, 7, Some((1, 0, 0)));
@@ -525,7 +401,7 @@ mod tests {
         fs::write(fx.path(2, "cmdline"), "").unwrap();
 
         let sample = fx.sample(std::slice::from_ref(&group));
-        let p = &drill_down(0, &Sample::new(), &sample, Duration::ZERO).groups[0].processes;
+        let p = &drill_down(0, &ProcessSample::new(), &sample, Duration::ZERO).groups[0].processes;
         // An empty argument is left out, not shown as a double space.
         assert_eq!(p[0].args, ["python3", "-m", "http.server", "8372"]);
         assert_eq!(p[0].uid, Some(1000));

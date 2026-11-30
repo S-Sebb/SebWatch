@@ -4,6 +4,6 @@
 fn main() {
     println!(
         "{:#?}",
-        sebwatch_core::nvidia::read(std::time::Duration::from_secs(1))
+        sebwatch_core::linux::nvidia::read(std::time::Duration::from_secs(1))
     );
 }

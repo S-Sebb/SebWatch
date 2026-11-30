@@ -10,19 +10,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Icon for anything without a desktop file (background services, terminals, transient units).
-pub const SERVICE_ICON: &str = "application-x-executable";
-/// Icon for coding agents (T3 Code's Claude, Codex and OpenCode units).
-pub const AGENT_ICON: &str = "utilities-terminal";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AppName {
-    pub name: String,
-    /// Icon theme name or absolute path, as the desktop file gives it.
-    pub icon: String,
-    /// One agent per group: the window counts the app's groups as agents.
-    pub agents: bool,
-}
+use crate::model::{AGENT_ICON, AppName, SERVICE_ICON};
 
 pub struct Naming {
     desktop_dirs: Vec<PathBuf>,
@@ -91,7 +79,7 @@ impl Naming {
 
     /// Name and icon for a group such as `…/app-flatpak-app.zen_browser.zen-1234.scope`,
     /// relative to the cgroup root. `main_process` is the full name of the group's main process
-    /// ([`crate::processes::full_name`]), if known.
+    /// ([`super::processes::full_name`]), if known.
     pub fn name(&mut self, group: impl AsRef<Path>, main_process: Option<&str>) -> &AppName {
         let group = group.as_ref();
         let leaf = group.file_name().unwrap_or_default().to_string_lossy();

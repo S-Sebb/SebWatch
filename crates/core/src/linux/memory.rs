@@ -1,93 +1,20 @@
 //! Memory accounting: where every byte of `MemTotal` goes, per app (cgroup v2) plus system rows.
 //! The method and every source are described in `docs/accounting.md`.
 //!
-//! [`read`] returns a [`MemorySnapshot`] whose parts add up to [`MemorySnapshot::total`]:
-//!
-//! ```text
-//! total = Σ apps (ram + file_cache) + system_caches + free + zswap_pool + kernel_and_drivers
-//! ```
-//!
-//! Swap is not RAM, so [`AppMemory::swap`] sits outside that sum. All sizes are bytes.
+//! [`read`] returns a [`MemorySnapshot`] whose parts add up to [`MemorySnapshot::total`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::cgroup;
-use crate::naming::clean_name;
+use super::cgroup;
+use super::key;
+use super::naming::clean_name;
+use crate::model::{AppMemory, CLOSED_APPS, Exited, GroupKey, MemorySnapshot, Totals, Zswap};
 
-/// The live cgroup v2 hierarchy.
-pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
-/// The live procfs.
-pub const PROC_ROOT: &str = "/proc";
-/// The entry for memory still charged to groups whose processes all exited, outside any
-/// running app's unit or slice. It has no groups. Its RAM in use is what the kernel can't free
-/// on its own: files in RAM-backed folders, kernel memory, their pages compressed in zswap, and
-/// the memory of programs that moved out of these groups, still charged to them; its file
-/// cache is in File cache.
-pub const CLOSED_APPS: &str = "Left by closed apps";
-
-/// One refresh of the memory accounting.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MemorySnapshot {
-    /// `MemTotal`: physical RAM the kernel manages.
-    pub total: u64,
-    /// Apps, biggest RAM in use first.
-    pub apps: Vec<AppMemory>,
-    /// `MemFree`.
-    pub free: u64,
-    /// The part of the zswap pool no app accounts for (each app's share is in its `ram`).
-    pub zswap_pool: u64,
-    /// RAM no cgroup is charged for: the remainder that makes the parts sum to `total`.
-    pub kernel_and_drivers: u64,
-    /// Reclaimable kernel caches (slab: file names and details) no cgroup is charged for:
-    /// `SReclaimable` minus the apps', file cache too.
-    pub system_caches: u64,
-    /// Every reclaimable kernel cache counted as file cache: the apps' and `system_caches`.
-    pub kernel_caches: u64,
-    /// `MemAvailable`, for the summary sentence.
-    pub available: u64,
-}
-
-/// One app: every populated memory leaf cgroup that shares a cleaned name, plus the charges left
-/// in groups without processes inside its unit or slice; or the [`CLOSED_APPS`] entry.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AppMemory {
-    /// Cleaned name, see [`clean_name`] (the key apps are grouped by); AppImage groups use their main process name.
-    pub name: String,
-    /// RAM in use: `anon + shmem + zswap` and the kernel memory the kernel can't reclaim.
-    pub ram: u64,
-    /// File cache: `file - shmem` and reclaimable slab, both freed on demand.
-    pub file_cache: u64,
-    /// Swapped out: `memory.swap.current`.
-    pub swap: u64,
-    /// The app's groups with processes, relative to the cgroup root: the keys of
-    /// [`crate::cpu_io::Sample`], for CPU, disk and drill-down. Empty for [`CLOSED_APPS`].
-    pub cgroups: Vec<PathBuf>,
-    /// For [`CLOSED_APPS`]: the groups without processes it holds, biggest RAM first; they sum
-    /// to the entry. Empty for any other app.
-    pub exited: Vec<Exited>,
-}
-
-/// One group without processes and its own charges (without its children's).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Exited {
-    /// Relative to the cgroup root.
-    pub group: PathBuf,
-    pub ram: u64,
-    /// The part of `ram` in RAM-backed files (tmpfs) and shared memory: `shmem`.
-    pub shmem: u64,
-    /// The part of `ram` in kernel memory the kernel can't reclaim.
-    pub kernel: u64,
-    /// The part of `ram` compressed in zswap.
-    pub zswap: u64,
-    pub file_cache: u64,
-    pub swap: u64,
-}
-
-/// Reads the accounting from a cgroup v2 root and a procfs root ([`CGROUP_ROOT`] and
-/// [`PROC_ROOT`] on a live system; a fixture tree in tests).
+/// Reads the accounting from a cgroup v2 root and a procfs root ([`super::CGROUP_ROOT`] and
+/// [`super::PROC_ROOT`] on a live system; a fixture tree in tests).
 pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> {
     let meminfo = read_meminfo(proc_root)?;
     let kb = |key: &str| meminfo_bytes(&meminfo, key);
@@ -117,7 +44,7 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
 
     let mut apps: Vec<AppMemory> = Vec::new();
     let (mut app_zswap, mut kernel_caches) = (0, 0);
-    let mut add = |apps: &mut Vec<AppMemory>, name: String, c: &Charge, groups: Vec<PathBuf>| {
+    let mut add = |apps: &mut Vec<AppMemory>, name: String, c: &Charge, groups: Vec<GroupKey>| {
         app_zswap += c.zswap;
         kernel_caches += c.slab_reclaimable;
         let (ram, file_cache) = (c.ram(), c.file_cache());
@@ -126,14 +53,14 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
                 app.ram += ram;
                 app.file_cache += file_cache;
                 app.swap += c.swap;
-                app.cgroups.extend(groups);
+                app.groups.extend(groups);
             }
             None => apps.push(AppMemory {
                 name,
                 ram,
                 file_cache,
                 swap: c.swap,
-                cgroups: groups,
+                groups,
                 exited: Vec::new(),
             }),
         }
@@ -166,7 +93,12 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
                 })
                 .or_insert_with(|| Some(name.clone()));
         }
-        add(&mut apps, name, &charge, groups);
+        add(
+            &mut apps,
+            name,
+            &charge,
+            groups.iter().map(|g| key(g)).collect(),
+        );
         charges.insert(memory_group, charge);
     }
 
@@ -206,7 +138,7 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
         if closed {
             let entry = apps.iter_mut().find(|a| a.name == CLOSED_APPS);
             entry.expect("just added").exited.push(Exited {
-                group: group.clone(),
+                group: key(group),
                 ram: own.ram(),
                 shmem: own.shmem,
                 kernel: own.kernel_unreclaimable(),
@@ -287,18 +219,7 @@ pub fn splits_by_app(cgroup_root: &Path) -> bool {
 }
 
 /// The whole system's memory from `/proc/meminfo`, for a system that can't split it by app.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Totals {
-    pub total: u64,
-    pub free: u64,
-    /// What the kernel frees on its own: page cache, `Active(file) + Inactive(file)`, and
-    /// reclaimable slab, `SReclaimable`.
-    pub file_cache: u64,
-    /// `SReclaimable`, part of `file_cache`.
-    pub kernel_caches: u64,
-    pub zswap_pool: u64,
-}
-
+/// File cache is `Active(file) + Inactive(file)` and `SReclaimable`.
 pub fn totals(proc_root: &Path) -> io::Result<Totals> {
     let meminfo = read_meminfo(proc_root)?;
     let kb = |key: &str| meminfo_bytes(&meminfo, key);
@@ -325,17 +246,8 @@ pub fn pressure(proc_root: &Path) -> Option<f64> {
         .ok()
 }
 
-/// What zswap holds: swapped-out pages kept compressed in RAM instead of on disk.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Zswap {
-    /// `Zswapped`: the pages' own size.
-    pub stored: u64,
-    /// `Zswap`: the RAM they take compressed.
-    pub pool: u64,
-}
-
-/// None while zswap is off (`/sys/module/zswap/parameters/enabled` under `sys_root`) and
-/// holds nothing.
+/// What zswap holds: `Zswapped` stored in `Zswap` of RAM. None while zswap is off
+/// (`/sys/module/zswap/parameters/enabled` under `sys_root`) and holds nothing.
 pub fn zswap(proc_root: &Path, sys_root: &Path) -> Option<Zswap> {
     let meminfo = read_meminfo(proc_root).ok()?;
     let kb = |key: &str| meminfo_bytes(&meminfo, key).ok();

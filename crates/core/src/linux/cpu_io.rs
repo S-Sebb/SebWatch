@@ -1,36 +1,18 @@
-//! CPU and disk rates per cgroup, from two reads of `cpu.stat` and `io.stat` one refresh apart.
+//! CPU and disk counters per cgroup, from `cpu.stat` and `io.stat`; [`crate::accounting::rates`]
+//! turns two reads one refresh apart into rates.
 
-use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
 
-/// Cumulative counters of one cgroup at one moment.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Counters {
-    pub usage_usec: u64,
-    /// Bytes read and written, None without `io.stat`.
-    pub io: Option<(u64, u64)>,
-}
+use crate::model::{CpuIo, CpuIoSample, GroupKey};
 
-/// Counters of every leaf group, keyed by its path relative to the cgroup root.
-pub type Sample = BTreeMap<PathBuf, Counters>;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Rates {
-    /// 1.0 = one core busy for the whole interval.
-    pub cpu_cores: f64,
-    /// Bytes read and written per second, None where the group has no `io.stat`.
-    pub io: Option<(f64, f64)>,
-}
-
-/// Reads the counters of `groups`, paths relative to `root` (the groups with processes, see
-/// [`crate::cgroup::walk`]; the app passes those of the memory reading, so the
+/// Reads the counters of `groups`, cgroups under `root` (the groups with processes, see
+/// [`super::cgroup::walk`]; the app passes those of the memory reading, so the
 /// hierarchy is walked once per refresh). A group that vanishes mid-read is left out.
-pub fn read_sample<'a>(root: &Path, groups: impl IntoIterator<Item = &'a PathBuf>) -> Sample {
-    let mut sample = Sample::new();
-    for rel in groups {
-        let dir = root.join(rel);
+pub fn read_sample<'a>(root: &Path, groups: impl IntoIterator<Item = &'a GroupKey>) -> CpuIoSample {
+    let mut sample = CpuIoSample::new();
+    for group in groups {
+        let dir = root.join(group.as_str());
         let Some(usage_usec) = fs::read_to_string(dir.join("cpu.stat"))
             .ok()
             .and_then(|s| parse_usage_usec(&s))
@@ -41,7 +23,7 @@ pub fn read_sample<'a>(root: &Path, groups: impl IntoIterator<Item = &'a PathBuf
         let io = fs::read_to_string(dir.join("io.stat"))
             .ok()
             .map(|s| parse_io_stat(&s));
-        sample.insert(rel.clone(), Counters { usage_usec, io });
+        sample.insert(group.clone(), CpuIo { usage_usec, io });
     }
     sample
 }
@@ -65,35 +47,24 @@ fn parse_io_stat(io_stat: &str) -> (u64, u64) {
     (read, write)
 }
 
-/// Rates per group over `elapsed`, for the groups in `cur`. A group that is new since `prev`
-/// shows zero this round (disk unknown without `io.stat`): its counters hold its whole lifetime, not the last interval. Groups
-/// that vanished are dropped. A counter that went down (path reused by a new group) counts as 0.
-pub fn rates(prev: &Sample, cur: &Sample, elapsed: Duration) -> BTreeMap<PathBuf, Rates> {
-    let secs = elapsed.as_secs_f64();
-    cur.iter()
-        .map(|(path, now)| {
-            let rates = match prev.get(path) {
-                Some(before) if secs > 0.0 => Rates {
-                    cpu_cores: now.usage_usec.saturating_sub(before.usage_usec) as f64 / 1e6 / secs,
-                    io: now.io.zip(before.io).map(|((r, w), (r0, w0))| {
-                        let per_sec = |n: u64, n0: u64| n.saturating_sub(n0) as f64 / secs;
-                        (per_sec(r, r0), per_sec(w, w0))
-                    }),
-                },
-                _ => Rates {
-                    cpu_cores: 0.0,
-                    io: now.io.map(|_| (0.0, 0.0)),
-                },
-            };
-            (path.clone(), rates)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
     use super::*;
-    use crate::cgroup::walk;
+    use crate::accounting::rates;
+    use crate::linux::cgroup::walk;
+    use crate::model::Rates;
+
+    fn keys(root: &Path) -> Vec<GroupKey> {
+        walk(root)
+            .unwrap()
+            .with_processes
+            .iter()
+            .map(|g| crate::linux::key(g))
+            .collect()
+    }
 
     struct Fixture(PathBuf);
 
@@ -144,7 +115,7 @@ mod tests {
             Some("8:0 rbytes=1000 wbytes=0 rios=1 wios=0\n259:0 rbytes=0 wbytes=500\n"),
         );
         fx.group("system.slice/old.service", "200\n", 5_000_000, None);
-        let first = read_sample(&fx.0, &walk(&fx.0).unwrap().with_processes);
+        let first = read_sample(&fx.0, &keys(&fx.0));
 
         fx.group(
             app,
@@ -160,13 +131,13 @@ mod tests {
             50_000_000,
             Some("8:0 rbytes=1000000 wbytes=1000000\n"),
         );
-        let second = read_sample(&fx.0, &walk(&fx.0).unwrap().with_processes);
+        let second = read_sample(&fx.0, &keys(&fx.0));
 
         let r = rates(&first, &second, Duration::from_secs(2));
-        let keys: Vec<_> = r.keys().map(|k| k.to_str().unwrap()).collect();
+        let keys: Vec<_> = r.keys().map(GroupKey::as_str).collect();
         assert_eq!(keys, ["system.slice/new.service", app]);
         assert_eq!(
-            r[Path::new(app)],
+            r[&GroupKey::from(app)],
             Rates {
                 cpu_cores: 1.5,
                 io: Some((1000.0, 2000.0)),
@@ -176,34 +147,34 @@ mod tests {
             cpu_cores: 0.0,
             io: Some((0.0, 0.0)),
         };
-        assert_eq!(r[Path::new("system.slice/new.service")], new);
+        assert_eq!(r[&GroupKey::from("system.slice/new.service")], new);
     }
 
     #[test]
     fn a_group_without_io_stat_has_no_disk_figures() {
         let fx = Fixture::new("no-io");
         fx.group("system.slice/a.service", "1\n", 1_000_000, None);
-        let groups = walk(&fx.0).unwrap().with_processes;
+        let groups = keys(&fx.0);
         let first = read_sample(&fx.0, &groups);
         fx.group("system.slice/a.service", "1\n", 3_000_000, None);
         let second = read_sample(&fx.0, &groups);
         let r = rates(&first, &second, Duration::from_secs(2));
-        assert_eq!(r[Path::new("system.slice/a.service")].io, None);
+        assert_eq!(r[&GroupKey::from("system.slice/a.service")].io, None);
     }
 
     #[test]
     fn reused_path_with_lower_counters_shows_zero() {
-        let path = PathBuf::from("app.scope");
-        let prev = Sample::from([(
+        let path = GroupKey::from("app.scope");
+        let prev = CpuIoSample::from([(
             path.clone(),
-            Counters {
+            CpuIo {
                 usage_usec: 9_000_000,
                 io: Some((500, 500)),
             },
         )]);
-        let cur = Sample::from([(
+        let cur = CpuIoSample::from([(
             path.clone(),
-            Counters {
+            CpuIo {
                 usage_usec: 1_000,
                 io: Some((0, 0)),
             },

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use sebwatch_core::net;
+use sebwatch_core::linux::net;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -2,38 +2,29 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sebwatch_core::cpu_io::{self, Rates, Sample};
-use sebwatch_core::drm;
-use sebwatch_core::memory::{self, CGROUP_ROOT, PROC_ROOT};
-use sebwatch_core::naming::Naming;
+use sebwatch_core::accounting;
+use sebwatch_core::host::{Host, Native};
+use sebwatch_core::model::{
+    AppMemory, CLOSED_APPS, CpuIoSample, GroupKey, Igpu as IgpuReading, Nvidia, NvidiaGpu,
+    ProcessRow, ProcessSample, Rates,
+};
 use sebwatch_core::net;
-use sebwatch_core::nvidia::{self, Nvidia};
-use sebwatch_core::processes;
 
 use crate::model::{App, Closed, Exited, Igpu, Part, Snapshot, Unreadable, Unsplit};
 
 pub struct Reader {
-    naming: Naming,
+    host: Native,
     /// The last CPU and disk counters, to turn the next ones into rates.
-    last: Option<(Instant, Sample)>,
+    last: Option<(Instant, CpuIoSample)>,
     /// The last process sample of each expanded app, for its processes' CPU.
-    drills: HashMap<String, (Instant, processes::Sample)>,
+    drills: HashMap<String, (Instant, ProcessSample)>,
     cores: u32,
-    /// Memory can be split by app here (`memory::splits_by_app`).
-    split: bool,
     /// The last NVIDIA reading and when it was taken, reused while the next NVML read isn't due.
     gpu: Option<(Instant, Nvidia)>,
-    /// The Intel or AMD GPU, if there is one.
-    igpu: Option<IgpuReader>,
-    /// For processes' details lines: when the system booted (`processes::boot_time`), this user's ID and home
-    /// folder, and the names of the users seen.
-    boot_time: Option<u64>,
-    uid: u32,
+    /// This user's home folder, for processes' details lines.
     home: String,
-    users: HashMap<u32, String>,
     /// The network helper's last counters, to turn the next ones into rates.
     net: Option<(Instant, net::Counters)>,
 }
@@ -79,58 +70,9 @@ fn add((a, b): (u64, u64), (c, d): (u64, u64)) -> (u64, u64) {
     (a + c, b + d)
 }
 
-struct IgpuReader {
-    device: drm::Device,
-    scanner: drm::Scanner,
-    uid: u32,
-    /// The last sample, to turn the next into busy shares.
-    last: Option<(Instant, drm::Sample)>,
-}
-
-/// The Intel or AMD GPU as read this refresh: its use since the last, and the groups with
-/// processes that couldn't be read.
-struct IgpuReading {
-    vendor: &'static str,
-    usage: drm::Usage,
-    unreadable: std::collections::BTreeSet<PathBuf>,
-}
-
-impl IgpuReader {
-    fn new() -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            device: drm::find_device(Path::new("/sys/class/drm"))?,
-            scanner: drm::Scanner::default(),
-            uid: std::fs::metadata(Path::new(PROC_ROOT).join("self"))
-                .ok()?
-                .uid(),
-            last: None,
-        })
-    }
-
-    /// The first call shows no use: busy shares need two samples.
-    fn read(&mut self) -> IgpuReading {
-        let now = Instant::now();
-        let sample = self
-            .scanner
-            .read(Path::new(PROC_ROOT), self.uid, &self.device);
-        let usage = match &self.last {
-            Some((then, before)) => drm::usage(before, &sample, now - *then),
-            None => drm::usage(&sample, &sample, Duration::ZERO),
-        };
-        let unreadable = sample.unreadable.clone();
-        self.last = Some((now, sample));
-        IgpuReading {
-            vendor: self.device.vendor,
-            usage,
-            unreadable,
-        }
-    }
-}
-
 /// The NVIDIA GPU as read this refresh.
 struct GpuReading {
-    gpu: Option<nvidia::Gpu>,
+    gpu: Option<NvidiaGpu>,
     asleep: bool,
     /// Awake, but the driver didn't answer.
     unavailable: bool,
@@ -144,7 +86,7 @@ const IDLE_NVML_REFRESH: Duration = Duration::from_secs(10);
 /// GPU awake and idle (0%, no process using memory or the GPU), then after `IDLE_NVML_REFRESH`.
 /// An asleep GPU is checked every refresh, which reads only sysfs.
 fn nvml_due(last: &Nvidia, since: Duration) -> bool {
-    let idle = |gpu: &nvidia::Gpu| {
+    let idle = |gpu: &NvidiaGpu| {
         gpu.utilization_percent.unwrap_or(0) == 0
             && gpu
                 .apps
@@ -185,18 +127,12 @@ fn sum_known(figures: impl Iterator<Item = Option<u64>>) -> Option<u64> {
 impl Reader {
     pub fn new() -> Self {
         Self {
-            naming: Naming::from_env(),
+            host: Native::new(),
             last: None,
             drills: HashMap::new(),
             cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
-            split: memory::splits_by_app(Path::new(CGROUP_ROOT)),
             gpu: None,
-            igpu: IgpuReader::new(),
-            boot_time: processes::boot_time(Path::new(PROC_ROOT)),
-            // SAFETY: getuid has no preconditions and cannot fail.
-            uid: unsafe { libc::getuid() },
             home: std::env::var("HOME").unwrap_or_default(),
-            users: HashMap::new(),
             net: None,
         }
     }
@@ -204,7 +140,7 @@ impl Reader {
     /// Rates from the network helper, None when it isn't installed or doesn't answer. The first
     /// answer, and the first after the counters restarted, is the baseline and shows no traffic.
     fn read_net(&mut self) -> Option<NetRates> {
-        let Ok(counters) = net::read(Path::new(net::SOCKET)) else {
+        let Ok(counters) = self.host.net() else {
             self.net = None;
             return None;
         };
@@ -226,7 +162,7 @@ impl Reader {
         let nvidia = match &self.gpu {
             Some((at, last)) if !nvml_due(last, now - *at) => Some(last.clone()),
             _ => {
-                let nvidia = nvidia::read(interval);
+                let nvidia = self.host.nvidia(interval);
                 self.gpu = nvidia.clone().map(|n| (now, n));
                 nvidia
             }
@@ -239,13 +175,12 @@ impl Reader {
     /// need two samples.
     fn rates<'a>(
         &mut self,
-        groups: impl IntoIterator<Item = &'a PathBuf>,
-    ) -> (Instant, BTreeMap<PathBuf, Rates>, Option<f32>, Option<u64>) {
-        let root = Path::new(CGROUP_ROOT);
+        groups: impl IntoIterator<Item = &'a GroupKey>,
+    ) -> (Instant, BTreeMap<GroupKey, Rates>, Option<f32>, Option<u64>) {
         let now = Instant::now();
-        let sample = cpu_io::read_sample(root, groups);
+        let sample = self.host.cpu_io(groups);
         let rates = match &self.last {
-            Some((then, before)) => cpu_io::rates(before, &sample, now - *then),
+            Some((then, before)) => accounting::rates(before, &sample, now - *then),
             None => BTreeMap::new(),
         };
         let cpu = (!sample.is_empty()).then(|| rates.values().map(|r| r.cpu_cores).sum::<f64>());
@@ -257,18 +192,10 @@ impl Reader {
 
     /// A process's details line: "<user> · started <when> · <command line>", the user only when
     /// not this one, the home folder as `~`. A kernel thread has no command line.
-    fn about(&mut self, p: &processes::ProcessRow) -> String {
+    fn about(&mut self, p: &ProcessRow) -> String {
         let mut parts = Vec::new();
-        if let Some(uid) = p.uid.filter(|&u| u != self.uid) {
-            parts.push(
-                self.users
-                    .entry(uid)
-                    .or_insert_with(|| user_name(uid))
-                    .clone(),
-            );
-        }
-        if let Some(boot) = self.boot_time {
-            let at = processes::started_at(boot, p);
+        parts.extend(self.host.owner(p));
+        if let Some(at) = self.host.started_at(p) {
             parts.push(format!("started {}", crate::clock::started(at as i64)));
         }
         if !p.args.is_empty() {
@@ -279,23 +206,22 @@ impl Reader {
 
     /// `expanded` holds the keys of the apps whose processes are shown.
     pub fn read(&mut self, interval: Duration, expanded: &HashSet<String>) -> io::Result<Snapshot> {
-        if !self.split {
+        if !self.host.capabilities().splits_by_app {
             return self.read_unsplit(interval);
         }
-        let root = Path::new(CGROUP_ROOT);
-        let mem = memory::read(root, Path::new(PROC_ROOT))?;
+        let mem = self.host.memory()?;
         let (now, rates, cpu_used, disk_per_s) =
-            self.rates(mem.apps.iter().flat_map(|a| &a.cgroups));
+            self.rates(mem.apps.iter().flat_map(|a| &a.groups));
         // A sleeping NVIDIA GPU is idle: 0%, and no VRAM figure without waking it.
         let GpuReading {
             gpu,
             asleep,
             unavailable,
         } = self.read_gpu(interval);
-        let igpu = self.igpu.as_mut().map(IgpuReader::read);
+        let igpu = self.host.igpu();
         let traffic = self.read_net();
 
-        let rate = |group: &PathBuf| rates.get(group).copied().unwrap_or_default();
+        let rate = |group: &GroupKey| rates.get(group).copied().unwrap_or_default();
         // Processes are read only for expanded apps; one that folds up forgets its last sample.
         self.drills.retain(|key, _| expanded.contains(key));
         let mut apps = Vec::new();
@@ -303,27 +229,27 @@ impl Reader {
         let mut igpu_dedicated = 0;
         let mut closed = Closed::default();
         for app in &mem.apps {
-            if app.name == memory::CLOSED_APPS {
+            if app.name == CLOSED_APPS {
                 closed = self.closed(app);
                 continue;
             }
             // Every group's processes, for finding an app by PID.
-            let pids: Vec<Vec<u32>> = app.cgroups.iter().map(|g| pids(&root.join(g))).collect();
-            let main = pids[0].first().and_then(|&pid| main_process(pid));
-            let named = self.naming.name(&app.cgroups[0], main.as_deref()).clone();
-            // Network counters are keyed by cgroup id: one stat per group.
-            let net_ids: HashMap<&PathBuf, Option<u64>> = match traffic {
+            let pids: Vec<Vec<u32>> = app.groups.iter().map(|g| self.host.pids(g)).collect();
+            let main = pids[0].first().and_then(|&pid| self.host.main_process(pid));
+            let named = self.host.identify(&app.groups[0], main.as_deref());
+            // Network counters are keyed by the helper's group id: one lookup per group.
+            let net_ids: HashMap<&GroupKey, Option<u64>> = match traffic {
                 Some(_) => app
-                    .cgroups
+                    .groups
                     .iter()
-                    .map(|g| (g, net::cgroup_id(&root.join(g))))
+                    .map(|g| (g, self.host.net_id(g)))
                     .collect(),
                 None => HashMap::new(),
             };
-            let net_id = |g: &PathBuf| net_ids.get(g).copied().flatten();
-            let usage = |f: fn(&nvidia::AppUsage) -> f64| {
+            let net_id = |g: &GroupKey| net_ids.get(g).copied().flatten();
+            let usage = |f: fn(&sebwatch_core::model::NvidiaUsage) -> f64| {
                 let gpu = gpu.as_ref()?;
-                let used: Vec<_> = app.cgroups.iter().filter_map(|g| gpu.apps.get(g)).collect();
+                let used: Vec<_> = app.groups.iter().filter_map(|g| gpu.apps.get(g)).collect();
                 (!used.is_empty()).then(|| used.into_iter().map(f).sum::<f64>())
             };
             // Its clients' busy % on the Intel or AMD GPU and their memory, summed over its
@@ -332,7 +258,7 @@ impl Reader {
             let (igpu_percent, igpu_unreadable, igpu_memory) = match &igpu {
                 Some(r) => {
                     let used: Vec<_> = app
-                        .cgroups
+                        .groups
                         .iter()
                         .filter_map(|g| r.usage.apps.get(g))
                         .collect();
@@ -340,7 +266,7 @@ impl Reader {
                     let memory =
                         (!used.is_empty()).then(|| used.iter().map(|u| u.memory_bytes).sum());
                     igpu_dedicated += used.iter().map(|u| u.dedicated_bytes).sum::<u64>();
-                    let unreadable = app.cgroups.iter().any(|g| r.unreadable.contains(g));
+                    let unreadable = app.groups.iter().any(|g| r.unreadable.contains(g));
                     match (used.is_empty(), unreadable && busy == 0.0) {
                         (_, true) => (None, true, memory),
                         (true, false) => (None, false, memory),
@@ -353,27 +279,26 @@ impl Reader {
             let (mut over_charge, mut unreadable) = (0, Vec::new());
             if expanded.contains(&app.name) {
                 let now = Instant::now();
-                let empty = processes::Sample::new();
+                let empty = ProcessSample::new();
                 let (then, before) = match self.drills.get(&app.name) {
                     Some((then, before)) => (*then, before),
                     None => (now, &empty),
                 };
-                let sample =
-                    processes::read_sample(root, Path::new(PROC_ROOT), &app.cgroups, before);
-                let drill = processes::drill_down(app.ram, before, &sample, now - then);
+                let sample = self.host.processes(&app.groups, before);
+                let drill = accounting::drill_down(app.ram, before, &sample, now - then);
                 let several = drill.groups.len() > 1;
                 for group in &drill.groups {
                     if several {
                         parts.push(Part {
                             group: true,
-                            name: leaf_name(&group.path),
+                            name: group.group.name().into(),
                             detail: String::new(),
                             about: String::new(),
                             ram: Some(group.ram),
                             swap: Some(group.swap),
                             cpu: group.cpu_cores as f32,
-                            disk_per_s: disk(&rate(&group.path)),
-                            net_per_s: traffic.as_ref().map(|t| t.group(net_id(&group.path))),
+                            disk_per_s: disk(&rate(&group.group)),
+                            net_per_s: traffic.as_ref().map(|t| t.group(net_id(&group.group))),
                         });
                     }
                     parts.extend(group.processes.iter().map(|p| {
@@ -389,7 +314,7 @@ impl Reader {
                             disk_per_s: None,
                             net_per_s: traffic
                                 .as_ref()
-                                .map(|t| t.process(net_id(&group.path), p.pid)),
+                                .map(|t| t.process(net_id(&group.group), p.pid)),
                         }
                     }));
                 }
@@ -414,23 +339,23 @@ impl Reader {
             apps.push(App {
                 key: app.name.clone(),
                 name: named.name,
-                detail: match (app.cgroups.len(), named.agents) {
+                detail: match (app.groups.len(), named.agents) {
                     (0 | 1, _) => String::new(),
                     (n, true) => format!("{n} agents"),
                     (n, false) => format!("{n} groups"),
                 },
                 icon: named.icon,
-                groups: app.cgroups.iter().map(|g| leaf_name(g)).collect(),
-                cgroups: app.cgroups.clone(),
+                groups: app.groups.iter().map(|g| g.name().into()).collect(),
+                group_keys: app.groups.clone(),
                 pids: pids.concat(),
                 ram: app.ram,
                 zswap: None,
                 swap: app.swap,
                 file_cache: app.file_cache,
-                cpu: app.cgroups.iter().map(|g| rate(g).cpu_cores as f32).sum(),
-                disk_per_s: sum_known(app.cgroups.iter().map(|g| disk(&rate(g)))),
+                cpu: app.groups.iter().map(|g| rate(g).cpu_cores as f32).sum(),
+                disk_per_s: sum_known(app.groups.iter().map(|g| disk(&rate(g)))),
                 net_per_s: traffic.as_ref().map(|t| {
-                    app.cgroups
+                    app.groups
                         .iter()
                         .map(|g| t.group(net_id(g)))
                         .fold((0, 0), add)
@@ -451,7 +376,7 @@ impl Reader {
         Ok(Snapshot {
             taken: now,
             ram_total: mem.total,
-            swap_total: swap().0,
+            swap_total: self.host.swap().0,
             zswap_pool: mem.zswap_pool,
             file_cache: mem.apps.iter().map(|a| a.file_cache).sum::<u64>() + mem.system_caches,
             kernel_caches: mem.kernel_caches,
@@ -473,8 +398,8 @@ impl Reader {
             nvidia_unavailable: unavailable,
             disk_per_s,
             net: traffic.as_ref().map(|t| t.version.clone()),
-            pressure: pressure(),
-            zswap: memory::zswap(Path::new(PROC_ROOT), Path::new("/sys")),
+            pressure: self.pressure(),
+            zswap: self.host.zswap(),
             unsplit: None,
         })
     }
@@ -482,15 +407,16 @@ impl Reader {
     /// A system that can't split memory by app: totals from /proc/meminfo, and the root group's
     /// CPU and disk counters, which cover the whole system.
     fn read_unsplit(&mut self, interval: Duration) -> io::Result<Snapshot> {
-        let totals = memory::totals(Path::new(PROC_ROOT))?;
-        let (taken, _, cpu_used, disk_per_s) = self.rates(&[PathBuf::new()]);
+        let totals = self.host.totals()?;
+        // The empty key: the whole system's counters.
+        let (taken, _, cpu_used, disk_per_s) = self.rates(&[GroupKey::default()]);
         let GpuReading {
             gpu,
             asleep,
             unavailable,
         } = self.read_gpu(interval);
-        let igpu = self.igpu.as_mut().map(IgpuReader::read);
-        let (swap_total, swap_free) = swap();
+        let igpu = self.host.igpu();
+        let (swap_total, swap_free) = self.host.swap();
         Ok(Snapshot {
             taken,
             ram_total: totals.total,
@@ -518,8 +444,8 @@ impl Reader {
             nvidia_unavailable: unavailable,
             disk_per_s,
             net: None,
-            pressure: pressure(),
-            zswap: memory::zswap(Path::new(PROC_ROOT), Path::new("/sys")),
+            pressure: self.pressure(),
+            zswap: self.host.zswap(),
             unsplit: Some(Unsplit {
                 swap_used: swap_total.saturating_sub(swap_free),
             }),
@@ -529,10 +455,10 @@ impl Reader {
 
 impl Reader {
     /// The closed-apps entry, its groups named like apps and merged by name.
-    fn closed(&mut self, entry: &memory::AppMemory) -> Closed {
+    fn closed(&mut self, entry: &AppMemory) -> Closed {
         let mut exited: Vec<Exited> = Vec::new();
         for e in &entry.exited {
-            let name = self.naming.name(&e.group, None).name.clone();
+            let name = self.host.identify(&e.group, None).name;
             match exited.iter_mut().find(|x| x.name == name) {
                 Some(x) => {
                     x.ram += e.ram;
@@ -569,23 +495,6 @@ fn igpu_total(r: IgpuReading, dedicated: u64) -> Igpu {
     }
 }
 
-fn leaf_name(group: &Path) -> String {
-    group
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into()
-}
-
-/// The group's processes; none once it has gone.
-fn pids(group: &Path) -> Vec<u32> {
-    std::fs::read_to_string(group.join("cgroup.procs"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| line.parse().ok())
-        .collect()
-}
-
 /// The arguments joined by spaces, each one in the folder `home` starting with `~` instead.
 fn home_as_tilde(args: &[String], home: &str) -> String {
     let args: Vec<_> = args
@@ -600,62 +509,27 @@ fn home_as_tilde(args: &[String], home: &str) -> String {
     args.join(" ")
 }
 
-/// The name of user `uid`, or the number when it has none.
-fn user_name(uid: u32) -> String {
-    let mut buf = vec![0 as libc::c_char; 1024];
-    // SAFETY: zeroed is a valid `passwd`; `getpwuid_r` writes only to it, `buf` (of the length
-    // given) and `found`, and the name it points to lives in `buf`.
-    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found = std::ptr::null_mut();
-    let ok = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
-    if ok != 0 || found.is_null() {
-        return uid.to_string();
-    }
-    unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// Full name of a group's first process, for naming emulators and `systemd-run` units.
-fn main_process(pid: u32) -> Option<String> {
-    let dir = Path::new(PROC_ROOT).join(pid.to_string());
-    let comm = std::fs::read_to_string(dir.join("comm")).ok()?;
-    Some(processes::full_name(&dir, comm.trim_end_matches('\n')))
-}
-
 /// Memory pressure, `some avg10`. Debug builds take `SEBWATCH_PRESSURE` instead when it is set,
 /// so `scripts/a11y` can show the high-pressure chip.
-fn pressure() -> Option<f64> {
-    #[cfg(debug_assertions)]
-    if let Some(p) = std::env::var("SEBWATCH_PRESSURE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-    {
-        return Some(p);
+impl Reader {
+    fn pressure(&mut self) -> Option<f64> {
+        #[cfg(debug_assertions)]
+        if let Some(p) = std::env::var("SEBWATCH_PRESSURE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return Some(p);
+        }
+        self.host.pressure()
     }
-    memory::pressure(Path::new(PROC_ROOT))
-}
-
-/// `SwapTotal` and `SwapFree` from /proc/meminfo; 0 without swap.
-fn swap() -> (u64, u64) {
-    let meminfo = std::fs::read_to_string(Path::new(PROC_ROOT).join("meminfo")).unwrap_or_default();
-    let get = |key: &str| {
-        meminfo
-            .lines()
-            .find_map(|l| l.strip_prefix(key))
-            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-            .map_or(0, |kb| kb * 1024)
-    };
-    (get("SwapTotal:"), get("SwapFree:"))
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
     use std::time::Duration;
 
-    use sebwatch_core::nvidia::{AppUsage, Gpu, Nvidia};
+    use sebwatch_core::model::{Nvidia, NvidiaGpu, NvidiaUsage};
 
     use super::{NetRates, home_as_tilde, nvml_due, sum_known};
     use sebwatch_core::net::Counters;
@@ -691,13 +565,13 @@ mod tests {
     #[test]
     fn an_idle_gpu_is_read_every_10_s_and_a_used_or_asleep_one_every_refresh() {
         let gpu = |percent, vram_bytes| {
-            Nvidia::Awake(Gpu {
+            Nvidia::Awake(NvidiaGpu {
                 vram_used_bytes: 0,
                 vram_total_bytes: 8 << 30,
                 utilization_percent: Some(percent),
                 apps: BTreeMap::from([(
-                    PathBuf::from("app.slice/a.scope"),
-                    AppUsage {
+                    "app.slice/a.scope".into(),
+                    NvidiaUsage {
                         vram_bytes,
                         sm_percent: 0.0,
                     },

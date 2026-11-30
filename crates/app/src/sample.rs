@@ -30,7 +30,7 @@ fn app(
         detail: detail.into(),
         icon: icon.into(),
         groups: Vec::new(),
-        cgroups: vec![unit(&format!("app-{}.scope", name.replace(' ', "-")))],
+        group_keys: vec![unit(&format!("app-{}.scope", name.replace(' ', "-")))],
         pids: Vec::new(),
         ram,
         zswap: None,
@@ -53,7 +53,7 @@ fn app(
 }
 
 /// A unit of this user's systemd, as End and Kill find it.
-fn unit(leaf: &str) -> std::path::PathBuf {
+fn unit(leaf: &str) -> sebwatch_core::model::GroupKey {
     let uid = crate::ending::System::new().uid;
     format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{leaf}").into()
 }
@@ -138,7 +138,7 @@ pub fn snapshot() -> Snapshot {
             unattributed_ram: b(1.2, G),
             unattributed_swap: b(296.0, M),
             groups: vec!["emulator-guide35.service".into()],
-            cgroups: vec![unit("emulator-guide35.service")],
+            group_keys: vec![unit("emulator-guide35.service")],
             pids: vec![4130176, 4130195, 4130291, 4130302],
             unreadable: vec![Unreadable {
                 name: "adb".into(),
@@ -149,7 +149,7 @@ pub fn snapshot() -> Snapshot {
                 "Android emulator",
                 "· guide35",
                 // As core names it: no desktop file, so the service icon.
-                sebwatch_core::naming::SERVICE_ICON,
+                sebwatch_core::model::SERVICE_ICON,
                 b(2.7, G),
                 b(2.9, G),
                 b(26.0, M),
@@ -263,7 +263,7 @@ pub fn snapshot() -> Snapshot {
         ),
         App {
             gpu_percent: Some(1.0),
-            // KWin's own GPU clients can't be read (`drm.rs`).
+            // KWin's own GPU clients can't be read (`linux/drm.rs`).
             igpu_unreadable: true,
             vram: Some(b(11.0, M)),
             ..app(
@@ -394,7 +394,7 @@ pub fn snapshot() -> Snapshot {
         disk_per_s: Some(b(9.0, M)),
         net: Some("0.3.0".into()),
         pressure: Some(0.0),
-        zswap: Some(sebwatch_core::memory::Zswap {
+        zswap: Some(sebwatch_core::model::Zswap {
             stored: b(6.1, G),
             pool: b(1.9, G),
         }),

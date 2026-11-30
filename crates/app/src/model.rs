@@ -2,7 +2,6 @@
 //! Filled from `live.rs` (sebwatch-core) in the app and from `sample.rs` in tests and screenshots.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -12,7 +11,11 @@ use crate::ending::Endable;
 use crate::history::{History, Measure};
 use crate::icons::Icons;
 use crate::{Bar, Row, RowKind, Segment, SegmentKind, SegmentPart, SwapInfo, TableKey, Tile};
-use sebwatch_core::memory::Zswap;
+use sebwatch_core::host::{Host, Native};
+use sebwatch_core::model::{GroupKey, Labels, Zswap};
+
+/// The names of the rows whose sources differ by platform.
+const LABELS: Labels = <Native as Host>::LABELS;
 
 /// Apps each bar names; the rest are its "Other apps".
 const NAMED: usize = 5;
@@ -47,7 +50,7 @@ pub struct Snapshot {
     pub cpu_used: Option<f32>,
     pub cpu_cores: u32,
     pub nvidia_percent: Option<f32>,
-    /// The Intel or AMD GPU, when there is one (`drm.rs`).
+    /// The Intel or AMD GPU, when there is one (`linux/drm.rs`).
     pub igpu: Option<Igpu>,
     /// Used and total VRAM of the NVIDIA GPU, if it is awake.
     pub vram: Option<(u64, u64)>,
@@ -73,7 +76,7 @@ pub struct Snapshot {
 pub struct Igpu {
     /// "Intel" or "AMD": the table's column and the GPU tile name it so.
     pub vendor: String,
-    /// The whole GPU's busy % (`drm::Usage::busy_percent`).
+    /// The whole GPU's busy % (`IgpuUsage::busy_percent`).
     pub percent: f32,
     /// `percent` covers every process, the unreadable ones too.
     pub whole_device: bool,
@@ -97,8 +100,8 @@ pub struct App {
     /// Its cgroups' names, e.g. "app-steam@autostart.service", and their processes: what a search
     /// finds it by besides its name.
     pub groups: Vec<String>,
-    /// The same groups as cgroups relative to the cgroup root, for End and Kill.
-    pub cgroups: Vec<PathBuf>,
+    /// The same groups' keys, for End and Kill.
+    pub group_keys: Vec<GroupKey>,
     pub pids: Vec<u32>,
     /// RAM in use, including its compressed share in zswap.
     pub ram: u64,
@@ -413,7 +416,7 @@ pub struct Shown {
 const MORE: &str = "\u{0}more";
 /// The key of the closed apps' row.
 const CLOSED: &str = "\u{0}closed";
-use sebwatch_core::memory::CLOSED_APPS;
+const CLOSED_APPS: &str = LABELS.closed_apps;
 
 /// "1 app", "3 apps".
 fn apps(n: usize) -> String {
@@ -897,7 +900,7 @@ impl View {
             parent,
             true,
             &name,
-            Endable::Groups(app.cgroups.clone()),
+            Endable::Groups(app.group_keys.clone()),
         );
         rows.push(Row {
             kind: RowKind::App,
@@ -959,11 +962,7 @@ impl View {
                 _ => app.key.clone(),
             };
             let endable = if part.group {
-                match app
-                    .cgroups
-                    .iter()
-                    .find(|g| g.file_name().is_some_and(|l| *l == *part.name))
-                {
+                match app.group_keys.iter().find(|g| g.name() == part.name) {
                     Some(group) => Endable::Groups(vec![group.clone()]),
                     None => Endable::Nothing("Nothing to end: no process runs in it.".into()),
                 }
@@ -1364,7 +1363,7 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     segments.extend([
         segment(
             SegmentKind::Zswap,
-            "Zswap pool",
+            LABELS.compressed,
             s.zswap_pool,
             total,
             &["compressed memory no app is charged for".into()],
@@ -1380,7 +1379,7 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         } else {
             segment(
                 SegmentKind::Kernel,
-                "Kernel, drivers and unattributed",
+                LABELS.kernel,
                 s.kernel,
                 total,
                 &["includes memory no app could be charged for".into()],
@@ -1388,7 +1387,7 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         },
         segment(
             SegmentKind::Cache,
-            "File cache",
+            LABELS.file_cache,
             s.file_cache,
             total,
             &cache_notes,
@@ -1436,7 +1435,7 @@ fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     ));
     stack(&mut segments);
     bar(
-        "Swap",
+        LABELS.swap,
         format!("{} used of {}", bytes(used), bytes(total)),
         segments,
         "",
@@ -2407,7 +2406,7 @@ mod tests {
         let app = view.render().selected.unwrap();
         assert_eq!(app.name, "Android emulator · guide35");
         assert!(
-            matches!(&app.endable, Endable::Groups(g) if g[0].ends_with("emulator-guide35.service"))
+            matches!(&app.endable, Endable::Groups(g) if g[0].name() == "emulator-guide35.service")
         );
         view.expand(1);
         view.render();

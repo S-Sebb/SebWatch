@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
+use sebwatch_core::host::{Host, Native};
 use slint::{ComponentHandle, Model, ModelRc, RenderingState, VecModel, Weak};
 
 slint::include_modules!();
@@ -568,7 +569,7 @@ fn read_loop(
                     present(&window, snapshot);
                     // The drives' space, and "scanned N min ago", while the Disk page shows.
                     if window.get_page() == 2 {
-                        DISK.with_borrow_mut(|d| d.set_drives(sebwatch_core::disk::mounts()));
+                        DISK.with_borrow_mut(|d| d.set_drives(Native::mounts()));
                         show_disk(&window);
                     }
                     // A frame even when nothing changed, so the next reading isn't skipped.
@@ -704,7 +705,7 @@ fn main() -> Result<(), slint::PlatformError> {
         },
     );
 
-    let drives = sebwatch_core::disk::mounts();
+    let drives = Native::mounts();
     DISK.with_borrow_mut(|d| {
         for drive in &drives {
             if let Some(scan) = disk::Scan::load(drive) {
