@@ -49,7 +49,6 @@ impl Icons {
 }
 
 /// The image at `path`, a bitmap larger than `px` square shrunk to fit it.
-#[cfg_attr(windows, expect(dead_code, reason = "Windows' icons come with #115"))]
 pub fn load(path: &Path, px: u32) -> Option<Image> {
     let image = Image::load_from_path(path).ok()?;
     if path.extension().is_some_and(|e| e == "svg") {

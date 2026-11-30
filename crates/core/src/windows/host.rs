@@ -1,0 +1,246 @@
+//! The Windows [`Host`]: it keeps the last process table and its grouping, and what doesn't change
+//! while a process runs (its image path and package) by PID and start.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+
+use crate::disk::{Folder, Mount, Progress, Space};
+use crate::host::Host;
+use crate::model::{
+    AppName, CLOSED_APPS, Capabilities, CpuIoSample, GroupKey, Igpu, Labels, MemorySnapshot,
+    Nvidia, ProcessRow, ProcessSample, SERVICE_ICON, Totals, Zswap,
+};
+use crate::net;
+
+use super::apps::{self, Extra, Service};
+use super::naming;
+use super::ntprocess::{self, NtProcess};
+
+pub struct Windows {
+    /// Drive letters and their devices, for image paths.
+    devices: Vec<(String, String)>,
+    /// By PID and start.
+    known: HashMap<(u32, u64), Known>,
+    services: HashMap<u32, Vec<Service>>,
+    table: Vec<NtProcess>,
+    groups: HashMap<u32, GroupKey>,
+    names: HashMap<GroupKey, AppName>,
+}
+
+/// What doesn't change while a process runs.
+struct Known {
+    path: Option<String>,
+    /// Its Store package as (family, full name).
+    package: Option<(String, String)>,
+}
+
+impl Windows {
+    /// Reads the process table again and groups it into apps.
+    pub fn refresh(&mut self) -> io::Result<()> {
+        self.table = ntprocess::read()?;
+        self.services = apps::services();
+        let live: std::collections::HashSet<_> =
+            self.table.iter().map(|p| (p.pid, p.create_time)).collect();
+        self.known.retain(|k, _| live.contains(k));
+        let mut extra = HashMap::new();
+        for p in &self.table {
+            let known = self
+                .known
+                .entry((p.pid, p.create_time))
+                .or_insert_with(|| Known {
+                    path: ntprocess::nt_image_path(p.pid)
+                        .map(|nt| ntprocess::dos_path(&nt, &self.devices)),
+                    package: naming::package_of(p.pid),
+                });
+            extra.insert(
+                p.pid,
+                Extra {
+                    services: self
+                        .services
+                        .get(&p.pid)
+                        .map(|s| s.iter().map(|s| s.name.clone()).collect())
+                        .unwrap_or_default(),
+                    package: known.package.as_ref().map(|(family, _)| family.clone()),
+                    path: known.path.clone(),
+                },
+            );
+        }
+        self.groups = apps::group(&self.table, &extra);
+        Ok(())
+    }
+
+    /// The last table read.
+    pub fn table(&self) -> &[NtProcess] {
+        &self.table
+    }
+
+    /// The group of each process in [`Windows::table`] but the kernel's, by PID.
+    pub fn groups(&self) -> &HashMap<u32, GroupKey> {
+        &self.groups
+    }
+
+    /// The group's processes, oldest first: the first is the one that started the app.
+    fn members(&self, group: &GroupKey) -> Vec<&NtProcess> {
+        let mut members: Vec<_> = self
+            .table
+            .iter()
+            .filter(|p| self.groups.get(&p.pid) == Some(group))
+            .collect();
+        members.sort_by_key(|p| p.create_time);
+        members
+    }
+
+    fn name(&self, group: &GroupKey) -> AppName {
+        let key = group.as_os_str().to_string_lossy();
+        let members = self.members(group);
+        let known = |p: &&NtProcess| self.known.get(&(p.pid, p.create_time));
+        let app = |name: String, icon: String, detail| AppName {
+            name,
+            icon,
+            agents: false,
+            detail,
+        };
+        if let Some(service) = key.strip_prefix("svc:") {
+            // The process that runs it, and every service there.
+            let running = members
+                .iter()
+                .find_map(|p| self.services.get(&p.pid).filter(|s| s.iter().any(|s| s.name == service)));
+            let name = running
+                .and_then(|s| s.iter().find(|s| s.name == service))
+                .map_or(service.to_string(), |s| s.display_name.clone());
+            let detail = running.and_then(|s| naming::more_services(s.len()));
+            return app(name, SERVICE_ICON.into(), detail);
+        }
+        if let Some(family) = key.strip_prefix("pkg:") {
+            let full = members
+                .iter()
+                .find_map(|p| known(p)?.package.as_ref().map(|(_, full)| full.clone()));
+            let (name, logo) = full.map_or((None, None), |f| naming::package_name(&f));
+            let identity = family.split('_').next().unwrap_or(family);
+            return app(
+                name.unwrap_or_else(|| identity.into()),
+                logo.map_or(SERVICE_ICON.into(), |l| l.to_string_lossy().into_owned()),
+                None,
+            );
+        }
+        // A program: its path as the system spells it, from the process that started it.
+        let path = members
+            .first()
+            .and_then(|p| known(p)?.path.clone())
+            .unwrap_or_else(|| key.trim_start_matches("exe:").to_string());
+        let icon = if path.contains('\\') { path.clone() } else { SERVICE_ICON.into() };
+        app(naming::exe_name(&path), icon, None)
+    }
+}
+
+fn unsupported() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "not read on Windows yet")
+}
+
+impl Host for Windows {
+    const LABELS: Labels = Labels {
+        swap: "Page file",
+        compressed: "Compressed memory",
+        file_cache: "File cache",
+        kernel: "Kernel, drivers and unattributed",
+        closed_apps: CLOSED_APPS,
+    };
+
+    fn new() -> Self {
+        Self {
+            devices: ntprocess::devices(),
+            known: HashMap::new(),
+            services: HashMap::new(),
+            table: Vec::new(),
+            groups: HashMap::new(),
+            names: HashMap::new(),
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            splits_by_app: false,
+        }
+    }
+
+    fn memory(&mut self) -> io::Result<MemorySnapshot> {
+        Err(unsupported())
+    }
+
+    fn totals(&mut self) -> io::Result<Totals> {
+        Err(unsupported())
+    }
+
+    fn swap(&mut self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    fn zswap(&mut self) -> Option<Zswap> {
+        None
+    }
+
+    fn pressure(&mut self) -> Option<f64> {
+        None
+    }
+
+    fn cpu_io<'a>(&mut self, _groups: impl IntoIterator<Item = &'a GroupKey>) -> CpuIoSample {
+        CpuIoSample::new()
+    }
+
+    fn pids(&self, group: &GroupKey) -> Vec<u32> {
+        self.members(group).iter().map(|p| p.pid).collect()
+    }
+
+    fn main_process(&self, pid: u32) -> Option<String> {
+        Some(self.table.iter().find(|p| p.pid == pid)?.name.clone())
+    }
+
+    /// From the group alone: its key names the service, package or program.
+    fn identify(&mut self, group: &GroupKey, _main_process: Option<&str>) -> AppName {
+        if let Some(name) = self.names.get(group) {
+            return name.clone();
+        }
+        let name = self.name(group);
+        self.names.insert(group.clone(), name.clone());
+        name
+    }
+
+    fn processes(&mut self, _groups: &[GroupKey], _prev: &ProcessSample) -> ProcessSample {
+        ProcessSample::new()
+    }
+
+    fn started_at(&self, _process: &ProcessRow) -> Option<u64> {
+        None
+    }
+
+    fn owner(&mut self, _process: &ProcessRow) -> Option<String> {
+        None
+    }
+
+    fn nvidia(&mut self, _window: Duration) -> Option<Nvidia> {
+        None
+    }
+
+    fn igpu(&mut self) -> Option<Igpu> {
+        None
+    }
+
+    fn net(&mut self) -> io::Result<net::Counters> {
+        Err(unsupported())
+    }
+
+    fn net_id(&self, _group: &GroupKey) -> Option<u64> {
+        None
+    }
+
+    fn mounts() -> Vec<Mount> {
+        Vec::new()
+    }
+
+    fn scan(_root: &Path, _progress: &Progress) -> Option<(Folder, Space)> {
+        None
+    }
+}

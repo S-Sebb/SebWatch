@@ -12,5 +12,6 @@ pub mod net;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-#[cfg(windows)]
+/// Built everywhere for its tests; its readers only on Windows.
+#[cfg(any(windows, test))]
 pub mod windows;
