@@ -294,7 +294,7 @@ component FocusTip inherits AboutTip {
 // What a hover tooltip shows (#134): a swatch and a bold title, a line, muted notes, a table
 // of parts and muted lines after it; or one text wrapped at `width`. Where the pointer rested
 // and the area it rested on, in the window's coordinates.
-struct HoverContent {
+export struct HoverContent {
     shown: bool,
     x: length,
     y: length,
@@ -315,7 +315,7 @@ struct HoverContent {
 }
 
 // The hover tooltip shown and the area that opened it, drawn over the window by MainWindow.
-global Hover {
+export global Hover {
     in-out property <HoverContent> tip;
     in-out property <int> owner;
     in-out property <int> serial;

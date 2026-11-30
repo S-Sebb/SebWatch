@@ -720,6 +720,12 @@ impl View {
         &self.shown_at
     }
 
+    /// A fixed time for the screenshots, which show it and must not change from run to run.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn set_shown_at(&mut self, at: &str) {
+        self.shown_at = at.into();
+    }
+
     /// A reading failed: the last one stays, with a warning saying so.
     pub fn failed(&mut self, error: String) -> Shown {
         self.failures += 1;
