@@ -1327,6 +1327,62 @@ fn one_click_acts() {
     );
 }
 
+/// #147: parts that claim more than their bar's total, read moments apart, still fit inside its
+/// card: each section, down to the last, in every theme.
+#[test]
+fn bars_stay_inside_their_cards() {
+    let (shot, ui) = sample_window();
+    let mut s = crate::sample::snapshot();
+    s.free = s.ram_total;
+    let (swap, _) = s.swap.unwrap();
+    s.apps[0].swap = 2 * swap;
+    let (_, vram) = s.vram.unwrap();
+    s.apps[0].vram = Some(2 * vram);
+    crate::present(&ui, s);
+    // The RAM page's bars, then the GPU page's.
+    for (choice, page) in [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::Sebchat]
+        .into_iter()
+        .flat_map(|c| [(c, 0), (c, 1)])
+    {
+        ui.global::<Theme>().set_choice(choice);
+        ui.set_page(page);
+        shot.render();
+        let bars = i_slint_backend_testing::ElementQuery::from_root(&ui)
+            .match_accessible_role(AccessibleRole::List)
+            .find_all();
+        let mut checked = 0;
+        for bar in bars {
+            let label = bar.accessible_label().unwrap_or_default();
+            let swap = format!("{},", crate::model::LABELS.swap);
+            if !(label.starts_with("Memory,")
+                || label.starts_with(&swap)
+                || label.contains(" GPU,"))
+            {
+                continue;
+            }
+            let right = bar.absolute_position().x + bar.size().width;
+            for section in bar
+                .query_descendants()
+                .match_accessible_role(AccessibleRole::ListItem)
+                .find_all()
+            {
+                let end = section.absolute_position().x + section.size().width;
+                assert!(
+                    end <= right + 0.5,
+                    "{choice:?}, {label}: {:?} ends {} px past the bar",
+                    section.accessible_label(),
+                    end - right
+                );
+            }
+            checked += 1;
+        }
+        assert!(
+            checked >= 2,
+            "{choice:?}, page {page}: {checked} bars checked"
+        );
+    }
+}
+
 /// #132: in a window of the same size, SebChat's tiles, bars and table sit where Breeze Light's
 /// do: its 3 px outline and its own title bar take their room from the margins, not from the
 /// contents. Across, exactly; down, within 1 px, and only with the desktop's Noto Sans, which

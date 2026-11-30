@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use super::cgroup;
 use super::key;
 use super::naming::clean_name;
+use crate::accounting::fit_to_total;
 use crate::model::{AppMemory, CLOSED_APPS, Exited, GroupKey, MemorySnapshot, Totals, Zswap};
 
 /// Reads the accounting from a cgroup v2 root and a procfs root ([`super::CGROUP_ROOT`] and
@@ -154,16 +155,31 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
     }
     apps.sort_by(|a, b| b.ram.cmp(&a.ram).then_with(|| a.name.cmp(&b.name)));
 
-    let charged: u64 = apps.iter().map(|a| a.ram + a.file_cache).sum();
     // Saturating: the remainders can't be negative in the kernel's books, but the pool size
     // and the per-cgroup charges are counted separately and can disagree by a few pages.
     let zswap_pool = zswap.saturating_sub(app_zswap);
-    let unattributed = total.saturating_sub(free + charged + zswap_pool);
+    // MemFree and the charges are read moments apart and can claim more than MemTotal. What
+    // comes off File cache comes off the apps with the most first; the closed-apps entry keeps
+    // its own, which its groups sum to.
+    let running = |a: &&mut AppMemory| a.name != CLOSED_APPS;
+    let app_cache: u64 = apps.iter_mut().filter(running).map(|a| a.file_cache).sum();
+    let in_use: u64 = apps.iter().map(|a| a.ram + a.file_cache).sum::<u64>() - app_cache;
+    let (free, cache, unattributed) = fit_to_total(total, free, app_cache, in_use + zswap_pool);
+    let mut cut = app_cache - cache;
+    let mut by_cache: Vec<&mut AppMemory> = apps.iter_mut().filter(running).collect();
+    by_cache.sort_by_key(|a| std::cmp::Reverse(a.file_cache));
+    for app in by_cache {
+        let off = cut.min(app.file_cache);
+        app.file_cache -= off;
+        cut -= off;
+    }
     // The kernel frees these on its own too, wherever they are charged.
     let system_caches = slab_reclaimable
         .saturating_sub(kernel_caches)
         .min(unattributed);
     let kernel_and_drivers = unattributed - system_caches;
+    // After a cut, which of the apps' cache survived is unknown: no kernel caches to name.
+    let kernel_caches = if cache < app_cache { 0 } else { kernel_caches };
 
     Ok(MemorySnapshot {
         total,
