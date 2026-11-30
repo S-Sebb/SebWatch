@@ -976,6 +976,20 @@ export global Updates {
     callback notes-opened();
 }
 
+// The network helper (#70), for the menu's Network section.
+export global NetHelper {
+    // The version of the helper answering, empty when none does.
+    in property <string> running;
+    // The app's version when a helper to install sits beside it, else empty.
+    in property <string> bundled;
+    // The helper answering is older than the one beside the app.
+    in property <bool> outdated;
+    in property <bool> enabling;
+    // Why enabling failed, in one sentence; empty for none.
+    in property <string> error;
+    callback enable();
+}
+
 enum VersionAction { update, notes, check, auto }
 
 // The settings menu: the theme, then the version. Enter, Space or Down opens it; in it, the
@@ -1090,16 +1104,39 @@ component MenuButton {
         { action: VersionAction.notes, label: "Patch notes", enabled: true, strong: false },
         { action: VersionAction.check, label: "Check for updates", enabled: self.can-check, strong: false },
     ];
+    // The Network section (#70): when a helper answers or one sits beside the app to install.
+    property <bool> net-shown: NetHelper.running != "" || NetHelper.bundled != "";
+    // Its one button, empty for none. It is the menu's last item, so it never takes another
+    // button's place when it comes or goes.
+    property <string> net-label: NetHelper.bundled == "" ? "" : NetHelper.error != "" ? "Try again" : NetHelper.running == "" ? "Enable…" : NetHelper.outdated ? "Update to " + NetHelper.bundled : "";
+    // Where the switch and the Network button are among the menu's items.
+    property <int> auto-index: self.choices.length + self.actions.length;
+    property <int> count: self.auto-index + 1 + (self.net-label != "" ? 1 : 0);
+    changed net-label => {
+        if root.net-label == "" && root.current > root.auto-index {
+            root.current = root.auto-index;
+        }
+    }
     callback chosen(ThemeChoice);
-    // The item the keyboard is on: a theme, then a version item.
+    // The item the keyboard is on: a theme, then a version item, then the Network button.
     property <int> current;
+    // The keyboard is on the Network button (kept when the Version section's items change).
+    property <bool> on-net;
     // The version item the keyboard is on, by what it does: when a check finds an update, the
     // keyboard stays on Check for updates instead of landing on Update.
     property <VersionAction> focus-action;
     changed actions => {
         if root.current >= root.choices.length {
-            root.current = root.choices.length + root.index-of(root.focus-action);
+            root.current = root.on-net ? root.auto-index + 1 : root.choices.length + root.index-of(root.focus-action);
         }
+    }
+
+    // Greyed items are skipped: Version's while checking or updating, Network's while enabling.
+    pure function enabled-at(i: int) -> bool {
+        if i >= root.choices.length && i < root.auto-index {
+            return root.actions[i - root.choices.length].enabled;
+        }
+        i != root.auto-index + 1 || !NetHelper.enabling
     }
 
     // Where `action` is in the Version section, the switch last; the first item if it's gone.
@@ -1118,7 +1155,8 @@ component MenuButton {
 
     function remember() {
         let i = root.current - root.choices.length;
-        if i >= 0 {
+        root.on-net = root.current > root.auto-index;
+        if i >= 0 && !root.on-net {
             root.focus-action = i >= root.actions.length ? VersionAction.auto : root.actions[i].action;
         }
     }
@@ -1128,7 +1166,7 @@ component MenuButton {
     height: 100%;
     accessible-role: button;
     accessible-label: "Menu";
-    accessible-description: "Theme and version" + (self.has-update ? ", update to " + Updates.latest + " available" : "");
+    accessible-description: (self.net-shown ? "Theme, version and network helper" : "Theme and version") + (self.has-update ? ", update to " + Updates.latest + " available" : "");
     accessible-action-default => {
         root.open(false);
     }
@@ -1218,34 +1256,39 @@ component MenuButton {
     }
 
     menu := PopupWindow {
-        x: root.width - 230px;
+        x: root.width - 244px;
         // 2 px below the button, past its frame and shadow in SebChat (3 px each).
         y: root.height + (Theme.picnic ? 8px : 2px);
-        width: 230px;
+        // Wide enough for "Network helper 0.2.1  Out of date".
+        width: 244px;
         // Checking and updating keep it open, to show how they went.
         close-policy: close-on-click-outside;
         box := Rectangle {
             // Up and Down across both sections, skipping greyed items; Home, End, Enter, Space and
             // Escape.
             function key(event: KeyEvent) -> EventResult {
-                let count = root.choices.length + root.actions.length + 1;
+                let count = root.count;
                 if event.text == Key.UpArrow || event.text == Key.DownArrow {
                     let step = event.text == Key.UpArrow ? -1 : 1;
                     let one = root.current + step;
-                    let next = one >= root.choices.length && one < count - 1 && !root.actions[one - root.choices.length].enabled ? one + step : one;
-                    if next >= 0 && next < count {
+                    let next = root.enabled-at(one) ? one : one + step;
+                    if next >= 0 && next < count && root.enabled-at(next) {
                         root.current = next;
                     }
                 } else if event.text == Key.Home {
                     root.current = 0;
                 } else if event.text == Key.End {
-                    root.current = count - 1;
+                    root.current = root.enabled-at(count - 1) ? count - 1 : count - 2;
                 } else if event.text == Key.Return || event.text == " " {
                     root.keyboard = true;
                     if root.current < root.choices.length {
                         root.choose(root.choices[root.current].choice);
-                    } else if root.current == count - 1 {
+                    } else if root.current == root.auto-index {
                         root.act(VersionAction.auto);
+                    } else if root.current > root.auto-index {
+                        if !NetHelper.enabling {
+                            NetHelper.enable();
+                        }
                     } else if root.actions[root.current - root.choices.length].enabled {
                         root.act(root.actions[root.current - root.choices.length].action);
                     }
@@ -1261,8 +1304,10 @@ component MenuButton {
                 // The screen reader's focus follows into the section it moved to.
                 if root.current < root.choices.length {
                     themes.focus();
-                } else {
+                } else if root.current <= root.auto-index {
                     version.focus();
+                } else {
+                    network.focus();
                 }
                 accept
             }
@@ -1464,7 +1509,7 @@ component MenuButton {
                                     background: Updates.auto-check || !Theme.dark ? #ffffff : Theme.muted;
                                 }
                             }
-                            if root.current == root.choices.length + root.actions.length && root.keyboard: FocusRing {
+                            if root.current == root.auto-index && root.keyboard: FocusRing {
                                 width: 100%;
                                 height: 100%;
                             }
@@ -1472,6 +1517,83 @@ component MenuButton {
                                 clicked => {
                                     root.keyboard = false;
                                     root.act(VersionAction.auto);
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.net-shown: Rectangle {
+                    height: 9px;
+                    Rectangle {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        height: Theme.picnic ? 2px : 1px;
+                        background: Theme.line;
+                    }
+                }
+                if root.net-shown: HorizontalLayout {
+                    padding-left: 10px;
+                    height: 24px;
+                    Muted {
+                        text: "Network";
+                        font-size: Theme.small;
+                        font-weight: Theme.picnic ? 800 : 400;
+                    }
+                }
+                // The helper's version and state, as the Version section's line.
+                if root.net-shown: VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 3px;
+                    padding-bottom: 5px;
+                    spacing: 2px;
+                    accessible-role: text;
+                    accessible-label: helper.text;
+                    accessible-description: net-status.text + (NetHelper.error != "" ? ". " + NetHelper.error : "");
+                    HorizontalLayout {
+                        spacing: 8px;
+                        helper := Label {
+                            text: NetHelper.enabling ? (NetHelper.running == "" ? "Enabling the network helper…" : "Updating the network helper…") : NetHelper.running == "" ? "Network helper" : "Network helper " + NetHelper.running;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        net-status := Label {
+                            text: NetHelper.enabling ? "" : NetHelper.error != "" ? (NetHelper.running == "" ? "Enabling failed" : "Update failed") : NetHelper.running == "" ? "Not installed" : NetHelper.outdated ? "Out of date" : "Running";
+                            horizontal-stretch: 0;
+                            // News in the text colour, as in the Version section.
+                            color: !NetHelper.enabling && (NetHelper.error != "" || NetHelper.outdated) ? Theme.fg : Theme.muted;
+                        }
+                    }
+                    if NetHelper.error != "" && !NetHelper.enabling: Muted {
+                        text: NetHelper.error;
+                        font-size: Theme.small;
+                        wrap: word-wrap;
+                    }
+                }
+                network := FocusScope {
+                    accessible-role: groupbox;
+                    accessible-label: "Network";
+                    accessible-delegate-focus: 0;
+                    accessible-item-count: root.net-label != "" ? 1 : 0;
+                    key-pressed(event) => {
+                        box.key(event)
+                    }
+                    // A layout, so the popup grows to fit the button.
+                    VerticalLayout {
+                        if root.net-label != "": VerticalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 2px;
+                            padding-bottom: 6px;
+                            MenuAction {
+                                text: root.net-label;
+                                enabled: !NetHelper.enabling;
+                                primary: true;
+                                focused: root.current == root.auto-index + 1 && root.keyboard;
+                                accessible-item-index: 0;
+                                clicked => {
+                                    root.keyboard = false;
+                                    NetHelper.enable();
                                 }
                             }
                         }
@@ -2494,12 +2616,6 @@ component Table {
     in-out property <string> search;
     callback sort(int);
     callback searched(string);
-    // The network helper isn't running but can be installed (#70): a chip offers it.
-    in property <bool> net-can-enable;
-    in property <bool> net-enabling;
-    // Why enabling failed, empty for none.
-    in property <string> net-error;
-    callback enable-net();
     // Focus frames only after a key, as in KDE apps.
     property <bool> keyboard;
     // The header the keyboard is on: 0 for the name, then the figures' columns.
@@ -3090,10 +3206,6 @@ export component MainWindow inherits Window {
     in property <bool> sort-ascending;
     in property <string> filtered;
     in-out property <string> search;
-    in property <bool> net-can-enable;
-    in property <bool> net-enabling;
-    in property <string> net-error;
-    callback enable-net();
     callback pick(int);
     callback key(TableKey);
     // A click on a bar's section, by its key: selects or deselects its app's row, or opens the
@@ -3379,12 +3491,6 @@ export component MainWindow inherits Window {
                             }
                             filtered: root.filtered;
                             search <=> root.search;
-                            net-can-enable: root.net-can-enable;
-                            net-enabling: root.net-enabling;
-                            net-error: root.net-error;
-                            enable-net => {
-                                root.enable-net();
-                            }
                             searched(text) => {
                                 root.searched(text);
                             }

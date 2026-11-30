@@ -385,7 +385,7 @@ pub fn snapshot() -> Snapshot {
         gpu_asleep: false,
         nvidia_unavailable: false,
         disk_per_s: Some(b(9.0, M)),
-        net: true,
+        net: Some("0.3.0".into()),
         pressure: Some(0.0),
         zswap: Some(sebwatch_core::memory::Zswap {
             stored: b(6.1, G),

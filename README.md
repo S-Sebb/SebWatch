@@ -120,9 +120,8 @@ From the top:
 5. **App table.** Name and icon, RAM in use, swapped out, file cache, CPU in cores, disk,
    download and upload (with the network helper), GPU and VRAM, sorted by RAM; click a column's
    header to sort by it, again to reverse. An app keeps one colour in every bar and in the
-   table. Press Ctrl+F to find an app by name, group or
-   PID. Expand an app to see its processes, and an app made of several
-   groups (17 Claude agents, say) group by group.
+   table. Press Ctrl+F to find an app by name, group or PID. Expand an app to see its
+   processes, and an app made of several groups (17 Claude agents, say) group by group.
 
 [docs/accounting.md](docs/accounting.md) says where every number comes from.
 

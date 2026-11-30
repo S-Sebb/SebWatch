@@ -56,8 +56,9 @@ pub struct Snapshot {
     pub nvidia_unavailable: bool,
     /// None when no group has `io.stat` (the io controller is off).
     pub disk_per_s: Option<u64>,
-    /// The network helper answered (`sebwatch-net`): the Download and Upload columns show.
-    pub net: bool,
+    /// The version of the network helper that answered (`sebwatch-net`), empty when it didn't
+    /// say; None when none did. With one, the Download and Upload columns show.
+    pub net: Option<String>,
     /// Share of the last 10 s some task waited for memory, 0–100; None where the kernel doesn't
     /// track it.
     pub pressure: Option<f64>,
@@ -383,8 +384,8 @@ pub struct Shown {
     pub vram: Option<Bar>,
     /// The Intel or AMD GPU's column heading, empty without one.
     pub igpu: String,
-    /// The Download and Upload columns show: the network helper answered.
-    pub net: bool,
+    /// The network helper's version, as `Snapshot::net`: the Download and Upload columns show.
+    pub net: Option<String>,
     pub tiles: Vec<Tile>,
     pub rows: Vec<Row>,
     pub sort: Sort,
@@ -706,7 +707,7 @@ impl View {
             swap: swap_bar(s, &series, &coloured(swap, &series)),
             vram: vram_bar(s, &series, &coloured(vram, &series)),
             igpu: s.igpu.as_ref().map_or(String::new(), |g| g.vendor.clone()),
-            net: s.net,
+            net: s.net.clone(),
             tiles: tiles(s, &self.history),
             rows: {
                 let rows = self.rows(s, &series);
@@ -765,7 +766,7 @@ impl View {
     /// or AMD GPU); the saved one comes back with the column.
     fn sort_shown(&self, s: &Snapshot) -> Sort {
         let hidden = match self.sort.column {
-            Column::Download | Column::Upload => !s.net,
+            Column::Download | Column::Upload => s.net.is_none(),
             Column::Igpu => s.igpu.is_none(),
             _ => false,
         };
@@ -2568,7 +2569,7 @@ mod tests {
         let mut view = View::default();
         view.toggle(&key);
         let shown = view.update(s);
-        assert!(shown.net);
+        assert!(shown.net.is_some());
         let row = |name: &str| {
             let row = shown
                 .rows
@@ -2602,7 +2603,7 @@ mod tests {
         assert!(!shown.rows.iter().any(leftover));
 
         let mut s = crate::sample::snapshot();
-        s.net = false;
+        s.net = None;
         for app in &mut s.apps {
             app.net_per_s = None;
         }
@@ -2612,7 +2613,7 @@ mod tests {
             ..View::default()
         };
         let shown = view.update(s);
-        assert!(!shown.net);
+        assert!(shown.net.is_none());
         assert!(shown.rows.iter().all(|r| r.down == NONE && r.up == NONE));
         assert_eq!(shown.sort, Sort::default());
     }

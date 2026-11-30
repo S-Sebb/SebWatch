@@ -194,7 +194,8 @@ fn show(window: &MainWindow, shown: model::Shown) {
     window.set_has_vram(shown.vram.is_some());
     window.set_vram(rebar(window.get_vram(), shown.vram.unwrap_or_default()));
     window.global::<Columns>().set_igpu(shown.igpu.into());
-    window.global::<Columns>().set_net(shown.net);
+    window.global::<Columns>().set_net(shown.net.is_some());
+    net_helper::show(window, shown.net.as_deref());
     if let Some(new) = refill(&window.get_tiles(), shown.tiles) {
         window.set_tiles(new);
     }
@@ -486,24 +487,7 @@ fn main() -> Result<(), slint::PlatformError> {
         update::API,
         settings::update_check(),
     );
-    window.set_net_can_enable(net_helper::bundled().is_some());
-    let weak = window.as_weak();
-    window.on_enable_net(move || {
-        let window = weak.unwrap();
-        window.set_net_enabling(true);
-        window.set_net_error("".into());
-        let weak = window.as_weak();
-        std::thread::spawn(move || {
-            let error = match net_helper::enable() {
-                Err(e) => format!("Couldn't enable the network helper: {e}"),
-                Ok(()) => String::new(),
-            };
-            let _ = weak.upgrade_in_event_loop(move |window| {
-                window.set_net_enabling(false);
-                window.set_net_error(error.into());
-            });
-        });
-    });
+    net_helper::setup(&window);
 
     let mut reader = live::Reader::new();
     let first = reader

@@ -41,6 +41,8 @@ pub struct Reader {
 /// Network rates since the last refresh, bytes/s received and sent, from the helper.
 #[derive(Default)]
 struct NetRates {
+    /// The helper's, empty when it didn't say.
+    version: String,
     cgroups: HashMap<u64, (f64, f64)>,
     /// Keyed by (cgroup id, PID).
     processes: HashMap<(u64, u32), (f64, f64)>,
@@ -201,6 +203,7 @@ impl Reader {
             _ => (&counters, 0.0),
         };
         let mut rates = NetRates {
+            version: counters.version.clone().unwrap_or_default(),
             cgroups: net::rates(&prev.groups, &counters.groups, secs),
             processes: net::rates(&prev.processes, &counters.processes, secs),
         };
@@ -464,7 +467,7 @@ impl Reader {
             gpu_asleep: asleep,
             nvidia_unavailable: unavailable,
             disk_per_s,
-            net: traffic.is_some(),
+            net: traffic.as_ref().map(|t| t.version.clone()),
             pressure: pressure(),
             zswap: memory::zswap(Path::new(PROC_ROOT), Path::new("/sys")),
             unsplit: None,
@@ -509,7 +512,7 @@ impl Reader {
             gpu_asleep: asleep,
             nvidia_unavailable: unavailable,
             disk_per_s,
-            net: false,
+            net: None,
             pressure: pressure(),
             zswap: memory::zswap(Path::new(PROC_ROOT), Path::new("/sys")),
             unsplit: Some(Unsplit {
