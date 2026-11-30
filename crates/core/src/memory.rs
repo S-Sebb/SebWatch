@@ -4,7 +4,7 @@
 //! [`read`] returns a [`MemorySnapshot`] whose parts add up to [`MemorySnapshot::total`]:
 //!
 //! ```text
-//! total = Σ apps (ram + file_cache) + free + zswap_pool + kernel_and_drivers
+//! total = Σ apps (ram + file_cache) + system_caches + free + zswap_pool + kernel_and_drivers
 //! ```
 //!
 //! Swap is not RAM, so [`AppMemory::swap`] sits outside that sum. All sizes are bytes.
@@ -22,8 +22,11 @@ pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// The live procfs.
 pub const PROC_ROOT: &str = "/proc";
 /// The entry for memory still charged to groups whose processes all exited, outside any
-/// running app's unit or slice. It has no groups.
-pub const CLOSED_APPS: &str = "Closed apps (cache)";
+/// running app's unit or slice. It has no groups. Its RAM in use is what the kernel can't free
+/// on its own: files in RAM-backed folders, kernel memory, their pages compressed in zswap, and
+/// the memory of programs that moved out of these groups, still charged to them; its file
+/// cache is in File cache.
+pub const CLOSED_APPS: &str = "Left by closed apps";
 
 /// One refresh of the memory accounting.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +41,11 @@ pub struct MemorySnapshot {
     pub zswap_pool: u64,
     /// RAM no cgroup is charged for: the remainder that makes the parts sum to `total`.
     pub kernel_and_drivers: u64,
+    /// Reclaimable kernel caches (slab: file names and details) no cgroup is charged for:
+    /// `SReclaimable` minus the apps', file cache too.
+    pub system_caches: u64,
+    /// Every reclaimable kernel cache counted as file cache: the apps' and `system_caches`.
+    pub kernel_caches: u64,
     /// `MemAvailable`, for the summary sentence.
     pub available: u64,
 }
@@ -48,9 +56,9 @@ pub struct MemorySnapshot {
 pub struct AppMemory {
     /// Cleaned name, see [`clean_name`] (the key apps are grouped by); AppImage groups use their main process name.
     pub name: String,
-    /// RAM in use: `anon + shmem + kernel + zswap`.
+    /// RAM in use: `anon + shmem + zswap` and the kernel memory the kernel can't reclaim.
     pub ram: u64,
-    /// File cache: `file - shmem`, freed on demand.
+    /// File cache: `file - shmem` and reclaimable slab, both freed on demand.
     pub file_cache: u64,
     /// Swapped out: `memory.swap.current`.
     pub swap: u64,
@@ -68,6 +76,12 @@ pub struct Exited {
     /// Relative to the cgroup root.
     pub group: PathBuf,
     pub ram: u64,
+    /// The part of `ram` in RAM-backed files (tmpfs) and shared memory: `shmem`.
+    pub shmem: u64,
+    /// The part of `ram` in kernel memory the kernel can't reclaim.
+    pub kernel: u64,
+    /// The part of `ram` compressed in zswap.
+    pub zswap: u64,
     pub file_cache: u64,
     pub swap: u64,
 }
@@ -77,11 +91,12 @@ pub struct Exited {
 pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> {
     let meminfo = read_meminfo(proc_root)?;
     let kb = |key: &str| meminfo_bytes(&meminfo, key);
-    let (total, free, available, zswap) = (
+    let (total, free, available, zswap, slab_reclaimable) = (
         kb("MemTotal")?,
         kb("MemFree")?,
         kb("MemAvailable")?,
         kb("Zswap").unwrap_or(0),
+        kb("SReclaimable").unwrap_or(0),
     );
 
     // Memory is charged to the nearest group with the memory controller, which may be an
@@ -101,9 +116,10 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
     }
 
     let mut apps: Vec<AppMemory> = Vec::new();
-    let mut app_zswap = 0;
+    let (mut app_zswap, mut kernel_caches) = (0, 0);
     let mut add = |apps: &mut Vec<AppMemory>, name: String, c: &Charge, groups: Vec<PathBuf>| {
         app_zswap += c.zswap;
+        kernel_caches += c.slab_reclaimable;
         let (ram, file_cache) = (c.ram(), c.file_cache());
         match apps.iter_mut().find(|a| a.name == name) {
             Some(app) => {
@@ -192,6 +208,9 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
             entry.expect("just added").exited.push(Exited {
                 group: group.clone(),
                 ram: own.ram(),
+                shmem: own.shmem,
+                kernel: own.kernel_unreclaimable(),
+                zswap: own.zswap,
                 file_cache: own.file_cache(),
                 swap: own.swap,
             });
@@ -207,7 +226,12 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
     // Saturating: the remainders can't be negative in the kernel's books, but the pool size
     // and the per-cgroup charges are counted separately and can disagree by a few pages.
     let zswap_pool = zswap.saturating_sub(app_zswap);
-    let kernel_and_drivers = total.saturating_sub(free + charged + zswap_pool);
+    let unattributed = total.saturating_sub(free + charged + zswap_pool);
+    // The kernel frees these on its own too, wherever they are charged.
+    let system_caches = slab_reclaimable
+        .saturating_sub(kernel_caches)
+        .min(unattributed);
+    let kernel_and_drivers = unattributed - system_caches;
 
     Ok(MemorySnapshot {
         total,
@@ -215,6 +239,8 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
         free,
         zswap_pool,
         kernel_and_drivers,
+        system_caches,
+        kernel_caches: kernel_caches + system_caches,
         available,
     })
 }
@@ -265,18 +291,23 @@ pub fn splits_by_app(cgroup_root: &Path) -> bool {
 pub struct Totals {
     pub total: u64,
     pub free: u64,
-    /// Page cache, `Active(file) + Inactive(file)`.
+    /// What the kernel frees on its own: page cache, `Active(file) + Inactive(file)`, and
+    /// reclaimable slab, `SReclaimable`.
     pub file_cache: u64,
+    /// `SReclaimable`, part of `file_cache`.
+    pub kernel_caches: u64,
     pub zswap_pool: u64,
 }
 
 pub fn totals(proc_root: &Path) -> io::Result<Totals> {
     let meminfo = read_meminfo(proc_root)?;
     let kb = |key: &str| meminfo_bytes(&meminfo, key);
+    let kernel_caches = kb("SReclaimable").unwrap_or(0);
     Ok(Totals {
         total: kb("MemTotal")?,
         free: kb("MemFree")?,
-        file_cache: kb("Active(file)")? + kb("Inactive(file)")?,
+        file_cache: kb("Active(file)")? + kb("Inactive(file)")? + kernel_caches,
+        kernel_caches,
         zswap_pool: kb("Zswap").unwrap_or(0),
     })
 }
@@ -323,6 +354,9 @@ struct Charge {
     anon: u64,
     file: u64,
     kernel: u64,
+    /// Part of `kernel` (capped at it, as the two are counted apart): dentry and inode caches,
+    /// which the kernel drops under pressure.
+    slab_reclaimable: u64,
     shmem: u64,
     zswap: u64,
     swap: u64,
@@ -331,11 +365,19 @@ struct Charge {
 impl Charge {
     fn read(dir: &Path) -> Option<Charge> {
         let stat = fs::read_to_string(dir.join("memory.stat")).ok()?;
-        let get = |key: &str| {
+        let field = |key: &str| {
             stat.lines()
                 .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0)
+        };
+        let get = |key: &str| field(key).unwrap_or(0);
+        let kernel = get("kernel");
+        // Capped here, so what a group shows and what its parent subtracts for it agree. Linux
+        // 5.15 has no kernel total (only some of its parts): its slab is not capped, and none
+        // of its kernel memory is charged (it stays in Kernel, drivers and unattributed).
+        let slab_reclaimable = match field("kernel") {
+            Some(_) => get("slab_reclaimable").min(kernel),
+            None => get("slab_reclaimable"),
         };
         // Absent when the kernel has no swap accounting: nothing of the group is in swap then.
         let swap = fs::read_to_string(dir.join("memory.swap.current"))
@@ -345,27 +387,34 @@ impl Charge {
         Some(Charge {
             anon: get("anon"),
             file: get("file"),
-            kernel: get("kernel"),
+            kernel,
+            slab_reclaimable,
             shmem: get("shmem"),
             zswap: get("zswap"),
             swap,
         })
     }
 
-    /// RAM in use: `anon + shmem + kernel + zswap`.
+    /// RAM in use: `anon + shmem + zswap` and the kernel memory that can't be reclaimed.
     fn ram(&self) -> u64 {
-        self.anon + self.shmem + self.kernel + self.zswap
+        self.anon + self.shmem + self.kernel_unreclaimable() + self.zswap
     }
 
-    /// `file - shmem`: shmem is counted in `file` too.
+    /// `file - shmem` (shmem is counted in `file` too) plus reclaimable slab: all of it the
+    /// kernel frees on its own when it needs the room.
     fn file_cache(&self) -> u64 {
-        self.file.saturating_sub(self.shmem)
+        self.file.saturating_sub(self.shmem) + self.slab_reclaimable
+    }
+
+    fn kernel_unreclaimable(&self) -> u64 {
+        self.kernel.saturating_sub(self.slab_reclaimable)
     }
 
     fn add(&mut self, o: &Charge) {
         self.anon += o.anon;
         self.file += o.file;
         self.kernel += o.kernel;
+        self.slab_reclaimable += o.slab_reclaimable;
         self.shmem += o.shmem;
         self.zswap += o.zswap;
         self.swap += o.swap;
@@ -377,6 +426,7 @@ impl Charge {
             anon: self.anon.saturating_sub(o.anon),
             file: self.file.saturating_sub(o.file),
             kernel: self.kernel.saturating_sub(o.kernel),
+            slab_reclaimable: self.slab_reclaimable.saturating_sub(o.slab_reclaimable),
             shmem: self.shmem.saturating_sub(o.shmem),
             zswap: self.zswap.saturating_sub(o.zswap),
             swap: self.swap.saturating_sub(o.swap),

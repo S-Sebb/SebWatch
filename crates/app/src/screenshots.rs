@@ -243,12 +243,12 @@ fn screenshots() {
             &dir.join(format!("about-header-{name}.png")),
         );
 
-        // Closed apps hovered: the segment after Other apps, grey too, so the rightmost pixel
-        // of that grey; and its row expanded in a window tall enough for the whole table.
+        // Left by closed apps hovered, found by its colour on the bar's row; and its row
+        // expanded in a window tall enough for the whole table.
         toggle(&ui, "Android emulator");
-        let other = ui.global::<Theme>().get_other();
-        let line = &first[(y as u32 * shot.width) as usize..][..shot.width as usize];
-        let closed = line.iter().rposition(|&p| same(p, other)).unwrap() as f32 - 3.0;
+        let left = ui.global::<Theme>().get_left();
+        let (start, end) = run_in_row(&first, shot.width, left, y);
+        let closed = (start + end) / 2.0;
         toggle(&ui, "\u{0}closed");
         window.set_size(PhysicalSize::new(shot.width, 1300));
         let tall = Shot {

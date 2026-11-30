@@ -323,7 +323,8 @@ impl Reader {
             ram_total: mem.total,
             swap_total: swap().0,
             zswap_pool: mem.zswap_pool,
-            file_cache: mem.apps.iter().map(|a| a.file_cache).sum(),
+            file_cache: mem.apps.iter().map(|a| a.file_cache).sum::<u64>() + mem.system_caches,
+            kernel_caches: mem.kernel_caches,
             kernel: mem.kernel_and_drivers,
             free: mem.free,
             apps,
@@ -365,6 +366,7 @@ impl Reader {
             swap_total,
             zswap_pool: totals.zswap_pool,
             file_cache: totals.file_cache,
+            kernel_caches: totals.kernel_caches,
             kernel: totals
                 .total
                 .saturating_sub(totals.free + totals.file_cache + totals.zswap_pool),
@@ -416,6 +418,9 @@ impl Reader {
         exited.sort_by_key(|e| std::cmp::Reverse(e.ram));
         Closed {
             ram: entry.ram,
+            shmem: entry.exited.iter().map(|e| e.shmem).sum(),
+            kernel: entry.exited.iter().map(|e| e.kernel).sum(),
+            zswap: entry.exited.iter().map(|e| e.zswap).sum(),
             swap: entry.swap,
             file_cache: entry.file_cache,
             exited,

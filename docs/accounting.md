@@ -23,10 +23,13 @@ parent's group, so a build an agent starts is charged to that agent.
   `memory.swap.current`) minus its memory children's, field by field, floored at 0 (parent and
   children are read moments apart). That share goes to the running app whose groups are the
   only ones in the nearest enclosing group that has any (a Steam slice with an exited helper
-  scope: Steam), otherwise to one entry, **Closed apps (cache)** (`memory::CLOSED_APPS`), with
+  scope: Steam), otherwise to one entry, **Left by closed apps** (`memory::CLOSED_APPS`), with
   no groups of processes; its `exited` lists each group it holds with that group's own share
-  (they sum to the entry). The window names them as it names apps (`naming.rs`), merging
-  groups of one name.
+  (they sum to the entry), and of each share's RAM in use its `shmem`, its unreclaimable
+  kernel memory and its `zswap`. A group without processes holds no `anon` of its own, but a
+  process that moved to another group leaves the memory it had allocated charged here: that
+  is RAM in use minus the other three. The window names them as it names apps (`naming.rs`),
+  merging groups of one name.
 - **Grouping**: several groups can belong to one app (each Claude agent gets its own scope,
   T3 Code has an AppImage service and a scope). Group them by `naming::clean_name`: strip the
   `.scope/.service/.slice` suffix, the template instance (`@autostart`, `@<id>`), the `app-`,
@@ -52,9 +55,16 @@ parent's group, so a build an agent starts is charged to that agent.
 
 | Column | Source |
 |---|---|
-| RAM in use | `anon + shmem + kernel + zswap` (the zswap share is the compressed copy that lives in RAM) |
-| File cache | `file - shmem` (freed on demand, shown apart) |
+| RAM in use | `anon + shmem + (kernel - slab_reclaimable) + zswap` (the zswap share is the compressed copy that lives in RAM) |
+| File cache | `file - shmem + slab_reclaimable`: page cache and the kernel's caches of file names and details (dentries, inodes), both freed on demand, shown apart |
 | Swapped out | `memory.swap.current` |
+
+`slab_reclaimable` is part of `kernel` (capped at it as each group is read, as the two are counted
+apart, so a group and its parent use the same value). The kernel
+drops it under pressure like page cache, and closing the app doesn't free it either, so it is
+file cache for every app, not only closed ones. Linux 5.15's `memory.stat` has no `kernel`
+total: RAM in use then has no kernel memory (it stays in Kernel, drivers and unattributed), and
+`slab_reclaimable` still counts as file cache, uncapped.
 
 ## Drill-down: processes inside an app
 
@@ -83,13 +93,14 @@ split rather than counted twice.
 
 ## System rows (`/proc/meminfo`, kB)
 
-Apps plus Free, Zswap pool and Kernel, drivers and unattributed sum exactly to `MemTotal`; swap is outside RAM.
+Apps plus Free, Zswap pool, system kernel caches and Kernel, drivers and unattributed sum exactly to `MemTotal`; swap is outside RAM.
 
 | Row | Value |
 |---|---|
 | Free | `MemFree` |
 | Zswap pool | `Zswap` minus every app's `zswap`: only the part of the compressed pool no app accounts for (each app's share is already in its RAM in use; `Zswapped` is how much the pool holds) |
-| Kernel, drivers and unattributed | `MemTotal - MemFree - Zswap pool - sum(apps' RAM in use + file cache)` (Closed apps (cache) included): memory no cgroup is charged for (boot allocations, root page cache, GPU driver memory), and whatever the per-cgroup counters miss |
+| System kernel caches | `SReclaimable` minus every app's `slab_reclaimable`, at most the remainder below: reclaimable slab no cgroup is charged for, shown in File cache |
+| Kernel, drivers and unattributed | `MemTotal - MemFree - Zswap pool - sum(apps' RAM in use + file cache) - system kernel caches` (Left by closed apps included): memory no cgroup is charged for (boot allocations, root page cache, GPU driver memory), and whatever the per-cgroup counters miss |
 | Available | `MemAvailable` |
 | Pressure | `/proc/pressure/memory`, `some avg10` (the swap popup's first line) |
 
@@ -203,12 +214,22 @@ its PID. Only the user's own processes; SebWatch has no root.
 
 ## In the window (`crates/app/src/model.rs`, `live.rs`)
 
-- **RAM bar**: the five biggest apps in their own colours, then Other apps (the rest's RAM in
-  use), Closed apps (cache) (its RAM in use; grey and hatched like File cache), Zswap pool, File cache (every app's file cache), Kernel, drivers and unattributed and Free; the
-  shares add up to `MemTotal`.
-- **Closed apps (cache)** is not an app: it is never among a bar's named apps or Other apps,
-  and its row is the table's last, whatever the sort. Its cache counts in File cache. Expanded,
-  it lists the exited groups it holds, each with its RAM, swap and file cache. Its swap, when
+- **RAM bar**: what is in use, then what the kernel frees on its own, then Free: the five
+  biggest apps in their own colours, Other apps (the rest's RAM in use), Left by closed apps
+  (its RAM in use; solid, its own colour), Zswap pool, Kernel, drivers and unattributed, File
+  cache (every app's file cache plus the system kernel caches, hatched) and Free; the shares
+  add up to `MemTotal`. File cache's popup adds how much of it is kernel caches of file names
+  and details (the apps' `slab_reclaimable` plus the system kernel caches, or `SReclaimable` on
+  a system that can't split by app).
+- **Left by closed apps** is not an app: it is never among a bar's named apps or Other apps,
+  and its row is the table's last, whatever the sort. Its popup says it doesn't free itself
+  when memory runs low and splits it into RAM-backed files and shared memory (`shmem`: tmpfs
+  files, memfd and SysV shared memory), kernel memory (unreclaimable), compressed in zswap and
+  in use by running programs (the rest), as a grid of sizes, each with what frees it under a
+  "freed by" heading ("deleting it, or closing its program", "the kernel, in time", "freeing
+  the pages it holds", "closing them") and left out at zero; its file cache counts in File cache,
+  which the popup's last line says ("plus N counted in File cache"). Expanded, it lists the exited
+  groups it holds, each with its RAM, swap and file cache. Its swap, when
   it has some, is its own segment in the swap bar too.
 - **Swap bar**: the five biggest apps by swap, Other apps, and free swap (`SwapTotal` minus every
   app's swap).
@@ -269,7 +290,7 @@ its PID. Only the user's own processes; SebWatch has no root.
   root's `cgroup.subtree_control`, or without a systemd user session
   (`user.slice/user-<uid>.slice/user@<uid>.service`), a message replaces the table. The bars
   show totals from `/proc/meminfo`: RAM as "Used, not split by app" (`MemTotal - MemFree -
-  file cache - Zswap`), zswap pool, file cache (`Active(file) + Inactive(file)`) and free; swap
+  file cache - Zswap`), zswap pool, file cache (`Active(file) + Inactive(file) + SReclaimable`) and free; swap
   as used (`SwapTotal - SwapFree`) and free; VRAM as used and free. CPU and disk come from the
   cgroup root's own `cpu.stat` and `io.stat`, which cover the whole system.
 - An expanded app reads its processes (`processes.rs`) only while expanded; its rows plus

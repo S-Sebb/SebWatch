@@ -15,8 +15,8 @@ fn fixture_sums_exactly_to_mem_total() {
     // Discord's autostart service and its scope are one app; the AppImage is named by its main
     // process. Groups without processes count only what their children don't: Steam's exited
     // helper (cache 1500) and its slice's own cache (200) go to Steam, the only app in that
-    // slice; the exited scope in the shared app.slice (600 + 600) and the slices' own charges
-    // (cache 3000 in app.slice, kernel 100 in user.slice) go to the closed-apps entry.
+    // slice; the exited scope in the shared app.slice and the slices' own charges (cache 3000 in
+    // app.slice, reclaimable slab 100 in user.slice) go to the closed-apps entry.
     assert_eq!(
         apps,
         [
@@ -24,7 +24,7 @@ fn fixture_sums_exactly_to_mem_total() {
             ("t3code", 4_000, 0, 0),
             ("discord", 3_350, 450, 3_000),
             ("steam", 3_000, 1_700, 0),
-            (CLOSED_APPS, 700, 3_600, 0),
+            (CLOSED_APPS, 400, 3_800, 0),
         ]
     );
     assert!(m.apps[4].cgroups.is_empty());
@@ -32,14 +32,24 @@ fn fixture_sums_exactly_to_mem_total() {
     let exited: Vec<_> = m.apps[4]
         .exited
         .iter()
-        .map(|e| (e.group.to_str().unwrap(), e.ram, e.file_cache, e.swap))
+        .map(|e| {
+            let g = e.group.to_str().unwrap();
+            (g, [e.ram, e.shmem, e.kernel, e.zswap, e.file_cache, e.swap])
+        })
         .collect();
+    // The exited scope's kernel 500 is 300 reclaimable slab, which the kernel frees on its own:
+    // file cache, beside its 400 of page cache (file 600 less its shmem 200). Only its shmem
+    // and the other 200 of kernel stay in RAM in use. user.slice's own charge is only
+    // reclaimable slab: file cache, nothing in use.
     assert_eq!(
         exited,
         [
-            ("user.slice/app.slice/app-gone-55.scope", 600, 600, 0),
-            ("user.slice", 100, 0, 0),
-            ("user.slice/app.slice", 0, 3_000, 0),
+            (
+                "user.slice/app.slice/app-gone-55.scope",
+                [400, 200, 200, 0, 700, 0]
+            ),
+            ("user.slice", [0, 0, 0, 0, 100, 0]),
+            ("user.slice/app.slice", [0, 0, 0, 0, 3_000, 0]),
         ]
     );
     assert!(m.apps[..4].iter().all(|a| a.exited.is_empty()));
@@ -58,7 +68,9 @@ fn fixture_sums_exactly_to_mem_total() {
     assert_eq!(m.available, 71_680);
     // Zswap is 2048 bytes; the apps hold 1200 of it in their RAM in use.
     assert_eq!(m.zswap_pool, 848);
-    assert_eq!(m.kernel_and_drivers, 102_400 - 51_200 - 30_300 - 848);
+    // The exited scope's 300 and user.slice's own 100 of reclaimable slab.
+    assert_eq!(m.kernel_caches, 400);
+    assert_eq!(m.kernel_and_drivers, 102_400 - 51_200 - 30_200 - 848);
     let apps_sum: u64 = m.apps.iter().map(|a| a.ram + a.file_cache).sum();
     assert_eq!(
         apps_sum + m.free + m.zswap_pool + m.kernel_and_drivers,
@@ -72,6 +84,34 @@ fn fixture_sums_exactly_to_mem_total() {
     // A kernel without pressure tracking or zswap.
     assert_eq!(pressure(&fixtures), None);
     assert_eq!(zswap(&fixtures, &fixtures), None);
+}
+
+#[test]
+fn reclaimable_slab_is_file_cache_without_a_kernel_total() {
+    // Linux 5.15's memory.stat lists slab_reclaimable but no kernel total.
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory-5.15");
+    let m = read(&fixtures.join("cgroup"), &fixtures.join("proc")).unwrap();
+    // RAM in use as before (anon + shmem: no kernel total to count); file cache gains the
+    // reclaimable slab.
+    let app = &m.apps[0];
+    assert_eq!((app.ram, app.file_cache), (5_120, 7_168 + 2_048));
+    assert_eq!(m.kernel_caches, 2_048);
+}
+
+#[test]
+fn reclaimable_slab_is_capped_per_group_and_the_rest_is_file_cache_too() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory-slab");
+    let m = read(&fixtures.join("cgroup"), &fixtures.join("proc")).unwrap();
+    // The scope reports more reclaimable slab (150 KiB) than kernel memory (100 KiB): capped at
+    // 100 KiB both where it shows and where its exited slice subtracts it, so the slice's own
+    // share is 200 KiB of kernel, 100 KiB of it reclaimable.
+    let app = &m.apps[0];
+    assert_eq!((app.ram, app.file_cache), (100 * 1024, 200 * 1024));
+    // SReclaimable is 1200 KiB, 200 KiB of it charged to the app: the other 1000 KiB is file
+    // cache too, not kernel.
+    assert_eq!(m.system_caches, 1000 * 1024);
+    assert_eq!(m.kernel_caches, 1200 * 1024);
+    assert_eq!(m.kernel_and_drivers, (10_000 - 1_000 - 300 - 1_000) * 1024);
 }
 
 #[test]
@@ -104,13 +144,13 @@ fn totals_come_from_meminfo_and_errors_name_the_file() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("meminfo"),
-        "MemTotal: 100 kB\nMemFree: 10 kB\nActive(file): 20 kB\nInactive(file): 5 kB\nZswap: 1 kB\n",
+        "MemTotal: 100 kB\nMemFree: 10 kB\nActive(file): 20 kB\nInactive(file): 5 kB\nSReclaimable: 3 kB\nZswap: 1 kB\n",
     )
     .unwrap();
     let t = totals(&dir).unwrap();
     assert_eq!(
         (t.total, t.free, t.file_cache, t.zswap_pool),
-        (100 * 1024, 10 * 1024, 25 * 1024, 1024)
+        (100 * 1024, 10 * 1024, 28 * 1024, 1024)
     );
     std::fs::remove_file(dir.join("meminfo")).unwrap();
     let error = read(&dir, &dir).unwrap_err().to_string();

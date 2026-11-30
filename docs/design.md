@@ -30,9 +30,10 @@ Android emulators never appear.
 
 From the top:
 
-1. **RAM bar** that sums to total RAM: the top apps in fixed colors, then other apps, zswap
-   pool, file cache (hatched: freed on demand), kernel and drivers, free. Hovering a segment
-   names it.
+1. **RAM bar** that sums to total RAM, read as used, then freed by the kernel on its own, then
+   free (#100): the top apps in fixed colors, then other apps, left by closed apps (solid: it
+   doesn't free itself), zswap pool, kernel and drivers, file cache (hatched: freed on demand),
+   free. Hovering a segment names it.
 2. **Swap bar**: how much of each app sits in swap, naming the five biggest by swap.
 3. **VRAM bar** (NVIDIA only): each app's VRAM, naming the five biggest by VRAM, driver and
    other, free. Empty with "GPU asleep"
@@ -48,7 +49,7 @@ From the top:
    row) filters it by part of an app's name or group name, or a whole PID. Ctrl+F focuses it,
    Escape or its clear button empties it. While it filters, every app found shows (none folded
    into "N more apps") and a chip reads "Filtered: N of M apps · the bars show the whole system";
-   the bars and tiles don't change. "Closed apps (cache)" stays only when the search finds it
+   the bars and tiles don't change. "Left by closed apps" stays only when the search finds it
    or one of the apps it lists.
 5. Headline tiles for CPU, GPU, VRAM and disk to the left of the bars: the value large, its
    unit below (the GPU tile shows the Intel or AMD GPU and the NVIDIA one side by side, a

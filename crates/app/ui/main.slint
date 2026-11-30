@@ -3,6 +3,14 @@ import { Theme, ThemeChoice, Art, SegmentKind, SegmentFill, Swatch, Dashed, Card
 
 export { Theme, ThemeChoice, Art, SegmentKind }
 
+// One line of a bar section's tooltip that breaks it down: "Kernel memory", "168 MB", and
+// what frees it ("the kernel, in time"). A first line with only a hint heads the column.
+export struct SegmentPart {
+    label: string,
+    size: string,
+    hint: string,
+}
+
 // One part of the RAM or swap bar.
 export struct Segment {
     kind: SegmentKind,
@@ -18,9 +26,12 @@ export struct Segment {
     // The size, e.g. "2.7 GB": in the legend, and also in the segment when labelled.
     size: string,
     labelled: bool,
-    // The tooltip's first line, then its muted lines.
+    // The tooltip's first line, then its muted lines, the parts it breaks down into and the
+    // muted lines after them.
     tip: string,
     notes: [string],
+    parts: [SegmentPart],
+    after: [string],
     // The tooltip in one line, for screen readers.
     description: string,
     // A click's target: the app's row key, the "N more apps" fold's for Other apps, empty for
@@ -86,7 +97,7 @@ export enum RowKind { app, group, process, kernel, more }
 export enum TableKey { up, down, home, end, left, right, toggle }
 
 // A table row: an app, one of an expanded app's processes or child groups, its kernel share,
-// the fold holding the rest, or Closed apps (cache). Absent values are "—".
+// the fold holding the rest, or Left by closed apps. Absent values are "—".
 export struct Row {
     kind: RowKind,
     // 0 for an app, 1 under it, 2 for a process under one of its groups.
@@ -130,23 +141,31 @@ component SectionTitle inherits Label {
     font-weight: Theme.title-weight;
 }
 
-// A tooltip's box; its children are stacked.
-component TipCard inherits Rectangle {
-    background: Theme.popup;
-    border-width: 1px;
-    border-color: Theme.picnic ? Theme.outline : Theme.line;
-    border-radius: Theme.picnic ? 0 : 4px;
-    drop-shadow-blur: Theme.picnic ? 0 : 10px;
-    drop-shadow-offset-y: 3px;
-    drop-shadow-offset-x: Theme.picnic ? 3px : 0;
-    drop-shadow-color: Theme.picnic ? #5B331C30 : #00000040;
+// A tooltip's box; its children are stacked. In a Tooltip, `inset` puts a clear margin around
+// it: Slint keeps a tooltip inside the window but flush with its edge, so the margin keeps the
+// box that far in.
+component TipCard {
+    in property <length> inset;
     VerticalLayout {
-        padding-left: Theme.picnic ? 10px : 9px;
-        padding-right: self.padding-left;
-        padding-top: Theme.picnic ? 8px : 6px;
-        padding-bottom: self.padding-top;
-        spacing: 2px;
-        @children
+        padding: root.inset;
+        Rectangle {
+            background: Theme.popup;
+            border-width: 1px;
+            border-color: Theme.picnic ? Theme.outline : Theme.line;
+            border-radius: Theme.picnic ? 0 : 4px;
+            drop-shadow-blur: Theme.picnic ? 0 : 10px;
+            drop-shadow-offset-y: 3px;
+            drop-shadow-offset-x: Theme.picnic ? 3px : 0;
+            drop-shadow-color: Theme.picnic ? #5B331C30 : #00000040;
+            VerticalLayout {
+                padding-left: Theme.picnic ? 10px : 9px;
+                padding-right: self.padding-left;
+                padding-top: Theme.picnic ? 8px : 6px;
+                padding-bottom: self.padding-top;
+                spacing: 2px;
+                @children
+            }
+        }
     }
 }
 
@@ -245,7 +264,7 @@ component SegmentBar {
             border-radius: Theme.radius;
             clip: true;
             background: SegmentFill.color(s.kind, s.series);
-            if s.kind == SegmentKind.cache || s.kind == SegmentKind.closed: Image {
+            if s.kind == SegmentKind.cache: Image {
                 width: 100%;
                 height: 100%;
                 source: Art.hatch;
@@ -320,6 +339,7 @@ component SegmentBar {
 
             Tooltip {
                 TipCard {
+                    inset: 8px;
                         HorizontalLayout {
                             spacing: 6px;
                             VerticalLayout {
@@ -340,6 +360,29 @@ component SegmentBar {
                             font-size: Theme.small;
                         }
                         for note in s.notes: Muted {
+                            text: note;
+                            font-size: Theme.small;
+                        }
+                        if s.parts.length > 0: GridLayout {
+                            spacing-horizontal: 10px;
+                            spacing-vertical: 2px;
+                            for p in s.parts: Row {
+                                Label {
+                                    text: p.label;
+                                    font-size: Theme.small;
+                                }
+                                Label {
+                                    text: p.size;
+                                    font-size: Theme.small;
+                                    horizontal-alignment: right;
+                                }
+                                Muted {
+                                    text: p.hint;
+                                    font-size: Theme.small;
+                                }
+                            }
+                        }
+                        for note in s.after: Muted {
                             text: note;
                             font-size: Theme.small;
                         }
@@ -787,6 +830,7 @@ component TileView inherits Card {
             // The focused tile's tooltip is already open.
             if !root.focused: Tooltip {
                 AboutTip {
+                    inset: 8px;
                     title: root.tile.name;
                     about: root.tile.about;
                 }
@@ -1199,6 +1243,7 @@ component PushButton {
     if root.tip != "": Rectangle {
         Tooltip {
             TipCard {
+                inset: 8px;
                 Label {
                     text: root.tip;
                     font-size: Theme.small;
@@ -1379,6 +1424,7 @@ component HeaderCell inherits Rectangle {
     // The focused header's tooltip is already open.
     if !root.focused: Tooltip {
         AboutTip {
+            inset: 8px;
             title: root.title;
             about: root.about;
         }
@@ -1624,6 +1670,7 @@ component RowView inherits Rectangle {
         height: root.line;
         Tooltip {
             TipCard {
+                inset: 8px;
                 Label {
                     width: 320px;
                     text: root.entry.igpu-tip;
@@ -1638,6 +1685,7 @@ component RowView inherits Rectangle {
     if root.entry.tip != "": Rectangle {
         Tooltip {
             TipCard {
+                inset: 8px;
                 Label {
                     width: 420px;
                     text: root.entry.tip;

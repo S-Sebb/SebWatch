@@ -1,0 +1,6 @@
+anon 4096
+file 8192
+kernel_stack 1024
+slab_reclaimable 2048
+slab_unreclaimable 512
+shmem 1024
