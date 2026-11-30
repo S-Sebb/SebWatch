@@ -64,9 +64,23 @@ pub fn setup(window: &MainWindow) {
 pub fn show(window: &MainWindow, running: Option<&str>) {
     let helper = window.global::<NetHelper>();
     let running = running.unwrap_or_default();
-    let bundled = helper.get_bundled();
-    helper.set_outdated(!bundled.is_empty() && !running.is_empty() && older(running, &bundled));
+    let outdated = outdated(running, &helper.get_bundled());
+    if error_settled(running, outdated, helper.get_enabling()) {
+        helper.set_error("".into());
+    }
+    helper.set_outdated(outdated);
     helper.set_running(running.into());
+}
+
+/// Whether the helper answering is older than the bundled one (empty: none of either).
+fn outdated(running: &str, bundled: &str) -> bool {
+    !bundled.is_empty() && !running.is_empty() && older(running, bundled)
+}
+
+/// Whether a failure shown in the menu is over: a helper that answered late ("Not answering")
+/// or was installed some other way is up to date, so Try again would only reinstall it.
+fn error_settled(running: &str, outdated: bool, enabling: bool) -> bool {
+    !running.is_empty() && !outdated && !enabling
 }
 
 /// Whether version `a` is older than `b` ("0.2.1" < "0.10.0").
@@ -124,5 +138,23 @@ mod tests {
         assert!(super::older("0.9.0", "0.10.0"));
         assert!(!super::older("0.3.0", "0.3.0"));
         assert!(!super::older("1.0.0", "0.10.0"));
+    }
+
+    #[test]
+    fn a_helper_answering_late_clears_not_answering() {
+        // "Not answering" after 10 s, then the new helper answers on a later refresh.
+        assert!(super::error_settled(
+            "0.3.0",
+            super::outdated("0.3.0", "0.3.0"),
+            false
+        ));
+        // Still none, still old, or still installing: the failure stands.
+        assert!(!super::error_settled("", false, false));
+        assert!(!super::error_settled(
+            "0.2.1",
+            super::outdated("0.2.1", "0.3.0"),
+            false
+        ));
+        assert!(!super::error_settled("0.3.0", false, true));
     }
 }
