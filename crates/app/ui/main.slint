@@ -71,6 +71,10 @@ export struct DiskRow {
     hovered: bool,
     // A click zooms into it.
     zoomable: bool,
+    // What it holds, on hover; empty for a folder.
+    tip: string,
+    // Shows Scan as admin: Other used space, a share of the drive worth it.
+    admin: bool,
 }
 
 // A mounted drive in the Disk page's picker.
@@ -88,6 +92,8 @@ export struct DiskView {
     drive: int,
     // "412 GB used of 931 GB · scanned 2 min ago".
     space: string,
+    // Why the last scan failed; empty when it didn't.
+    error: string,
     scanning: bool,
     scanned: bool,
     progress: float,
@@ -1671,7 +1677,7 @@ component MenuButton {
 
 // The icons of the buttons and strips: End's stop sign, Kill's red cross, Pause, Resume, and the
 // strips' info and warning signs.
-enum Glyph { none, end, kill, pause, play, info, warn }
+enum Glyph { none, end, kill, pause, play, info, warn, lock }
 
 component GlyphIcon {
     in property <Glyph> glyph;
@@ -1745,6 +1751,23 @@ component GlyphIcon {
         viewbox-height: 16;
         commands: "M 5 3 L 13 8 L 5 13 Z";
         fill: Theme.fg;
+    }
+    if root.glyph == Glyph.lock: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 3 7 L 13 7 L 13 15 L 3 15 Z";
+        fill: Theme.fg;
+    }
+    if root.glyph == Glyph.lock: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 5 7.5 L 5 5 A 3 3 0 0 1 11 5 L 11 7.5";
+        stroke: Theme.fg;
+        stroke-width: 1.6px;
     }
 }
 
@@ -2058,7 +2081,7 @@ component PageTabs inherits FocusScope {
     accessible-delegate-focus: root.current;
     accessible-item-count: self.pages.length;
     horizontal-stretch: 0;
-    height: Theme.picnic ? 28px : 26px;
+    height: 26px;
 
     function choose(i: int) {
         root.current = i;
@@ -2132,7 +2155,7 @@ component DrivePicker {
     in property <[Drive]> drives;
     in property <int> current;
     callback chosen(int);
-    height: Theme.picnic ? 30px : 28px;
+    height: 28px;
     horizontal-stretch: 0;
     min-width: row.preferred-width;
     accessible-role: combobox;
@@ -2142,16 +2165,8 @@ component DrivePicker {
         list.show();
     }
 
-    if Theme.picnic: Rectangle {
-        x: 2px;
-        y: 2px;
-        background: #5B331C30;
-    }
-    Rectangle {
-        background: area.has-hover ? Theme.hover : Theme.button;
-        border-width: Theme.picnic ? 2px : 1px;
-        border-radius: Theme.picnic ? 0 : 3px;
-        border-color: area.has-hover ? Theme.accent : Theme.button-line;
+    ButtonFace {
+        hover: area.has-hover;
     }
     row := HorizontalLayout {
         padding-left: 10px;
@@ -2240,6 +2255,7 @@ component DiskPage {
     callback crumb(int);
     callback drive-chosen(int);
     callback rescan();
+    callback scan-as-admin();
     callback cancel();
     property <length> size: Math.max(150px, Math.min(300px, root.height - 48px));
     property <length> hole: root.size * 0.135;
@@ -2280,7 +2296,7 @@ component DiskPage {
                 height: self.preferred-height;
                 if root.disk.zoomed: Label {
                     text: "←";
-                    color: Theme.accent;
+                    color: Theme.link;
                     horizontal-alignment: center;
                 }
                 Label {
@@ -2295,8 +2311,12 @@ component DiskPage {
                     horizontal-alignment: center;
                 }
             }
+            // Centred in the chart's room.
             if !root.disk.scanned: VerticalLayout {
-                alignment: center;
+                x: 12px;
+                y: (parent.height - self.height) / 2;
+                width: parent.width - 24px;
+                height: self.preferred-height;
                 spacing: 8px;
                 Muted {
                     text: root.disk.progress-text;
@@ -2359,7 +2379,7 @@ component DiskPage {
                         }
                         Label {
                             text: c;
-                            color: i < root.disk.crumbs.length - 1 ? Theme.accent : Theme.fg;
+                            color: i < root.disk.crumbs.length - 1 ? Theme.link : Theme.fg;
                             font-weight: i < root.disk.crumbs.length - 1 ? Theme.weight : (Theme.picnic ? 800 : 700);
                             accessible-role: button;
                             accessible-action-default => {
@@ -2388,8 +2408,13 @@ component DiskPage {
                     }
                 }
             }
-            Muted {
+            if root.disk.error == "": Muted {
                 text: root.disk.scanning && root.disk.scanned ? root.disk.progress-text : root.disk.space;
+                font-size: Theme.small;
+            }
+            if root.disk.error != "": Label {
+                text: root.disk.error;
+                color: Theme.negative;
                 font-size: Theme.small;
             }
             for r[i] in root.disk.rows: Rectangle {
@@ -2411,8 +2436,50 @@ component DiskPage {
                         text: r.name;
                         font-size: Theme.small;
                         font-weight: r.hovered ? (Theme.picnic ? 800 : 700) : Theme.weight;
-                        horizontal-stretch: 1;
+                        horizontal-stretch: r.admin ? 0 : 1;
                         overflow: elide;
+                    }
+                    if r.admin: VerticalLayout {
+                        alignment: center;
+                        admin := Rectangle {
+                            height: 18px;
+                            width: admin-row.preferred-width;
+                            accessible-role: button;
+                            accessible-label: "Scan as admin";
+                            accessible-action-default => {
+                                root.scan-as-admin();
+                            }
+                            ButtonFace {
+                                hover: admin-area.has-hover;
+                            }
+                            admin-row := HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                spacing: 4px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    GlyphIcon {
+                                        glyph: Glyph.lock;
+                                        size: 10px;
+                                    }
+                                }
+                                Label {
+                                    text: "Scan as admin";
+                                    font-size: Theme.small;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            admin-area := Clickable {
+                                width: 100%;
+                                height: 100%;
+                                clicked => {
+                                    root.scan-as-admin();
+                                }
+                            }
+                        }
+                    }
+                    if r.admin: Rectangle {
+                        horizontal-stretch: 1;
                     }
                     Label {
                         text: r.size;
@@ -2432,23 +2499,44 @@ component DiskPage {
                         root.row-clicked(i);
                     }
                 }
+                if r.tip != "": Rectangle {
+                    Tooltip {
+                        TipCard {
+                            inset: 8px;
+                            Label {
+                                text: r.name + " · " + r.size;
+                                font-size: Theme.small;
+                                font-weight: Theme.picnic ? 800 : 700;
+                            }
+                            Muted {
+                                width: 260px;
+                                text: r.tip;
+                                font-size: Theme.small;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+    // Kept in the chart's column, off the list beside it.
     if touch.has-hover && root.disk.tip-title != "": TipCard {
         inset: 0;
-        x: Math.min(root.width - self.width, touch.mouse-x + 14px);
-        y: chart.y + touch.mouse-y + 18px;
-        width: self.preferred-width;
+        width: Math.min(self.preferred-width, chart.width);
         height: self.preferred-height;
+        x: Math.max(0, Math.min(chart.width - self.width, touch.mouse-x + 14px));
+        y: chart.y + touch.mouse-y + 18px;
         Label {
             text: root.disk.tip-title;
             font-size: Theme.small;
             font-weight: Theme.picnic ? 800 : 700;
+            wrap: word-wrap;
         }
         if root.disk.tip-detail != "": Muted {
             text: root.disk.tip-detail;
             font-size: Theme.small;
+            wrap: word-wrap;
         }
     }
 }
@@ -3669,6 +3757,7 @@ export component MainWindow inherits Window {
     callback disk-crumb(int);
     callback drive-chosen(int);
     callback rescan();
+    callback scan-as-admin();
     callback cancel-scan();
     in property <[Tile]> tiles;
     in property <[Row]> rows;
@@ -3999,6 +4088,9 @@ export component MainWindow inherits Window {
                                     }
                                     rescan => {
                                         root.rescan();
+                                    }
+                                    scan-as-admin => {
+                                        root.scan-as-admin();
                                     }
                                     cancel => {
                                         root.cancel-scan();

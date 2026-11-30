@@ -324,17 +324,10 @@ impl Reader {
                 let used: Vec<_> = app.cgroups.iter().filter_map(|g| gpu.apps.get(g)).collect();
                 (!used.is_empty()).then(|| used.into_iter().map(f).sum::<f64>())
             };
-            // Its clients' busy % on the Intel or AMD GPU, summed over its groups. Unknown when
-            // some process couldn't be read and none read was busy (KWin, whose own fds are closed).
-            let igpu_memory = igpu.as_ref().and_then(|r| {
-                let used: Vec<_> = app
-                    .cgroups
-                    .iter()
-                    .filter_map(|g| r.usage.apps.get(g))
-                    .collect();
-                (!used.is_empty()).then(|| used.iter().map(|u| u.memory_bytes).sum())
-            });
-            let (igpu_percent, igpu_unreadable) = match &igpu {
+            // Its clients' busy % on the Intel or AMD GPU and their memory, summed over its
+            // groups. Busy is unknown when some process couldn't be read and none read was busy
+            // (KWin, whose own fds are closed).
+            let (igpu_percent, igpu_unreadable, igpu_memory) = match &igpu {
                 Some(r) => {
                     let used: Vec<_> = app
                         .cgroups
@@ -342,14 +335,16 @@ impl Reader {
                         .filter_map(|g| r.usage.apps.get(g))
                         .collect();
                     let busy: f64 = used.iter().map(|u| u.busy_percent).sum();
+                    let memory =
+                        (!used.is_empty()).then(|| used.iter().map(|u| u.memory_bytes).sum());
                     let unreadable = app.cgroups.iter().any(|g| r.unreadable.contains(g));
                     match (used.is_empty(), unreadable && busy == 0.0) {
-                        (_, true) => (None, true),
-                        (true, false) => (None, false),
-                        (false, false) => (Some(busy.min(100.0) as f32), false),
+                        (_, true) => (None, true, memory),
+                        (true, false) => (None, false, memory),
+                        (false, false) => (Some(busy.min(100.0) as f32), false, memory),
                     }
                 }
-                None => (None, false),
+                None => (None, false, None),
             };
             let (mut parts, mut unattributed_ram, mut unattributed_swap) = (Vec::new(), 0, 0);
             let (mut over_charge, mut unreadable) = (0, Vec::new());
@@ -567,6 +562,7 @@ fn igpu_total(r: IgpuReading) -> Igpu {
         vendor: r.vendor.into(),
         percent: r.usage.busy_percent as f32,
         whole_device: r.usage.whole_device,
+        dedicated: r.usage.apps.values().map(|a| a.dedicated_bytes).sum(),
     }
 }
 

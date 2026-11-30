@@ -136,6 +136,12 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   drive is scanned off the UI thread, staying on one filesystem; its last scan is saved and shown
   at once with "scanned N ago", and scanned again only on Rescan or when the saved one is over a
   day old, never at every start. Seb, 2026-11-30.
+- **Scan as admin (mockup approved, #96):** a small "🔒 Scan as admin" button on the Disk page's
+  Other used space row, shown while that space is at least 1% of the drive and the scan wasn't
+  already made as admin. A click asks for the admin password with pkexec and rescans the drive
+  as root: SebWatch runs itself with `--scan-disk <drive>` under pkexec, which sends its
+  progress and then the scan back over a pipe; no daemon, nothing else runs as root. A
+  dismissed password prompt changes nothing; a refusal says so. Seb, 2026-11-30.
 - **No tutorial or hint text in the UI:** controls must be clear from their design (pointer
   cursor, hover outline, a back arrow), never from a line explaining how to use them. Seb,
   2026-11-30.

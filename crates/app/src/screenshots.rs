@@ -431,11 +431,13 @@ fn screenshots() {
         shot.pointer(4.0, 4.0, false);
         ui.set_page(1);
         shot.save(&shot.render(), &dir.join(format!("page-gpu-{name}.png")));
-        let (mount, tree) = crate::disk::tests::sample();
+        // 140 GB in folders this account can't open: Scan as admin shows.
+        let (mut mount, mut scan) = crate::disk::tests::sample();
+        (mount.used, scan.used) = (552 << 30, 552 << 30);
         crate::DISK.set(Default::default());
         crate::DISK.with_borrow_mut(|d| {
             d.set_drives(vec![mount.clone()]);
-            d.finished("/".into(), Some(tree), Instant::now());
+            d.add("/".into(), scan);
         });
         crate::setup_pages(&ui, 2, vec![mount.clone()], None, |_| {});
         shot.render();
@@ -466,10 +468,20 @@ fn screenshots() {
             &dir.join(format!("page-disk-zoomed-{name}.png")),
         );
         if choice == ThemeChoice::Light {
+            // Back out, over the Other used space row: what it holds.
+            ui.invoke_disk_crumb(0);
+            shot.render();
+            let admin = ElementHandle::find_by_accessible_label(&ui, "Scan as admin")
+                .next()
+                .expect("Scan as admin on the Other used space row");
+            let (at, size) = (admin.absolute_position(), admin.size());
+            shot.pointer(at.x - 30.0, at.y + size.height / 2.0, false);
+            shot.wait(Duration::from_millis(1200));
+            shot.save(&shot.render(), &dir.join("page-disk-admin-light.png"));
             crate::DISK.set(Default::default());
             crate::DISK.with_borrow_mut(|d| {
                 d.set_drives(vec![mount]);
-                d.start();
+                d.start(crate::disk::Ask::IfOld, std::time::SystemTime::now());
             });
             crate::show_disk(&ui);
             shot.save(&shot.render(), &dir.join("page-disk-scanning-light.png"));

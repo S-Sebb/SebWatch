@@ -2,6 +2,7 @@
 //! kept in `$XDG_CONFIG_HOME/sebwatch/settings` as `theme=<name>`, `sort=<column>[ ascending]`,
 //! `size=<width>x<height>` (logical pixels), `update-check=off`, `page=<ram|gpu|disk>` and
 //! `drive=<mount point>` lines.
+
 use std::path::PathBuf;
 
 use crate::ThemeChoice;

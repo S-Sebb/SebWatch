@@ -2,8 +2,9 @@
 //!
 //! Each open DRM file is a client with an id (`drm-client-id`), cumulative busy time per engine
 //! (`drm-engine-<name>`, ns) and its memory (`drm-resident-<region>`, else `drm-total-<region>`,
-//! else the older `drm-memory-<region>`). Two reads one refresh apart give each engine's busy share. A client
-//! shared by several fds or processes counts once, for the first process that holds it.
+//! else the older `drm-memory-<region>`), the card's own memory (`vram*`, `local*` regions)
+//! apart from what it holds in RAM. Two reads one refresh apart give each engine's busy share.
+//! A client shared by several fds or processes counts once, for the first process that holds it.
 //! Only the user's own processes are read: another user's fds are closed to us.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -125,6 +126,8 @@ struct Client {
     /// Busy ns and the number of engines of that class (`drm-engine-capacity-<name>`, default 1).
     engines: BTreeMap<String, (u64, u64)>,
     memory: u64,
+    /// The part of `memory` in the card's own memory.
+    dedicated: u64,
 }
 
 /// The device's clients, keyed by `drm-client-id`.
@@ -143,12 +146,16 @@ struct Fdinfo {
     id: u64,
     engines: BTreeMap<String, (u64, u64)>,
     memory: u64,
+    /// The part of `memory` in the card's own memory.
+    dedicated: u64,
 }
 
 fn parse_fdinfo(text: &str, pdev: &str) -> Option<Fdinfo> {
     let (mut id, mut on_device) = (None, false);
     let mut engines = BTreeMap::<String, (u64, u64)>::new();
-    let (mut resident, mut total, mut legacy) = (None::<u64>, None::<u64>, 0);
+    // Per kind of region: [held in RAM, the card's own].
+    let (mut resident, mut total, mut legacy) = (None::<[u64; 2]>, None::<[u64; 2]>, [0; 2]);
+    let own = |region: &str| usize::from(region.starts_with("vram") || region.starts_with("local"));
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -163,19 +170,21 @@ fn parse_fdinfo(text: &str, pdev: &str) -> Option<Fdinfo> {
         } else if let Some(name) = key.strip_prefix("drm-engine-") {
             let ns = value.strip_suffix(" ns")?.parse().ok()?;
             engines.entry(name.into()).or_insert((0, 1)).0 = ns;
-        } else if key.starts_with("drm-resident-") {
-            *resident.get_or_insert(0) += bytes(value)?;
-        } else if key.starts_with("drm-total-") {
-            *total.get_or_insert(0) += bytes(value)?;
-        } else if key.starts_with("drm-memory-") {
-            legacy += bytes(value)?;
+        } else if let Some(region) = key.strip_prefix("drm-resident-") {
+            resident.get_or_insert_default()[own(region)] += bytes(value)?;
+        } else if let Some(region) = key.strip_prefix("drm-total-") {
+            total.get_or_insert_default()[own(region)] += bytes(value)?;
+        } else if let Some(region) = key.strip_prefix("drm-memory-") {
+            legacy[own(region)] += bytes(value)?;
         }
     }
     on_device.then_some(())?;
+    let [shared, dedicated] = resident.or(total).unwrap_or(legacy);
     Some(Fdinfo {
         id: id?,
         engines,
-        memory: resident.or(total).unwrap_or(legacy),
+        memory: shared + dedicated,
+        dedicated,
     })
 }
 
@@ -263,6 +272,7 @@ impl Scanner {
                     group,
                     engines: info.engines,
                     memory: info.memory,
+                    dedicated: info.dedicated,
                 };
                 sample.clients.insert(info.id, client);
             }
@@ -299,8 +309,10 @@ pub struct Usage {
 pub struct AppUsage {
     /// The busiest engine's busy %, summed over the group's clients.
     pub busy_percent: f64,
-    /// The clients' memory in bytes now. Integrated GPUs keep it in RAM.
+    /// The clients' memory in bytes now. Integrated GPUs keep it all in RAM.
     pub memory_bytes: u64,
+    /// The part of `memory_bytes` in a discrete card's own memory.
+    pub dedicated_bytes: u64,
 }
 
 /// Busy shares between `prev` and `cur`. A client new since `prev` shows no busy time this
@@ -308,11 +320,12 @@ pub struct AppUsage {
 pub fn usage(prev: &Sample, cur: &Sample, elapsed: Duration) -> Usage {
     let ns = elapsed.as_nanos() as f64;
     // Busy share per engine, per group and for the whole device.
-    let mut groups = BTreeMap::<&Path, (BTreeMap<&str, f64>, u64)>::new();
+    let mut groups = BTreeMap::<&Path, (BTreeMap<&str, f64>, u64, u64)>::new();
     let mut device = BTreeMap::<&str, f64>::new();
     for (id, client) in &cur.clients {
-        let (busy, memory) = groups.entry(&client.group).or_default();
+        let (busy, memory, dedicated) = groups.entry(&client.group).or_default();
         *memory += client.memory;
+        *dedicated += client.dedicated;
         let Some(before) = prev.clients.get(id) else {
             busy.entry("").or_default();
             continue;
@@ -346,10 +359,11 @@ pub fn usage(prev: &Sample, cur: &Sample, elapsed: Duration) -> Usage {
         whole_device: cur.whole.is_some(),
         apps: groups
             .into_iter()
-            .map(|(group, (busy, memory_bytes))| {
+            .map(|(group, (busy, memory_bytes, dedicated_bytes))| {
                 let usage = AppUsage {
                     busy_percent: busiest(&busy),
                     memory_bytes,
+                    dedicated_bytes,
                 };
                 (group.to_path_buf(), usage)
             })
@@ -429,11 +443,14 @@ mod tests {
         // amdgpu before 6.x: only drm-memory-*.
         let amd = "drm-driver:\tamdgpu\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t5\n\
                    drm-memory-vram:\t2 MiB\ndrm-memory-gtt:\t512 KiB\ndrm-engine-gfx:\t10 ns\n";
-        assert_eq!(parse_fdinfo(amd, PDEV).unwrap().memory, 2560 * 1024);
+        let amd = parse_fdinfo(amd, PDEV).unwrap();
+        // The VRAM part is the card's own.
+        assert_eq!((amd.memory, amd.dedicated), (2560 * 1024, 2 << 20));
         // A driver that gives only totals: the total, summed over its regions.
         let total = "drm-driver:\txe\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t9\n\
                      drm-total-gtt:\t3 MiB\ndrm-total-system:\t1 MiB\n";
-        assert_eq!(parse_fdinfo(total, PDEV).unwrap().memory, 4 << 20);
+        let total = parse_fdinfo(total, PDEV).unwrap();
+        assert_eq!((total.memory, total.dedicated), (4 << 20, 0));
     }
 
     #[test]

@@ -386,6 +386,7 @@ pub fn snapshot() -> Snapshot {
             vendor: "Intel".into(),
             percent: 14.0,
             whole_device: true,
+            dedicated: 0,
         }),
         vram: Some((b(0.3, G), b(8.0, G))),
         gpu_asleep: false,

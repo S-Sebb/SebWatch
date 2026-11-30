@@ -24,7 +24,7 @@ pub struct Mount {
 const SMALLEST: u64 = 1 << 30;
 
 /// Disk filesystems in `/proc/self/mounts`: on a block device, not a loop device (snaps), each
-/// device once, at its first mount point (btrfs subvolumes and bind mounts share it).
+/// device and btrfs subvolume once, at its first mount point (bind mounts share it).
 pub fn mounts() -> Vec<Mount> {
     let text = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
     parse_mounts(&text)
@@ -41,15 +41,16 @@ pub fn mounts() -> Vec<Mount> {
         .collect()
 }
 
-/// (device, mount point, type) of each disk filesystem, each device once.
+/// (device, mount point, type) of each disk filesystem, each device and subvolume once.
 fn parse_mounts(text: &str) -> Vec<(String, PathBuf, String)> {
     let mut seen = HashSet::new();
     text.lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let (device, path, fs_type) = (fields.next()?, fields.next()?, fields.next()?);
+            let subvol = fields.next()?.split(',').find(|o| o.starts_with("subvol="));
             let disk = device.starts_with("/dev/") && !device.starts_with("/dev/loop");
-            (disk && seen.insert(device.to_string())).then(|| {
+            (disk && seen.insert((device, subvol))).then(|| {
                 // Spaces in mount points are written as \040.
                 let path = path.replace("\\040", " ");
                 (device.into(), PathBuf::from(path), fs_type.into())
@@ -117,15 +118,16 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Folder> {
 }
 
 fn walk(dir: &Path, device: u64, linked: &mut HashSet<u64>, progress: &Progress) -> Option<Folder> {
-    if progress.cancel.load(Ordering::Relaxed) {
-        return None;
-    }
     let mut folder = Folder {
         // `/` has no file name; `scan` names the top folder anyway.
         name: dir.file_name().unwrap_or_default().to_string_lossy().into(),
         ..Folder::default()
     };
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        // Per entry: a folder of a million files alone takes seconds.
+        if progress.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if meta.dev() != device {
             continue;
@@ -162,13 +164,16 @@ mod tests {
                     /dev/nvme0n1p2 / ext4 rw 0 0\n\
                     tmpfs /tmp tmpfs rw 0 0\n\
                     /dev/loop3 /snap/core22/1 squashfs ro 0 0\n\
-                    /dev/sda1 /mnt/My\\040Disk btrfs rw 0 0\n\
-                    /dev/sda1 /home btrfs rw 0 0\n";
+                    /dev/sda1 /mnt/My\\040Disk btrfs rw,subvol=/@ 0 0\n\
+                    /dev/sda1 /home btrfs rw,subvol=/@home 0 0\n\
+                    /dev/sda1 /srv/home btrfs rw,subvol=/@home 0 0\n\
+                    /dev/nvme0n1p2 /var/bind ext4 rw 0 0\n";
         assert_eq!(
             parse_mounts(text),
             [
                 ("/dev/nvme0n1p2".into(), "/".into(), "ext4".into()),
                 ("/dev/sda1".into(), "/mnt/My Disk".into(), "btrfs".into()),
+                ("/dev/sda1".into(), "/home".into(), "btrfs".into()),
             ]
         );
     }

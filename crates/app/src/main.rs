@@ -25,7 +25,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use slint::{ComponentHandle, Model, ModelRc, RenderingState, VecModel, Weak};
 
@@ -371,14 +371,28 @@ pub enum Chosen {
     Drive(PathBuf),
 }
 
-/// The Disk page as it is now.
+/// The Disk page as it is now. Its lists change in place: a new list would make new rows, and a
+/// hovered row would lose its tooltip at every refresh.
 fn show_disk(window: &MainWindow) {
-    window.set_disk(DISK.with_borrow_mut(|d| d.render(Instant::now())));
+    let mut new = DISK.with_borrow_mut(|d| d.render(SystemTime::now()));
+    let old = window.get_disk();
+    fn keep<T: Clone + PartialEq + 'static>(old: ModelRc<T>, new: &mut ModelRc<T>) {
+        let items = new.iter().collect();
+        *new = refill(&old, items).unwrap_or(old);
+    }
+    keep(old.drives, &mut new.drives);
+    keep(old.arcs, &mut new.arcs);
+    keep(old.crumbs, &mut new.crumbs);
+    keep(old.rows, &mut new.rows);
+    window.set_disk(new);
 }
 
-/// Scans the chosen drive off the UI thread, if no scan runs, showing its progress until it ends.
-fn scan(window: &MainWindow) {
-    let Some((path, progress)) = DISK.with_borrow_mut(|d| d.start()) else {
+/// Scans the chosen drive off the UI thread if `ask` calls for it, showing its progress until it
+/// ends; then the drive the Disk page shows, if it needs one.
+fn scan(window: &MainWindow, ask: disk::Ask) {
+    let Some((path, progress, admin)) = DISK.with_borrow_mut(|d| d.start(ask, SystemTime::now()))
+    else {
+        show_disk(window);
         return;
     };
     let weak = window.as_weak();
@@ -393,28 +407,41 @@ fn scan(window: &MainWindow) {
             },
         )
     });
+    let ended = |window: &MainWindow, path, ended| {
+        SCAN_TICKS.with(|ticks| ticks.stop());
+        DISK.with_borrow_mut(|d| d.finished(path, ended));
+        if window.get_page() == 2 {
+            scan(window, disk::Ask::IfOld);
+        } else {
+            show_disk(window);
+        }
+    };
     let weak = window.as_weak();
     // A deep folder tree recurses deep.
     let spawned = std::thread::Builder::new()
         .name("disk scan".into())
         .stack_size(64 << 20)
-        .spawn(move || {
-            let tree = sebwatch_core::disk::scan(&path, &progress);
-            let _ = weak.upgrade_in_event_loop(move |window| {
-                SCAN_TICKS.with(|ticks| ticks.stop());
-                DISK.with_borrow_mut(|d| d.finished(path, tree, Instant::now()));
-                show_disk(&window);
-            });
+        .spawn({
+            let path = path.clone();
+            move || {
+                let result = disk::run(&path, &progress, admin);
+                let _ = weak.upgrade_in_event_loop(move |window| ended(&window, path, result));
+            }
         });
-    if let Err(error) = spawned {
-        eprintln!("sebwatch: cannot start the disk scan: {error}");
+    match spawned {
+        Ok(_) => show_disk(window),
+        Err(error) => ended(
+            window,
+            path,
+            disk::Ended::Failed(format!("Can't start the scan: {error}.")),
+        ),
     }
-    show_disk(window);
 }
 
 /// The bars card's pages: switching them, and the Disk page's drives, scans and zoom. A drive is
-/// scanned when the Disk page first shows it and on Rescan. `chosen` gets the page or drive the
-/// user picks; `drives` are the mounted drives, `saved` the one picked last time.
+/// scanned when the Disk page shows it without a scan or with one a day old, and on Rescan.
+/// `chosen` gets the page or drive the user picks; `drives` are the mounted drives, `saved` the
+/// one picked last time.
 fn setup_pages(
     window: &MainWindow,
     page: i32,
@@ -430,10 +457,9 @@ fn setup_pages(
     });
     let chosen = Rc::new(chosen);
     let open = |window: &MainWindow| {
-        if window.get_page() == 2 && DISK.with_borrow(|d| d.unscanned()) {
-            scan(window);
+        if window.get_page() == 2 {
+            scan(window, disk::Ask::IfOld);
         }
-        show_disk(window);
     };
     window.set_page(page);
     open(window);
@@ -457,7 +483,9 @@ fn setup_pages(
         chosen(Chosen::Drive(path));
     });
     let weak = window.as_weak();
-    window.on_rescan(move || scan(&weak.unwrap()));
+    window.on_rescan(move || scan(&weak.unwrap(), disk::Ask::Again));
+    let weak = window.as_weak();
+    window.on_scan_as_admin(move || scan(&weak.unwrap(), disk::Ask::Admin));
     window.on_cancel_scan(|| DISK.with_borrow_mut(|d| d.cancel()));
     // Pointer and clicks: shown again only when they change something.
     let act = {
@@ -571,6 +599,14 @@ fn save_size(component: &MainWindow) {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    // The root half of Scan as admin, under pkexec.
+    if std::env::args().nth(1).as_deref() == Some(disk::SERVE) {
+        let drive = PathBuf::from(std::env::args_os().nth(2).unwrap_or_default());
+        std::process::exit(i32::from(!disk::serve(
+            &drive,
+            &mut std::io::stdout().lock(),
+        )));
+    }
     let shortcut = match std::env::args().nth(1).as_deref() {
         Some("--bind-win-esc") => Some(kde::bind_win_esc()),
         Some("--unbind-win-esc") => Some(kde::unbind_win_esc()),
@@ -659,10 +695,18 @@ fn main() -> Result<(), slint::PlatformError> {
         },
     );
 
+    let drives = sebwatch_core::disk::mounts();
+    DISK.with_borrow_mut(|d| {
+        for drive in &drives {
+            if let Some(scan) = disk::Scan::load(&drive.path) {
+                d.add(drive.path.clone(), scan);
+            }
+        }
+    });
     setup_pages(
         &window,
         settings::page(),
-        sebwatch_core::disk::mounts(),
+        drives,
         settings::drive(),
         |chosen| match chosen {
             Chosen::Page(page) => settings::save_page(page),
