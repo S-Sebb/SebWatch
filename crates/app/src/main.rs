@@ -117,7 +117,14 @@ fn end(window: &MainWindow, kill: bool) {
         }
         Err(why) => {
             let verb = if kill { "kill" } else { "end" };
-            window.set_strip(format!("Could not {verb} {}: {why}.", selected.name).into());
+            window.set_strip(
+                format!(
+                    "Could not {verb} {}: {}.",
+                    selected.name,
+                    why.trim_end_matches('.')
+                )
+                .into(),
+            );
             window.set_strip_error(true);
         }
     }

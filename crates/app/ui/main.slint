@@ -410,26 +410,56 @@ component InfoLine {
     }
 }
 
+// What a button reacts to: a click, which also focuses it, and keys while it has the focus.
+// The FocusScope lies over the TouchArea and must not take focus on a press itself: that
+// swallows the first click on a button without focus (#99).
+component Clickable {
+    callback clicked();
+    callback key-pressed(KeyEvent) -> EventResult;
+    callback focus-gained(FocusReason);
+    out property <bool> has-hover: touch.has-hover;
+    out property <bool> pressed: touch.pressed;
+    out property <bool> has-focus: scope.has-focus;
+    public function take-focus() {
+        scope.focus();
+    }
+    touch := TouchArea {
+        clicked => {
+            scope.focus();
+            root.clicked();
+        }
+    }
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            root.key-pressed(event)
+        }
+        focus-gained(reason) => {
+            root.focus-gained(reason);
+        }
+    }
+}
+
 // Opens the popup on a click, Enter or Space, with a focus frame only after a key.
 component InfoTrigger {
     callback open(bool);
     in property <bool> keyboard;
-    out property <bool> has-hover: touch.has-hover;
+    out property <bool> has-hover: area.has-hover;
     accessible-role: button;
     accessible-action-default => {
         root.open(false);
     }
     @children
-    if scope.has-focus && root.keyboard: FocusRing {
+    if area.has-focus && root.keyboard: FocusRing {
         width: 100%;
         height: 100%;
     }
-    touch := TouchArea {
+    area := Clickable {
+        width: 100%;
+        height: 100%;
         clicked => {
             root.open(false);
         }
-    }
-    scope := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Return || event.text == " " {
                 root.open(true);
@@ -439,7 +469,7 @@ component InfoTrigger {
         }
     }
     public function take-focus() {
-        scope.focus();
+        area.take-focus();
     }
 }
 
@@ -938,14 +968,14 @@ component MenuButton {
         root.chosen(choice);
         menu.close();
         if root.keyboard {
-            scope.focus();
+            area.take-focus();
         }
     }
 
     Rectangle {
-        background: touch.pressed ? Theme.selection : touch.has-hover ? Theme.hover : transparent;
+        background: area.pressed ? Theme.selection : area.has-hover ? Theme.hover : transparent;
         border-radius: Theme.picnic ? 0 : 3px;
-        border-width: touch.has-hover && !Theme.picnic ? 1px : 0;
+        border-width: area.has-hover && !Theme.picnic ? 1px : 0;
         border-color: Theme.accent;
     }
 
@@ -957,16 +987,16 @@ component MenuButton {
         height: Theme.picnic ? 3px : 1.5px;
         background: Theme.fg;
     }
-    if scope.has-focus && root.keyboard: FocusRing {
+    if area.has-focus && root.keyboard: FocusRing {
         width: 100%;
         height: 100%;
     }
-    touch := TouchArea {
+    area := Clickable {
+        width: 100%;
+        height: 100%;
         clicked => {
             root.open(false);
         }
-    }
-    scope := FocusScope {
         focus-gained(reason) => {
             root.keyboard = reason == FocusReason.tab-navigation || root.keyboard;
         }
@@ -1027,7 +1057,7 @@ component MenuButton {
                         } else if event.text == Key.Escape {
                             menu.close();
                             if root.keyboard {
-                                scope.focus();
+                                area.take-focus();
                             }
                         } else {
                             return reject;
@@ -1187,7 +1217,7 @@ component PushButton {
 
     public function focus-button() {
         root.keyboard = true;
-        scope.focus();
+        area.take-focus();
     }
 
     if Theme.picnic: Rectangle {
@@ -1196,10 +1226,10 @@ component PushButton {
         background: #5B331C30;
     }
     Rectangle {
-        background: root.danger ? Theme.negative : root.on ? Theme.selection : touch.has-hover ? Theme.hover : Theme.button;
+        background: root.danger ? Theme.negative : root.on ? Theme.selection : area.has-hover ? Theme.hover : Theme.button;
         border-width: Theme.picnic ? 2px : 1px;
         border-radius: Theme.picnic ? 0 : 3px;
-        border-color: root.danger ? (Theme.picnic ? Theme.outline : Theme.negative) : root.on || touch.has-hover ? Theme.accent : Theme.button-line;
+        border-color: root.danger ? (Theme.picnic ? Theme.outline : Theme.negative) : root.on || area.has-hover ? Theme.accent : Theme.button-line;
     }
     HorizontalLayout {
         padding-left: 10px;
@@ -1218,17 +1248,17 @@ component PushButton {
             font-weight: Theme.picnic ? 800 : Theme.weight;
         }
     }
-    if scope.has-focus && root.keyboard: FocusRing {
+    if area.has-focus && root.keyboard: FocusRing {
         width: 100%;
         height: 100%;
     }
-    touch := TouchArea {
+    area := Clickable {
+        width: 100%;
+        height: 100%;
         clicked => {
             root.keyboard = false;
             root.clicked();
         }
-    }
-    scope := FocusScope {
         focus-gained(reason) => {
             root.keyboard = reason == FocusReason.tab-navigation || root.keyboard;
         }

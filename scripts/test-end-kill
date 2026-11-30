@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Selecting, pausing, End and Kill (#42, #63): the unit tests for the target choice and the
-# selection, an end-to-end test that ends and kills throwaway processes it starts in
-# `systemd-run --user --scope` (nothing else is touched), the AT-SPI checks on a headless KWin,
-# and offscreen screenshots in target/shots-end-kill. Nothing shows on the desktop. One line
-# per check; full logs in target/logs/.
+# selection, one pointer click on each kind of button (#99), an end-to-end test that ends and
+# kills throwaway processes it starts in `systemd-run --user --scope` (nothing else is touched),
+# the AT-SPI checks on a headless KWin, and offscreen screenshots in target/shots-end-kill.
+# Nothing shows on the desktop. One line per check; full logs in target/logs/.
 set -u
 cd "$(dirname "$0")/.."
 
@@ -28,6 +28,7 @@ step() { # name timeout command...
 
 step end-kill-build 900 cargo test -p sebwatch --no-run
 step end-kill-unit 300 cargo test -p sebwatch --bin sebwatch -- ending:: model::
+step end-kill-pointer 120 cargo test -p sebwatch --bin sebwatch -- --exact screenshots::one_click_acts
 step end-kill-e2e 120 cargo test -p sebwatch --bin sebwatch -- --ignored --exact \
     ending::tests::ends_and_kills_throwaway_processes
 if timeout 400 scripts/a11y >"$logs/end-kill-a11y.log" 2>&1; then

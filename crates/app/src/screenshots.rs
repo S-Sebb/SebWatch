@@ -14,6 +14,8 @@ use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferTyp
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel};
 
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+
 use crate::{MainWindow, Theme, ThemeChoice};
 
 struct Offscreen {
@@ -649,11 +651,9 @@ fn screenshots() {
     shot.save(&shot.render(), &dir.join("live-light.png"));
 }
 
-/// #86: a bar segment's hover ring and tooltip stay while the pointer rests on it through
-/// refreshes. #88: a click on it selects its app's row, scrolled into view. The only test here
-/// that runs by default, so the only one in a plain `cargo test` to set the platform.
-#[test]
-fn bar_section_hover_and_click() {
+/// The sample in Breeze Dark, 1000 by 844, for the tests that run by default; each test runs on
+/// a thread of its own, so each sets the platform.
+fn sample_window() -> (Shot, MainWindow) {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let now = Rc::new(Cell::new(Duration::ZERO));
     slint::platform::set_platform(Box::new(Offscreen {
@@ -680,6 +680,14 @@ fn bar_section_hover_and_click() {
     );
     ui.show().unwrap();
     window.set_size(PhysicalSize::new(shot.width, shot.height));
+    (shot, ui)
+}
+
+/// #86: a bar segment's hover ring and tooltip stay while the pointer rests on it through
+/// refreshes. #88: a click on it selects its app's row, scrolled into view.
+#[test]
+fn bar_section_hover_and_click() {
+    let (shot, ui) = sample_window();
     let theme = ui.global::<Theme>();
     let android = theme.get_series().row_data(1).unwrap();
     let (x, y) = find(&shot.render(), shot.width, android);
@@ -734,11 +742,11 @@ fn bar_section_hover_and_click() {
 
     // In the shortest window the page scrolls to the row too: its swatch, left of the name,
     // comes into sight.
-    window.set_size(PhysicalSize::new(shot.width, 480));
+    shot.window.set_size(PhysicalSize::new(shot.width, 480));
     let short = Shot {
         height: 480,
         now: shot.now.clone(),
-        window: window.clone(),
+        window: shot.window.clone(),
         ..shot
     };
     let swatch = |pixels: &[Rgb8Pixel]| {
@@ -749,6 +757,60 @@ fn bar_section_hover_and_click() {
     short.pointer(x, y, true);
     assert_eq!(ui.get_current(), 1);
     assert!(swatch(&short.render()), "the row scrolled into sight");
+}
+
+/// #99: one pointer click on a button acts, though it hasn't the focus: the menu button opens
+/// the theme menu, the ⓘ button the swap popup, Kill its question, and the question's Kill
+/// kills. Each click lands on the middle of the laid-out button, wherever the fonts put it.
+/// Nothing is signalled: the plan looks in an empty /proc of the test's own, and the strip says
+/// why.
+#[test]
+fn one_click_acts() {
+    let (shot, ui) = sample_window();
+    let click = |label: &str| {
+        let button = ElementHandle::find_by_accessible_label(&ui, label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("a button labelled {label}"));
+        let (at, size) = (button.absolute_position(), button.size());
+        shot.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, true);
+    };
+    let theme = ui.global::<Theme>();
+    let popup = |pixels: &[Rgb8Pixel]| {
+        pixels
+            .iter()
+            .filter(|&&p| same(p, theme.get_popup()))
+            .count()
+    };
+    let closed = popup(&shot.render());
+    for label in ["Menu", "Memory pressure and swap"] {
+        click(label);
+        assert!(
+            popup(&shot.render()) > closed + 5000,
+            "one click on {label} opens it"
+        );
+        shot.tap(Key::Escape);
+        assert_eq!(popup(&shot.render()), closed, "Escape closes {label}");
+    }
+
+    toggle(&ui, "Android emulator");
+    ui.invoke_pick(2);
+    assert_eq!(ui.get_end_full(), "qemu-system-x86_64 (4130176)");
+    let proc = tempfile::tempdir().unwrap();
+    crate::ENDING.with_borrow_mut(|e| e.system.proc_root = proc.path().into());
+    click(&format!("Kill {}", ui.get_end_name()));
+    let question = format!("Kill {}?", ui.get_end_full());
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, &question)
+            .next()
+            .is_some(),
+        "one click on Kill opens the question"
+    );
+    click("Kill");
+    assert_eq!(
+        ui.get_strip(),
+        "Could not kill qemu-system-x86_64: Nothing to end: it has exited.",
+        "one click on the question's Kill acts"
+    );
 }
 
 /// `scripts/bench processes`: the CPU one refresh costs, reading and showing it, with the app

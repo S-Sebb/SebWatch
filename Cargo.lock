@@ -3699,11 +3699,13 @@ dependencies = [
 name = "sebwatch"
 version = "0.2.1"
 dependencies = [
+ "i-slint-backend-testing",
  "libc",
  "png",
  "sebwatch-core",
  "slint",
  "slint-build",
+ "tempfile",
  "zbus",
 ]
 

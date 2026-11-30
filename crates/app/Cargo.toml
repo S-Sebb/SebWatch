@@ -18,3 +18,6 @@ slint-build = "1.18"
 # Offscreen screenshots (`scripts/screenshots`): the software renderer draws without a display.
 slint = { version = "1.18", default-features = false, features = ["software-renderer-systemfonts", "software-renderer-path"] }
 png = "0.18"
+# Finds elements by their accessible label for pointer tests; its version is Slint's.
+i-slint-backend-testing = "=1.18.1"
+tempfile = "3"
