@@ -3,11 +3,15 @@
 //! Order: a running Android emulator gets its own name; then the `.desktop` file of the desktop
 //! or Flatpak id in the leaf name; then the unit file's `Description=`, or for a `systemd-run`
 //! unit (whose Description is its command line) the program it runs; then the cleaned name.
-//! Everything is read from files, once per leaf name.
+//! Everything is read from files, once per leaf name. Files are found by the leaf's own bytes:
+//! a leaf that isn't UTF-8 has no desktop or unit file (systemd escapes unit names), so it is
+//! named from its cleaned name alone, never from a file another leaf shows alike.
 
 use std::collections::HashMap;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use crate::model::{AGENT_ICON, AppName, SERVICE_ICON};
@@ -15,7 +19,8 @@ use crate::model::{AGENT_ICON, AppName, SERVICE_ICON};
 pub struct Naming {
     desktop_dirs: Vec<PathBuf>,
     unit_dirs: Vec<PathBuf>,
-    cache: HashMap<String, AppName>,
+    /// By leaf, its own bytes.
+    cache: HashMap<OsString, AppName>,
 }
 
 impl Naming {
@@ -82,16 +87,16 @@ impl Naming {
     /// ([`super::processes::full_name`]), if known.
     pub fn name(&mut self, group: impl AsRef<Path>, main_process: Option<&str>) -> &AppName {
         let group = group.as_ref();
-        let leaf = group.file_name().unwrap_or_default().to_string_lossy();
-        if !self.cache.contains_key(leaf.as_ref()) {
-            let resolved = self.resolve(group, &leaf, main_process);
-            self.cache.insert(leaf.to_string(), resolved);
+        let leaf = group.file_name().unwrap_or_default();
+        if !self.cache.contains_key(leaf) {
+            let resolved = self.resolve(group, leaf, main_process);
+            self.cache.insert(leaf.to_owned(), resolved);
         }
-        &self.cache[leaf.as_ref()]
+        &self.cache[leaf]
     }
 
-    fn resolve(&self, group: &Path, leaf: &str, main_process: Option<&str>) -> AppName {
-        let cleaned = clean_name(leaf);
+    fn resolve(&self, group: &Path, leaf: &OsStr, main_process: Option<&str>) -> AppName {
+        let cleaned = clean_name(&leaf.to_string_lossy());
         let generic = |name: String| AppName {
             name,
             icon: SERVICE_ICON.into(),
@@ -103,7 +108,10 @@ impl Naming {
             let instance = cleaned.strip_prefix("emulator-").unwrap_or(&cleaned);
             return generic(format!("Android emulator · {instance}"));
         }
-        if let Some(app) = app_id(leaf).and_then(|id| self.desktop_entry(&id)) {
+        let Some(leaf) = leaf.to_str() else {
+            return generic(cleaned);
+        };
+        if let Some(app) = app_id_bytes(leaf).and_then(|id| self.desktop_entry(id)) {
             return app;
         }
         let Some(description) = self.unit_description(leaf) else {
@@ -128,8 +136,10 @@ impl Naming {
         }
     }
 
-    fn desktop_entry(&self, id: &str) -> Option<AppName> {
-        let text = read_first(&self.desktop_dirs, &format!("{id}.desktop"))?;
+    /// `id` as unescaped from the leaf, which needn't be UTF-8.
+    fn desktop_entry(&self, mut id: Vec<u8>) -> Option<AppName> {
+        id.extend_from_slice(b".desktop");
+        let text = read_first(&self.desktop_dirs, &OsString::from_vec(id))?;
         let name = group_value(&text, "Desktop Entry", "Name")?;
         let icon = group_value(&text, "Desktop Entry", "Icon").unwrap_or(SERVICE_ICON);
         Some(AppName {
@@ -146,7 +156,7 @@ impl Naming {
             files.push(format!("{prefix}@{}", &leaf[dot..]));
         }
         files.iter().find_map(|file| {
-            let text = read_first(&self.unit_dirs, file)?;
+            let text = read_first(&self.unit_dirs, OsStr::new(file))?;
             group_value(&text, "Unit", "Description").map(str::to_owned)
         })
     }
@@ -216,13 +226,18 @@ pub fn clean_name(leaf: &str) -> String {
 /// `app[-<launcher>]-<id>[@<random>].service` leaf. Dashes inside the id are escaped as `\x2d`,
 /// so an unescaped dash after `app-` ends the launcher.
 fn app_id(leaf: &str) -> Option<String> {
+    app_id_bytes(leaf).map(|id| String::from_utf8_lossy(&id).into_owned())
+}
+
+/// [`app_id`] as the bytes its escapes stand for.
+fn app_id_bytes(leaf: &str) -> Option<Vec<u8>> {
     let rest = strip_suffix(leaf).strip_prefix("app-")?;
     let rest = match rest.split_once('@') {
         Some((before, _)) => before,
         None => strip_tail(rest),
     };
     let id = rest.split_once('-').map_or(rest, |(_, id)| id);
-    Some(unescape(id))
+    Some(unescape_bytes(id))
 }
 
 fn strip_suffix(leaf: &str) -> &str {
@@ -246,8 +261,13 @@ fn strip_tail(name: &str) -> &str {
     }
 }
 
-/// Undoes systemd's `\xNN` escaping.
+/// Undoes systemd's `\xNN` escaping, as text.
 fn unescape(s: &str) -> String {
+    String::from_utf8_lossy(&unescape_bytes(s)).into_owned()
+}
+
+/// Undoes systemd's `\xNN` escaping.
+fn unescape_bytes(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -266,10 +286,10 @@ fn unescape(s: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
-fn read_first(dirs: &[PathBuf], file: &str) -> Option<String> {
+fn read_first(dirs: &[PathBuf], file: &OsStr) -> Option<String> {
     dirs.iter()
         .find_map(|dir| fs::read_to_string(Path::new(dir).join(file)).ok())
 }
@@ -314,6 +334,34 @@ mod tests {
             icon: icon.into(),
             agents: false,
         }
+    }
+
+    #[test]
+    fn a_leaf_is_named_by_its_own_bytes_not_one_that_shows_alike() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut naming = fixture(
+            "bytes",
+            &[(
+                "\u{fffd}.desktop",
+                "[Desktop Entry]\nName=Replacement\nIcon=r\n",
+            )],
+            &[],
+        );
+        let apps = &naming.desktop_dirs[0];
+        fs::write(
+            apps.join(OsStr::from_bytes(b"\xff.desktop")),
+            "[Desktop Entry]\nName=Raw\nIcon=x\n",
+        )
+        .unwrap();
+        // A leaf that isn't UTF-8 borrows neither file, and isn't cached as the one it shows as.
+        let raw = Path::new(OsStr::from_bytes(b"app.slice/app-\xff.scope"));
+        assert_eq!(naming.name(raw, None), &app("\u{fffd}", SERVICE_ICON));
+        assert_eq!(
+            naming.name("app.slice/app-\u{fffd}.scope", None).name,
+            "Replacement"
+        );
+        // An escaped id is looked up as the bytes it stands for.
+        assert_eq!(naming.name(r"app.slice/app-\xff.scope", None).name, "Raw");
     }
 
     #[test]

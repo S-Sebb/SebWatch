@@ -842,7 +842,10 @@ fn screenshots() {
         ui.set_strip("Still running 5 s after End.".into());
         ui.set_strip_error(false);
         crate::VIEW.with_borrow_mut(|view| {
-            view.note("Android emulator", crate::model::Note::Running);
+            view.note(
+                &crate::model::RowId::App("Android emulator".into()),
+                crate::model::Note::Running,
+            );
             crate::show(&ui, view.render());
         });
         assert_eq!(ui.get_strip(), "Still running 5 s after End.");
@@ -865,11 +868,16 @@ fn screenshots() {
         window.set_size(PhysicalSize::new(shot.width, shot.height));
 
         crate::VIEW.with_borrow_mut(|view| {
-            view.note("Android emulator", crate::model::Note::Ending);
             view.note(
-                "Android emulator\u{1}netsimd\u{1}4130291",
-                crate::model::Note::Ended,
+                &crate::model::RowId::App("Android emulator".into()),
+                crate::model::Note::Ending,
             );
+            let netsimd = crate::model::RowId::Process {
+                app: "Android emulator".into(),
+                name: "netsimd".into(),
+                pid: "4130291".into(),
+            };
+            view.note(&netsimd, crate::model::Note::Ended);
         });
         ui.invoke_pause_clicked();
         assert!(ui.get_paused());
@@ -893,10 +901,10 @@ fn screenshots() {
         |_| {},
         |_| {},
     );
-    let biggest = ui.get_rows().row_data(0).unwrap().key;
     ui.invoke_pick(0);
+    let biggest = crate::VIEW.with_borrow(|view| view.selected()).unwrap().key;
     std::thread::sleep(interval);
-    let expanded = [biggest.to_string()].into();
+    let expanded = [biggest.expand_key().unwrap().to_string()].into();
     crate::present(&ui, reader.read(interval, &expanded).unwrap());
     ui.show().unwrap();
     let shot = Shot {
