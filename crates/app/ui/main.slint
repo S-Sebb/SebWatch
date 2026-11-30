@@ -2995,8 +2995,6 @@ component RowView inherits Rectangle {
     property <bool> opens: self.entry.kind == RowKind.more || (self.entry.kind == RowKind.app && Columns.apps-open);
     property <length> small: Theme.picnic && !self.top ? Theme.small : Theme.font-size;
     property <color> muted: self.selected ? Theme.selected-muted : Theme.muted;
-    // The focused remainder row holds its explanation as a second line, below the figures.
-    property <bool> show-tip: self.focused && self.entry.tip != "";
     property <length> line: 28px;
     // What the details line under a process's name adds: the table's `about-extra`.
     in property <length> about-extra;
@@ -3006,7 +3004,7 @@ component RowView inherits Rectangle {
     in property <length> visible-width;
     // The name column with the row's left padding; the values and the right padding take the rest.
     property <length> name-width: self.width - Columns.total - 8px;
-    height: self.show-tip ? self.lines + tip.preferred-height + 6px : self.lines;
+    height: self.lines;
     opacity: self.entry.ended ? 0.55 : 1;
     background: self.selected ? Theme.selection : Math.mod(self.index, 2) == 1 ? Theme.alt : transparent;
     accessible-role: list-item;
@@ -3192,20 +3190,6 @@ component RowView inherits Rectangle {
         accessible-role: none;
     }
 
-    tip := Paragraph {
-        x: root.pin + 8px + 74px;
-        y: root.lines - 2px;
-        width: root.visible-width - 8px - 74px - 16px;
-        visible: root.show-tip;
-        text: root.show-tip ? root.entry.tip : "";
-        font-size: Theme.small;
-        color: root.muted;
-        wrap: word-wrap;
-        vertical-alignment: TextVerticalAlignment.top;
-        // Already in the row's description.
-        accessible-role: none;
-    }
-
     // Off SebChat's card outline, which is drawn over the rows.
     if root.focused: FocusRing {
         x: root.pin + (Theme.picnic ? 3px : 0);
@@ -3251,10 +3235,11 @@ component RowView inherits Rectangle {
             width: 160px,
         };
     }
+    // The focused row's tooltip is already open (`Table.row-tip`).
     HoverArea {
         x: row-touch.x;
         y: row-touch.y;
-        hovered: row-touch.has-hover && !(root.on-igpu && root.entry.igpu-tip != "") && root.entry.tip != "";
+        hovered: row-touch.has-hover && !root.focused && !(root.on-igpu && root.entry.igpu-tip != "") && root.entry.tip != "";
         pointer-x: row-touch.mouse-x;
         pointer-y: row-touch.mouse-y;
         area-width: row-touch.width;
@@ -3463,21 +3448,27 @@ component Table {
         view.absolute-position.y + root.row-y(i) + view.content-y
     }
 
-    // Every row is `row-height` high but a process with a details line (`about-extra` more) and
-    // the focused remainder row, `tall`, which shows its explanation below (`RowView.show-tip`)
-    // and reports the extra height.
-    property <int> tall: root.current >= 0 && scope.has-focus && root.keyboard && root.rows[root.current].tip != "" ? root.current : -1;
-    property <length> tall-extra;
-    // The rows made: from one above the first in sight (the tall row's extra counted as if above
-    // it), as many as fill the view and a few more.
-    property <int> first: max(0, root.row-at(-view.content-y - root.tall-extra, root.row-height, root.about-extra) - 1);
-    property <int> shown: max(0, min(root.rows.length - root.first, ceil((view.visible-height + root.tall-extra) / root.row-height) + 3));
+    // Every row is `row-height` high but a process with a details line, `about-extra` more.
+    // The rows made: from one above the first in sight, as many as fill the view and a few more.
+    property <int> first: max(0, root.row-at(-view.content-y, root.row-height, root.about-extra) - 1);
+    property <int> shown: max(0, min(root.rows.length - root.first, ceil(view.visible-height / root.row-height) + 3));
     pure function row-y(i: int) -> length {
-        i * root.row-height + root.rows[i].taller-before * root.about-extra + (root.tall >= 0 && root.tall < i ? root.tall-extra : 0)
+        i * root.row-height + root.rows[i].taller-before * root.about-extra
     }
     public pure function row-h(i: int) -> length {
-        root.row-height + (root.rows[i].about == "" ? 0 : root.about-extra) + (i == root.tall ? root.tall-extra : 0)
+        root.row-height + (root.rows[i].about == "" ? 0 : root.about-extra)
     }
+    // The focused row's tooltip, the one hovering it shows, opened at once while the row is in
+    // sight: under the row's name, or above the row where the window ends (MainWindow).
+    out property <HoverContent> row-tip: {
+        shown: root.current >= 0 && scope.has-focus && root.keyboard && root.rows[root.current].tip != "" && root.row-y(root.current) + root.row-h(root.current) + view.content-y > 0 && root.row-y(root.current) + view.content-y < view.visible-height,
+        x: view.absolute-position.x + 8px + 74px,
+        y: root.row-current-top + root.row-h(max(0, root.current)),
+        area-y: root.row-current-top,
+        text: root.current >= 0 ? root.rows[root.current].tip : "",
+        width: 260px,
+    };
+    property <length> row-current-top: root.row-top(max(0, root.current));
 
     function press(key: TableKey) {
         root.keyboard = true;
@@ -3872,11 +3863,6 @@ component Table {
                     index: self.i;
                     selected: self.i == root.current;
                     focused: self.i == root.current && scope.has-focus && root.keyboard;
-                    changed height => {
-                        if self.focused {
-                            root.tall-extra = self.height - root.row-height - (self.entry.about == "" ? 0 : root.about-extra);
-                        }
-                    }
                     clicked => {
                         root.keyboard = false;
                         scope.focus();
@@ -4488,6 +4474,12 @@ export component MainWindow inherits Window {
         tip: Hover.tip;
         room-width: body.visible-width;
         room-height: body.height - WindowFrame.drop;
+    }
+    if table.row-tip.shown: HoverCard {
+        tip: table.row-tip;
+        room-width: body.visible-width;
+        room-height: body.height - WindowFrame.drop;
+        y: self.tip.y + 4px + self.height <= self.room-height - 8px ? self.tip.y + 4px : self.tip.area-y - self.height - 4px;
     }
     if table.tip.shown: FocusTip {
         tip: table.tip;
