@@ -87,4 +87,18 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
 - **SebChat changes colours, fonts and frames, not components, shapes or layout:** every
   element has the component, shape, size and layout it has in Breeze Light and Dark (mockup
   approved, #128). The exception is the title bar, deliberately SebChat's own 44 px bar (#98).
+- **Windows in 0.3.0 (#64):** Windows 11 and Windows 10 22H2, x64, unsigned (README note on
+  SmartScreen); SebWatch's own title bar; Windows Light and Windows Dark replace Breeze Light and
+  Dark there, SebChat stays; figures Windows can't give (per-app swap, per-app file cache, memory
+  pressure) are hidden, never "n/a"; an own global shortcut; an admin ETW helper for per-app Disk
+  and Download/Upload; a VRAM bar for any GPU with at least 1 GB dedicated memory. Seb, 2026-11-30.
+- **The window on Windows (mockup approved, #111, `docs/mockups/windows.png`):** apps are grouped
+  as services by service name (an svchost hosting several shows "+N services"), Store apps by
+  package and desktop apps by process tree (one Chrome; a build started in an app's terminal counts
+  under that app). Labels are Compressed memory, Page file and File cache. The Page file bar shows
+  only In use and Free, as Windows can't split it by app. Windows Light and Dark keep Breeze's
+  components and layout with Windows 11 colours and Segoe UI at 9 pt; the title bar is Windows
+  11's (32 px, icon and title at the left, 46 px caption buttons, the menu button first among
+  them). The ☰ menu gets a Shortcut section with the full-width buttons; the default shortcut is
+  Win+Esc, or Ctrl+Alt+Esc if Windows won't let an app register Win+Esc (checked on TCSBackEnd).
   Seb, 2026-11-30.
