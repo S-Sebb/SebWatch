@@ -1,3 +1,6 @@
+//! The Linux reader on a recorded cgroup tree and /proc.
+#![cfg(target_os = "linux")]
+
 use std::path::Path;
 
 use sebwatch_core::linux::memory::{pressure, read, zswap};

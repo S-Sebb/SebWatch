@@ -1,18 +1,18 @@
 mod art;
 mod clock;
-mod desktop;
 mod disk;
 mod ending;
 mod frame;
 mod history;
 mod icons;
-mod kde;
 mod live;
 mod model;
 mod net_helper;
+mod platform;
 #[cfg(test)]
 mod sample;
-#[cfg(test)]
+// Drawn with Linux's fonts, and End and Kill on a fake /proc.
+#[cfg(all(test, target_os = "linux"))]
 mod screenshots;
 mod settings;
 mod update;
@@ -618,8 +618,8 @@ fn main() -> Result<(), slint::PlatformError> {
         )));
     }
     let shortcut = match std::env::args().nth(1).as_deref() {
-        Some("--bind-win-esc") => Some(kde::bind_win_esc()),
-        Some("--unbind-win-esc") => Some(kde::unbind_win_esc()),
+        Some("--bind-win-esc") => Some(platform::shell::bind_win_esc()),
+        Some("--unbind-win-esc") => Some(platform::shell::unbind_win_esc()),
         _ => None,
     };
     if let Some(done) = shortcut {
@@ -629,7 +629,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         return Ok(());
     }
-    if !kde::first_instance() {
+    if !platform::shell::first_instance() {
         return Ok(());
     }
     let window = MainWindow::new()?;
@@ -659,9 +659,9 @@ fn main() -> Result<(), slint::PlatformError> {
     window.set_version(env!("CARGO_PKG_VERSION").into());
     // Wayland compositors pick the taskbar icon from the desktop entry whose name matches the app id.
     slint::set_xdg_app_id("sebwatch")?;
-    theme.set_desktop_dark(desktop::dark());
+    theme.set_desktop_dark(platform::theme::dark());
     let weak = window.as_weak();
-    desktop::watch(move |dark| {
+    platform::theme::watch(move |dark| {
         let _ = weak
             .upgrade_in_event_loop(move |window| window.global::<Theme>().set_desktop_dark(dark));
     });
@@ -758,7 +758,7 @@ fn main() -> Result<(), slint::PlatformError> {
     slint::run_event_loop_until_quit()?;
     // Closed for an update: the new version starts in its place.
     if let Some(program) = version::restart() {
-        kde::release();
+        platform::shell::release();
         update::restart(&program);
     }
     Ok(())

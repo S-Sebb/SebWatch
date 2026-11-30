@@ -291,11 +291,7 @@ fn unique(stem: &str) -> String {
 
 /// A file only this process made: fails if `path` exists, so nobody else's file or link is used.
 fn create_new(path: &Path) -> Result<std::fs::File, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    crate::platform::files::private_file(std::fs::OpenOptions::new().write(true).create_new(true))
         .open(path)
         .map_err(|e| format!("Can't create {}: {e}.", path.display()))
 }
@@ -303,9 +299,7 @@ fn create_new(path: &Path) -> Result<std::fs::File, String> {
 /// A folder only this user can enter, made new: fails if `path` exists, so a folder another user
 /// made first is never used to hold what root installs.
 fn create_private(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
+    crate::platform::files::private_dir(&mut std::fs::DirBuilder::new())
         .create(path)
         .map_err(|e| format!("Can't create {}: {e}.", path.display()))
 }
@@ -314,14 +308,10 @@ fn create_private(path: &Path) -> Result<(), String> {
 /// Made if missing: a fresh user cache has no folder yet.
 fn staging_root() -> Result<PathBuf, String> {
     // An empty variable counts as unset, as the XDG spec says.
-    let var = |name| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let root = var("XDG_RUNTIME_DIR")
-        .or_else(|| var("XDG_CACHE_HOME"))
-        .or_else(|| var("HOME").map(|home| home.join(".cache")))
+    let root = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(crate::platform::files::cache_dir)
         .ok_or("No runtime or cache folder to download into.")?;
     std::fs::create_dir_all(&root).map_err(|e| format!("Can't create {}: {e}.", root.display()))?;
     Ok(root)
@@ -375,8 +365,7 @@ pub fn install(
             let swapped = download(asset, &mut file, &downloading)
                 .and_then(|sha256| verify(&sha256, &sums, &name))
                 .and_then(|()| {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(std::fs::Permissions::from_mode(0o755))
+                    crate::platform::files::make_executable(&file)
                         .and_then(|()| std::fs::rename(&part, running))
                         .map_err(|e| format!("Can't replace {}: {e}.", running.display()))
                 });
@@ -508,7 +497,8 @@ pub fn open_release_page() {
     }
 }
 
-#[cfg(test)]
+// Every install kind so far is Linux's: an rpm through pkexec and dnf, or an AppImage.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

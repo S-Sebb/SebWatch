@@ -2455,6 +2455,8 @@ mod tests {
         );
     }
 
+    // Group keys that aren't UTF-8 are Unix's.
+    #[cfg(unix)]
     #[test]
     fn groups_whose_names_show_alike_are_rows_of_their_own_and_end_apart() {
         use std::os::unix::ffi::OsStrExt;

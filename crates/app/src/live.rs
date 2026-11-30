@@ -339,11 +339,13 @@ impl Reader {
             apps.push(App {
                 key: app.name.clone(),
                 name: named.name,
-                detail: match (app.groups.len(), named.agents) {
-                    (0 | 1, _) => String::new(),
-                    (n, true) => format!("{n} agents"),
-                    (n, false) => format!("{n} groups"),
-                },
+                detail: named
+                    .detail
+                    .unwrap_or_else(|| match (app.groups.len(), named.agents) {
+                        (0 | 1, _) => String::new(),
+                        (n, true) => format!("{n} agents"),
+                        (n, false) => format!("{n} groups"),
+                    }),
                 icon: named.icon,
                 groups: app.groups.iter().map(|g| g.name().into()).collect(),
                 group_keys: app.groups.clone(),

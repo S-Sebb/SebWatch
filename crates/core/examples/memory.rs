@@ -1,13 +1,11 @@
 //! Prints this machine's memory accounting and checks that it sums to `MemTotal`.
 //! `cargo run -p sebwatch-core --example memory`
 
-use std::path::Path;
-
-use sebwatch_core::linux::memory::{pressure, read};
-use sebwatch_core::linux::{CGROUP_ROOT, PROC_ROOT};
+use sebwatch_core::host::{Host, Native};
 
 fn main() -> std::io::Result<()> {
-    let m = read(Path::new(CGROUP_ROOT), Path::new(PROC_ROOT))?;
+    let mut host = Native::new();
+    let m = host.memory()?;
     let mib = |b: u64| b as f64 / 1048576.0;
     println!(
         "{:<44} {:>9} {:>9} {:>9}",
@@ -40,7 +38,7 @@ fn main() -> std::io::Result<()> {
     println!(
         "available {:.1} MiB, pressure some avg10 {:?}%",
         mib(m.available),
-        pressure(Path::new(PROC_ROOT))
+        host.pressure()
     );
     Ok(())
 }

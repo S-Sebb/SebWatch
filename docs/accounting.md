@@ -305,7 +305,7 @@ progress line. pkexec's 126 (prompt dismissed) leaves the last scan; its 127 wit
 authorized" shows "Not allowed to scan as admin.", any other failure "The scan as admin failed:"
 and pkexec's last line.
 
-## End and Kill (`crates/app/src/ending.rs`)
+## End and Kill (`crates/app/src/platform/linux/ending.rs`)
 
 What a selected row stands for: an app is its cgroups, a child group its own cgroup, a process
 its PID. Only the user's own processes; SebWatch has no root.

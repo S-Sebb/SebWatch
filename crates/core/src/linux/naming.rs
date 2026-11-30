@@ -101,6 +101,7 @@ impl Naming {
             name,
             icon: SERVICE_ICON.into(),
             agents: false,
+            detail: None,
         };
 
         // An emulator's unit Description is its whole shell command; the instance says more.
@@ -133,6 +134,7 @@ impl Naming {
             name: format!("{} agents", product_name(&program)),
             icon: AGENT_ICON.into(),
             agents: true,
+            detail: None,
         }
     }
 
@@ -146,6 +148,7 @@ impl Naming {
             name: name.into(),
             icon: icon.into(),
             agents: false,
+            detail: None,
         })
     }
 
@@ -333,6 +336,7 @@ mod tests {
             name: name.into(),
             icon: icon.into(),
             agents: false,
+            detail: None,
         }
     }
 
@@ -509,6 +513,7 @@ mod tests {
             name: name.into(),
             icon: AGENT_ICON.into(),
             agents: true,
+            detail: None,
         };
         // The main process wins over the wrapper script in the command line.
         assert_eq!(

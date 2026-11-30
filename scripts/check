@@ -23,4 +23,12 @@ step() { # name timeout command...
 step fmt 60 cargo fmt --all --check
 step clippy 900 cargo clippy --workspace --all-targets -- -D warnings
 step test 900 cargo test --workspace
+# The Windows build, linted from Linux where the toolchain has the target (CI adds it).
+if [ "$(uname -s)" = Linux ]; then
+    if [ -d "$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-gnu" ]; then
+        step windows 900 cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings
+    else
+        echo "SKIP windows (no x86_64-pc-windows-gnu target: rustup target add x86_64-pc-windows-gnu)"
+    fi
+fi
 exit $status

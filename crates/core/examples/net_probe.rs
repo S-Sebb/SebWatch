@@ -2,11 +2,17 @@
 //! the received and sent bytes of the cgroup at the given directory (`net::cgroup_id`).
 //!   net_probe <socket> <cgroup directory>
 
-use std::path::Path;
-
-use sebwatch_core::linux::net;
-
+#[cfg(not(target_os = "linux"))]
 fn main() {
+    eprintln!("net_probe: Linux only");
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    use std::path::Path;
+
+    use sebwatch_core::linux::net;
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [socket, dir] = &args[..] else {
         eprintln!("usage: net_probe <socket> <cgroup directory>");

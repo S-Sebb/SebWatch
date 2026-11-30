@@ -1,5 +1,5 @@
 //! The chosen theme, table order, window size, update check, bars card page and Disk page drive,
-//! kept in `$XDG_CONFIG_HOME/sebwatch/settings` as `theme=<name>`, `sort=<column>[ ascending]`,
+//! kept in `sebwatch/settings` in the user's settings folder (`$XDG_CONFIG_HOME`) as `theme=<name>`, `sort=<column>[ ascending]`,
 //! `size=<width>x<height>` (logical pixels), `update-check=off`, `page=<ram|gpu|disk>` and
 //! `drive=<mount point>` lines.
 
@@ -9,10 +9,7 @@ use crate::ThemeChoice;
 use crate::model::{Column, Sort};
 
 fn path() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(config.join("sebwatch/settings"))
+    Some(crate::platform::files::config_dir()?.join("sebwatch/settings"))
 }
 
 const THEMES: [(ThemeChoice, &str); 4] = [

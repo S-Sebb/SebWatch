@@ -135,7 +135,7 @@ no CPU. `scripts/bench` measures it; [docs/design.md](docs/design.md#footprint) 
 
 ```sh
 cargo run -p sebwatch     # start it from the checkout
-scripts/check             # cargo fmt, clippy and the tests, one line per step
+scripts/check             # cargo fmt, clippy (also of the Windows build) and the tests, one line per step
 scripts/screenshots out/  # draw the window in each theme offscreen, with sample data
 ```
 

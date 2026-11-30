@@ -1,9 +1,11 @@
 //! Prints one NVIDIA reading, for checking the NVML module on a real PC:
 //! `cargo run -p sebwatch-core --example nvidia`.
 
+use sebwatch_core::host::{Host, Native};
+
 fn main() {
     println!(
         "{:#?}",
-        sebwatch_core::linux::nvidia::read(std::time::Duration::from_secs(1))
+        Native::new().nvidia(std::time::Duration::from_secs(1))
     );
 }
