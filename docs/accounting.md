@@ -374,19 +374,21 @@ dedicated memory fills the Intel (or AMD) column and tile.
   VRAM bar instead of its own memory bar, titled "AMD GPU" (or "Intel GPU"), its apps' VRAM their
   dedicated usage. An integrated GPU's few hundred MB of "dedicated" memory (128 MB on an Intel
   UHD) is a carve-out of RAM and gets no VRAM bar (Seb's decision, #64).
-- **A sleeping GPU.** These counters don't wake a card: an Intel UHD in D3 stayed in D3 through
-  30 reads 600 ms apart, power state sampled every 200 ms (YukaROG, 2026-11-30;
-  `scripts/test-windows-gpu.ps1`). So every card is read each refresh and the window never says
-  "asleep" on Windows. Whether they wake a sleeping NVIDIA dGPU isn't measured: YukaROG's RTX
-  2060 drives the display and stayed in D0. NVML isn't loaded at all: nothing shown needs it
-  (power is shown nowhere), and its init can wake a dGPU.
+- **A sleeping GPU.** An Intel UHD iGPU in D3 stayed in D3 through 30 reads 600 ms apart,
+  power state sampled every 200 ms (YukaROG, 2026-11-30; `scripts/test-windows-gpu.ps1`).
+  Whether these counters wake a sleeping NVIDIA dGPU is unmeasured: YukaROG's RTX 2060 drives
+  the display and stayed in D0. Every card is read each refresh (`live.rs`' 10 s pacing of an
+  idle NVIDIA GPU is Linux's only) and the window never says "asleep" on Windows.
+- **No NVML on Windows.** Under WDDM it has no per-process memory (`n/a` for every process,
+  #110), nothing else it gives is shown (power is shown nowhere), and its init can wake a
+  sleeping dGPU; so it isn't loaded, and every figure comes from PDH and DXGI.
 - **Checked** on YukaROG (Windows 11, RTX 2060 and Intel UHD, 2026-11-30) against Windows' own
   counters read just after: VRAM in use 861 MiB against Windows' 861, the apps' VRAM 1302 MiB
   against 1306 for every process on every card (the kernel's processes are in no app), busy %
   equal (idle). `scripts/test-windows-gpu.ps1` runs these checks.
 - **Cost**: building the query and listing the cards takes about 130 ms once, on the first
   reading; with 534 engine instances a reading then takes about 9 ms (PDH re-expands the
-  wildcards at each collect, so processes started since show up at once) and 1.5 MB. A card
+  wildcards at each collect, so processes started since show up at once) and 1.8 MB. A card
   without counters, or no hardware GPU, isn't tried again.
 
 ## Disk space by folder (`crates/core/src/linux/disk.rs`, `crates/app/src/disk.rs`)

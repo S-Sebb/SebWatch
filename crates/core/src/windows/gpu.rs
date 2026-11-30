@@ -5,9 +5,9 @@
 //! which card it is on. A process's or app's busy % is its busiest engine, its processes summed
 //! per engine; a card's is the busiest engine summed over every process, as Task Manager has it.
 //!
-//! None of these wake a sleeping GPU (measured in #110 and #118), so they are read every
-//! refresh. NVML isn't used: under WDDM it has no per-process memory, and everything shown
-//! comes from these counters.
+//! They are read every refresh: an Intel iGPU in D3 stayed asleep through them (#110, #118);
+//! whether they wake a sleeping NVIDIA dGPU is unmeasured. NVML isn't used: under WDDM it has
+//! no per-process memory, and everything shown comes from these counters.
 
 use std::collections::{BTreeMap, HashMap};
 

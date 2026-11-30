@@ -92,8 +92,8 @@ pub struct Igpu {
     pub percent: f32,
     /// `percent` covers every process, the unreadable ones too.
     pub whole_device: bool,
-    /// The apps' memory in the card's own memory; none on an integrated GPU, which keeps it
-    /// all in RAM.
+    /// The apps' memory in the card's own memory. On Linux none on an integrated GPU, which
+    /// keeps it all in RAM; on Windows an integrated one's carve-out of RAM counts.
     pub dedicated: u64,
     /// `Snapshot::vram` is this card's: its memory shows in the VRAM bar, not a bar of its own,
     /// and the apps' VRAM is their part of its own memory.

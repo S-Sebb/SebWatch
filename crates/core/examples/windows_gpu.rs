@@ -2,7 +2,7 @@
 //! first read (DXGI and building the PDH query), then the CPU time of each later read.
 //! `cargo run -p sebwatch-core --example windows_gpu [reads]`
 //!
-//! Output lines are `key value…` for `scripts/windows-gpu.ps1` to check against Windows' own
+//! Output lines are `key value…` for `scripts/test-windows-gpu.ps1` to check against Windows' own
 //! counters.
 
 #[cfg(windows)]

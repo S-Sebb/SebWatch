@@ -92,14 +92,6 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   Dark there, SebChat stays; figures Windows can't give (per-app swap, per-app file cache, memory
   pressure) are hidden, never "n/a"; an own global shortcut; an admin ETW helper for per-app Disk
   and Download/Upload; a VRAM bar for any GPU with at least 1 GB dedicated memory. Seb, 2026-11-30.
-- **GPUs on Windows come from PDH and DXGI alone, not NVML (#118):** PDH's `GPU Engine`, `GPU
-  Process Memory` and `GPU Adapter Memory` counters give every vendor's busy % and memory per
-  process and per card, and DXGI the cards and their size. NVML under WDDM has no per-process
-  memory, gives nothing else the window shows, and its init can wake a sleeping dGPU, so it isn't
-  loaded. The counters don't wake a card (an iGPU in D3 stayed there), so every card is read each
-  refresh and the window has no "asleep" state on Windows. A card's size is DXGI's
-  `DedicatedVideoMemory`, which leaves out the driver's reserve. Without an NVIDIA card, an Intel
-  or AMD card of at least 1 GB takes the VRAM bar in place of its own memory bar.
 - **The window on Windows (mockup approved, #111, `docs/mockups/windows.png`):** apps are grouped
   as services by service name (an svchost hosting several shows "+N services"), Store apps by
   package and desktop apps by process tree (one Chrome; a build started in an app's terminal counts

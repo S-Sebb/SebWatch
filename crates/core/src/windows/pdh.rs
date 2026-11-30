@@ -5,9 +5,10 @@
 use std::io;
 
 use windows_sys::Win32::System::Performance::{
-    PDH_FMT, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_HCOUNTER, PDH_HQUERY,
-    PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
-    PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhOpenQueryW,
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW,
+    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue,
+    PdhOpenQueryW,
 };
 
 pub use windows_sys::Win32::System::Performance::{PDH_FMT_DOUBLE, PDH_FMT_LARGE};
@@ -45,6 +46,8 @@ impl<T> Lazy<T> {
 pub struct Query {
     query: PDH_HQUERY,
     counters: Vec<PDH_HCOUNTER>,
+    /// The counters' paths, for errors.
+    paths: Vec<String>,
 }
 
 // SAFETY: PDH's handles may be used from any thread; `&mut self` keeps uses apart.
@@ -62,6 +65,7 @@ impl Query {
         let mut this = Self {
             query,
             counters: Vec::new(),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
         };
         for path in paths {
             let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
@@ -88,7 +92,7 @@ impl Query {
         let status = unsafe {
             PdhGetFormattedCounterValue(self.counters[i], format, std::ptr::null_mut(), &mut value)
         };
-        check(status, "value")?;
+        check(status, &self.paths[i])?;
         Ok(value)
     }
 
@@ -112,7 +116,7 @@ impl Query {
             )
         };
         if status != PDH_MORE_DATA {
-            check(status, "values")?;
+            check(status, &self.paths[i])?;
             return Ok(Vec::new());
         }
         // The items, then the names they point to; u64s for the items' alignment.
@@ -121,12 +125,17 @@ impl Query {
         // SAFETY: `buf` holds `size` bytes, as asked.
         let status =
             unsafe { PdhGetFormattedCounterArrayW(counter, format, &mut size, &mut count, items) };
-        check(status, "values")?;
+        check(status, &self.paths[i])?;
         // SAFETY: PDH wrote `count` items to `buf`, their names NUL-ended within it.
         let items = unsafe { std::slice::from_raw_parts(items, count as usize) };
         Ok(items
             .iter()
-            .filter(|item| item.FmtValue.CStatus == 0)
+            .filter(|item| {
+                matches!(
+                    item.FmtValue.CStatus,
+                    PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
+                )
+            })
             .map(|item| {
                 // SAFETY: as above.
                 let name = unsafe { wide_str(item.szName) };

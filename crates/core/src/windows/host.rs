@@ -344,7 +344,8 @@ impl Host for Windows {
         None
     }
 
-    /// Never asleep: the counters don't wake it, so they are read whatever its state.
+    /// Never asleep: read whatever its state. An iGPU in D3 stayed asleep through these
+    /// counters; whether they wake a sleeping NVIDIA dGPU is unmeasured.
     fn nvidia(&mut self, _window: Duration) -> Option<Nvidia> {
         let card = self
             .cards()

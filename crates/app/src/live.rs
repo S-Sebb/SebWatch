@@ -160,7 +160,8 @@ impl Reader {
     fn read_gpu(&mut self, interval: Duration) -> GpuReading {
         let now = Instant::now();
         let nvidia = match &self.gpu {
-            Some((at, last)) if !nvml_due(last, now - *at) => Some(last.clone()),
+            // On Windows the counters are read every refresh anyway (`igpu`) and don't wake it.
+            Some((at, last)) if !cfg!(windows) && !nvml_due(last, now - *at) => Some(last.clone()),
             _ => {
                 let nvidia = self.host.nvidia(interval);
                 self.gpu = nvidia.clone().map(|n| (now, n));
