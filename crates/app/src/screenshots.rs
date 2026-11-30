@@ -1213,8 +1213,66 @@ fn sebchat_lines_up_with_breeze() {
             ],
         )
     };
+    // #134: the ☰ menu's fill, its left and right edges within the 2 px SebChat's thicker frame
+    // takes; the swap popup's muted keys' left edge (within SebChat's fonts) and its width; and in short windows (as
+    // `scripts/screenshots` draws them, the page scrolling) how far the search field's bottom
+    // lies above the window's bottom edge.
+    let popups = |shot: &Shot, drop: u32| {
+        // Where the pixels that turn this colour when a popup opens lie across: the menu's fill,
+        // or the swap popup's muted keys (its fill is the card's colour in SebChat). Elements in
+        // a popup report positions within the popup, not the window.
+        let bounds = |button: &str, colour: slint::Color| {
+            let closed = shot.render();
+            let at = ElementHandle::find_by_accessible_label(&ui, button)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .unwrap();
+            let (at, size) = (at.absolute_position(), at.size());
+            shot.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, true);
+            let open = shot.render();
+            // A popup's own width, which sizes within it are true to.
+            let width = ElementHandle::find_by_accessible_label(&ui, button)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Groupbox))
+                .map_or(0.0, |e| e.size().width);
+            shot.tap(Key::Escape);
+            let xs: Vec<u32> = (0..open.len())
+                .filter(|&i| same(open[i], colour) && !same(closed[i], colour))
+                .map(|i| i as u32 % shot.width)
+                .collect();
+            let (left, right) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
+            [left as f32, right as f32, width]
+        };
+        let theme = ui.global::<Theme>();
+        let [menu_left, menu_right, _] = bounds("Menu", theme.get_popup());
+        let [swap_left, _, swap_width] = bounds("Memory pressure and swap", theme.get_muted());
+        let mut search = vec![];
+        for width in [1000, 760] {
+            let height = 480;
+            shot.window
+                .set_size(PhysicalSize::new(width + drop, height + drop));
+            Shot {
+                width: width + drop,
+                height: height + drop,
+                now: shot.now.clone(),
+                window: shot.window.clone(),
+            }
+            .render();
+            // Not found when scrolled out of view: NaN, which no comparison passes.
+            let field =
+                ElementHandle::find_by_accessible_label(&ui, "Search apps, groups or PIDs").next();
+            search.push(field.map_or(f32::NAN, |f| {
+                height as f32 - f.absolute_position().y - f.size().height
+            }));
+        }
+        shot.window
+            .set_size(PhysicalSize::new(shot.width, shot.height));
+        shot.render();
+        [
+            menu_left, menu_right, swap_left, swap_width, search[0], search[1],
+        ]
+    };
     shot.render();
     let (light_across, light_down) = measure(&ui);
+    let light_popups = popups(&shot, 0);
     ui.global::<Theme>().set_choice(ThemeChoice::Sebchat);
     let drop = ui.global::<WindowFrame>().get_drop() as u32;
     let sebchat = Shot {
@@ -1229,6 +1287,22 @@ fn sebchat_lines_up_with_breeze() {
     sebchat.render();
     let (across, down) = measure(&ui);
     assert_eq!(across, light_across, "across");
+    let sebchat_popups = popups(&sebchat, drop);
+    for (name, tolerance, (a, b)) in [
+        ("menu's left", 3.0),
+        ("menu's right", 3.0),
+        ("swap popup's keys' left", 3.0),
+        ("swap popup's width", 0.0),
+    ]
+    .iter()
+    .zip(sebchat_popups.iter().zip(light_popups))
+    .map(|((name, tolerance), ab)| (name, tolerance, ab))
+    {
+        assert!(
+            (a - b).abs() <= *tolerance,
+            "{name}: SebChat {a}, Breeze Light {b}"
+        );
+    }
     let sans = std::process::Command::new("fc-match")
         .args(["-f", "%{family}", "sans-serif"])
         .output()
@@ -1241,10 +1315,15 @@ fn sebchat_lines_up_with_breeze() {
             "Swap bar",
             "header below the tile",
             "rows' height",
+            "search field above a short window's bottom",
+            "search field above the smallest window's bottom",
         ]
         .iter()
-        .zip(down.iter().zip(light_down))
-        {
+        .zip(
+            down.iter()
+                .chain(&sebchat_popups[4..])
+                .zip(light_down.iter().chain(&light_popups[4..])),
+        ) {
             assert!(
                 (a - b).abs() <= 1.0,
                 "{name}: SebChat {a}, Breeze Light {b}"
