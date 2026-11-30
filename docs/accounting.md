@@ -38,6 +38,10 @@ parent's group, so a build an agent starts is charged to that agent.
   fall back to the most common process name in the group.
 - **Display name and icon** (`crates/core/src/linux/naming.rs`): a group whose main process is
   `qemu-system*` is "Android emulator · <instance>" (its Description is a long shell command);
+  a Steam game's scope (`app-steam-app<AppId>-<pid>.scope`, whose main process is Steam's
+  `reaper`) is named by the game's Steam shortcut (the `.desktop` file whose `Exec` runs
+  `steam://rungameid/<AppId>`), else by the `name` in its `appmanifest_<AppId>.acf` in any library
+  listed in `libraryfolders.vdf` (native or Flatpak Steam), with icon `steam_icon_<AppId>`;
   else the matching `.desktop` file's `Name`/`Icon` (desktop id or Flatpak id, searched in the
   XDG data dirs and Flatpak exports), else the unit file's `Description=` (read from disk, also
   from the `foo@.service` template), else the cleaned name. A `systemd-run` unit's Description
