@@ -2,11 +2,11 @@
 # The window's own frame (#98) on a real Plasma desktop: a kde-emu session on yanglab16 (headless,
 # one of its own per run, so no device lock), driven with xdotool and read from screenshots. On
 # Wayland, then on X11 (XWayland): no KWin frame on top of SebWatch's; a double click on the title
-# bar maximises (no shadow margin) and restores; dragging the bar moves the window; dragging the
-# right edge resizes it, and the right and bottom edges stop at the minimum size (#36); the
-# Minimise button minimises and a second start raises the window. On Wayland also: a right click
-# opens KWin's window menu, and Maximize there maximises the window without its margin.
-# Expects the session's light Breeze look. One line per check; screenshots in target/logs/frame/.
+# bar maximises (no outline) and restores; dragging the bar moves the window; dragging the right
+# edge resizes it, and the right and bottom edges stop at the minimum size (#36); the Minimise
+# button minimises, a second start raises the window, and Minimise works again after that. On
+# Wayland also: a right click opens KWin's window menu, and Maximize there maximises the window.
+# Expects the session's light Breeze look (no shadow). One line per check; screenshots in target/logs/frame/.
 # Usage: scripts/test-frame
 import os, shutil, subprocess, sys, time
 
@@ -68,8 +68,9 @@ def window(img):
 
 
 def maximised(img):
+    """Full screen and without the outline: SebWatch knows it is maximised."""
     w, h = img.size
-    return img.getpixel((3, h // 2)) == BG and img.getpixel((w - 3, h // 2)) == BG
+    return all(img.getpixel((x, h // 2)) == BG for x in (0, 3, w - 4, w - 1))
 
 
 def check(name, ok, why):
@@ -94,7 +95,7 @@ def run(mode):
     check(f"{mode}: no KWin frame", BG not in above and (222, 224, 226) not in above, f"above the outline: {above[-3:]}")
 
     xdo("mousemove", left + 300, title, "sleep", 0.3, "click", "--repeat", 2, "--delay", 80, 1)
-    check(f"{mode}: double click maximises without the margin", maximised(shot(f"{mode}-max")), "not full screen")
+    check(f"{mode}: double click maximises, no outline", maximised(shot(f"{mode}-max")), "not full screen")
     xdo("mousemove", left + 300, 10, "sleep", 0.3, "click", "--repeat", 2, "--delay", 80, 1)
     back = window(shot(f"{mode}-restored"))
     check(f"{mode}: double click restores", back == at, f"{back}, was {at}")
@@ -109,17 +110,19 @@ def run(mode):
         return
     left, top, right, bottom = moved
     y = (top + bottom) // 2
-    xdo("mousemove", right + 5, y, "sleep", 0.4, "mousedown", 1, "sleep", 0.2, "mousemove", right + 30, y,
+    # Breeze has no shadow: the right and bottom edges are the window's last 4 px. The edge
+    # follows the pointer from the press.
+    xdo("mousemove", right - 1, y, "sleep", 0.4, "mousedown", 1, "sleep", 0.2, "mousemove", right + 30, y,
         "sleep", 0.2, "mousemove", right + 150, y, "sleep", 0.3, "mouseup", 1)
     wider = window(shot(f"{mode}-wider"))
-    check(f"{mode}: the right edge resizes", wider and wider[2] - right == 145, f"{wider}, was {moved}")
+    check(f"{mode}: the right edge resizes", wider and wider[2] - right == 151, f"{wider}, was {moved}")
     right = wider[2] if wider else right
-    xdo("mousemove", right + 100, y, "sleep", 0.2, "mousemove", right + 5, y, "sleep", 0.4, "mousedown", 1,
+    xdo("mousemove", right + 100, y, "sleep", 0.2, "mousemove", right - 1, y, "sleep", 0.4, "mousedown", 1,
         "sleep", 0.2, "mousemove", right - 50, y, "sleep", 0.2, "mousemove", left + 100, y, "sleep", 0.3, "mouseup", 1)
     narrow = window(shot(f"{mode}-narrow"))
     check(f"{mode}: no narrower than 760 px", narrow and narrow[2] - narrow[0] + 1 == 760, f"{narrow}")
     x = left + 300
-    xdo("mousemove", x, bottom + 5, "sleep", 0.4, "mousedown", 1, "sleep", 0.2, "mousemove", x, bottom - 50,
+    xdo("mousemove", x, bottom - 1, "sleep", 0.4, "mousedown", 1, "sleep", 0.2, "mousemove", x, bottom - 50,
         "sleep", 0.2, "mousemove", x, top + 50, "sleep", 0.3, "mouseup", 1)
     short = window(shot(f"{mode}-short"))
     check(f"{mode}: no shorter than 480 px", short and short[3] - short[1] + 1 == 480, f"{short}")
@@ -133,7 +136,7 @@ def run(mode):
         check(f"{mode}: right click opens KWin's window menu", menu != before, f"pixel {menu}, was {before}")
         # Its first item, Maximize; a click in the instant the pointer enters the menu is lost.
         xdo("mousemove", left + 380, title + 18, "sleep", 0.5, "mousemove", left + 390, title + 18, "sleep", 0.5, "click", 1)
-        check(f"{mode}: Maximize in KWin's menu drops the margin", maximised(shot(f"{mode}-kwin-max")), "not full screen")
+        check(f"{mode}: Maximize in KWin's menu maximises, no outline", maximised(shot(f"{mode}-kwin-max")), "not full screen")
         xdo("mousemove", 600, 10, "sleep", 0.3, "click", "--repeat", 2, "--delay", 80, 1)
         left, top, right, bottom = window(shot(f"{mode}-restored-again")) or (left, top, right, bottom)
         title = top + 15
@@ -144,6 +147,9 @@ def run(mode):
     emu("run", "timeout", "30", app, timeout=60)
     time.sleep(1.5)
     check(f"{mode}: a second start raises the window", window(shot(f"{mode}-raised")) is not None, "not shown")
+    # Once raised by the compositor, Minimise still works.
+    xdo("mousemove", right - 64, title, "sleep", 0.4, "click", 1)
+    check(f"{mode}: Minimise again after the raise", window(shot(f"{mode}-minimised-again")) is None, "still shown")
     emu("run", "sh", "-c", "kill $(pgrep -x sebwatch)")
     time.sleep(1)
 

@@ -1,5 +1,5 @@
-// The window's own frame (#98): a title bar in the theme's look, SebChat's hard drop shadow and
-// resizing from the edges. main.rs does what the system's frame would (move, resize, minimise,
+// The window's own frame (#98): a title bar in the theme's look, SebChat's hard drop shadow in
+// its theme and resizing from the edges. main.rs does what the system's frame would (move, resize, minimise,
 // maximise, the window menu).
 
 import { Theme, Art, Card } from "theme.slint";
@@ -8,6 +8,9 @@ export global WindowFrame {
     // Kept by main.rs whenever the window's size changes: maximised by any means, the window
     // loses its shadow, outline and edges.
     in property <bool> maximized;
+    // Room right of and below the window for SebChat's shadow; Breeze has none. Part of the
+    // window's size, so main.rs saves and restores the size without it.
+    out property <length> drop: !self.maximized && Theme.picnic ? 9px : 0;
     callback drag();
     // "n", "ne", … for the edge or corner pressed.
     callback resize(string);
@@ -220,34 +223,34 @@ component Edge inherits TouchArea {
     }
 }
 
-// The window inside SebChat's hard drop shadow (9 px right and below, as SebChat's window),
-// with an outline: 1 px of Breeze's frame colour, or 3 px of SebChat's brown, on the window's
-// colour (SebChat's cloth). The children (the title bar) sit at the top of the inner room;
-// maximised, the inner room is the whole window.
+// The window with an outline: 1 px of Breeze's frame colour, or 3 px of SebChat's brown inside
+// SebChat's hard drop shadow (9 px right and below, as SebChat's window), on the window's colour
+// (SebChat's cloth). The children (the title bar) sit at the top of the inner room; maximised,
+// the inner room is the whole window.
 export component WindowBody {
     property <bool> framed: !WindowFrame.maximized;
-    // Room right of and below the window for its shadow.
-    out property <length> drop: self.framed ? 9px : 0;
+    property <length> drop: WindowFrame.drop;
     property <length> line: !self.framed ? 0 : Theme.picnic ? 3px : 1px;
+    // The window as seen: its size without the shadow.
+    out property <length> visible-width: self.width - self.drop;
     out property <length> inner-x: self.line;
     out property <length> inner-y: self.line;
     out property <length> inner-width: self.width - self.drop - 2 * self.line;
     out property <length> inner-height: self.height - self.drop - 2 * self.line;
-    property <color> shadow: Theme.picnic ? #5B331C30 : #00000030;
 
-    if root.framed: Rectangle {
+    if root.drop > 0: Rectangle {
         x: root.width - root.drop;
         y: root.drop;
         width: root.drop;
         height: root.height - root.drop;
-        background: root.shadow;
+        background: #5B331C30;
     }
-    if root.framed: Rectangle {
+    if root.drop > 0: Rectangle {
         x: root.drop;
         y: root.height - root.drop;
         width: root.width - 2 * root.drop;
         height: root.drop;
-        background: root.shadow;
+        background: #5B331C30;
     }
     if root.framed: Rectangle {
         x: 0;
@@ -278,9 +281,12 @@ export component WindowBody {
 }
 
 // Resizing from the edges and corners, over everything else: the left and top edges lie on the
-// window, the right and bottom ones on the shadow, so they don't cover the scroll bar.
+// window, the right and bottom ones on SebChat's shadow, so they don't cover the scroll bar
+// (Breeze: 4 px of the window). The top corners are as tall as the edge, short of the buttons.
 export component WindowEdges {
-    in property <length> drop;
+    property <length> drop: WindowFrame.drop;
+    // The right and bottom edges' part inside the window.
+    property <length> inside: self.drop > 0 ? 2px : 4px;
     property <length> w: self.width - self.drop;
     property <length> h: self.height - self.drop;
     property <length> edge: 6px;
@@ -305,17 +311,17 @@ export component WindowEdges {
     if root.framed: Edge {
         y: 0;
         direction: "e";
-        x: root.w - 2px;
-        width: root.drop + 2px;
+        x: root.w - root.inside;
+        width: root.drop + root.inside;
         height: root.h;
         mouse-cursor: ew-resize;
     }
     if root.framed: Edge {
         x: 0;
         direction: "s";
-        y: root.h - 2px;
+        y: root.h - root.inside;
         width: root.w;
-        height: root.drop + 2px;
+        height: root.drop + root.inside;
         mouse-cursor: ns-resize;
     }
     if root.framed: Edge {
@@ -323,7 +329,7 @@ export component WindowEdges {
         y: 0;
         direction: "nw";
         width: 2 * root.edge;
-        height: 2 * root.edge;
+        height: root.edge;
         mouse-cursor: nwse-resize;
     }
     if root.framed: Edge {
@@ -331,7 +337,7 @@ export component WindowEdges {
         direction: "ne";
         x: root.w - 2 * root.edge;
         width: 2 * root.edge + root.drop;
-        height: 2 * root.edge;
+        height: root.edge;
         mouse-cursor: nesw-resize;
     }
     if root.framed: Edge {

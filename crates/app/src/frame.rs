@@ -35,7 +35,9 @@ pub fn decorate(window: &MainWindow) {
         released(&weak);
     });
     let weak = window.as_weak();
-    frame.on_minimize(move || with(&weak, |window| window.window().set_minimized(true)));
+    // Straight to winit: Slint skips a minimise while it still thinks the window minimised, and
+    // after the compositor restores it (a second start raising it) winit can't tell Slint so.
+    frame.on_minimize(move || winit(&weak, |window| window.set_minimized(true)));
     let weak = window.as_weak();
     frame.on_maximize(move || {
         with(&weak, |window| {

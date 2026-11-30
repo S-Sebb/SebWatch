@@ -1,6 +1,6 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, ThemeChoice, Art, SegmentKind, SegmentFill, Swatch, Dashed, Card, Chevron } from "theme.slint";
-import { TitleBar, WindowBody, WindowEdges } from "frame.slint";
+import { WindowFrame, TitleBar, WindowBody, WindowEdges } from "frame.slint";
 // For main.rs, which does what the system's frame would.
 export { WindowFrame } from "frame.slint";
 
@@ -940,6 +940,7 @@ component MenuButton {
         { choice: ThemeChoice.dark, name: "Dark", note: "" },
         { choice: ThemeChoice.sebchat, name: "SebChat", note: "" },
     ];
+    in property <bool> enabled: true;
     callback chosen(ThemeChoice);
     // The item the keyboard is on.
     property <int> current;
@@ -955,6 +956,9 @@ component MenuButton {
     }
 
     function open(keyboard: bool) {
+        if !root.enabled {
+            return;
+        }
         root.keyboard = keyboard;
         root.current = Theme.choice == ThemeChoice.system ? 0 : Theme.choice == ThemeChoice.light ? 1 : Theme.choice == ThemeChoice.dark ? 2 : 3;
         menu.show();
@@ -2502,20 +2506,20 @@ export component MainWindow inherits Window {
 
     title: "SebWatch " + root.version;
     icon: @image-url("../../../art/icons/hicolor/256x256/apps/sebwatch.png");
-    // Drawn without the system's frame (#98): the title bar, outline and shadow are the
-    // window's own, and the window's size includes the shadow's room.
+    // Drawn without the system's frame (#98): the title bar, outline and SebChat's shadow are the
+    // window's own, and the window's size includes the shadow's room. See-through, for the shadow.
     no-frame: true;
     background: transparent;
-    preferred-width: 1000px + body.drop;
-    preferred-height: 850px + body.drop;
-    min-width: 760px + body.drop;
+    preferred-width: 1000px + WindowFrame.drop;
+    preferred-height: 850px + WindowFrame.drop;
+    min-width: 760px + WindowFrame.drop;
     // A window wide enough for the tiles two by two beside one-line legends.
-    property <bool> wide: self.width >= 1400px;
+    property <bool> wide: body.visible-width >= 1400px;
     // Every card's outer margin is 16 px; the gap between cards is the tiles' gap.
     property <length> gap: Theme.picnic ? 14px : 8px;
     property <length> tiles-width: self.wide ? 2 * 180px + self.gap : 180px;
     property <length> bars-inset: Theme.picnic ? 14px : 12px;
-    min-height: 480px + body.drop;
+    min-height: 480px + WindowFrame.drop;
     default-font-family: Theme.font;
     default-font-size: Theme.font-size;
     default-font-weight: Theme.weight;
@@ -2547,7 +2551,9 @@ export component MainWindow inherits Window {
             height: 100%;
             title-bar := TitleBar {
                 version: root.version;
+                // Not over the End or Kill question.
                 MenuButton {
+                    enabled: root.asking == 0;
                     chosen(choice) => {
                         root.theme-chosen(choice);
                     }
@@ -2817,6 +2823,5 @@ export component MainWindow inherits Window {
     WindowEdges {
         width: 100%;
         height: 100%;
-        drop: body.drop;
     }
 }

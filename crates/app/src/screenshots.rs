@@ -18,7 +18,7 @@ use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel};
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 
-use crate::{MainWindow, Theme, ThemeChoice};
+use crate::{MainWindow, Theme, ThemeChoice, WindowFrame};
 
 struct Offscreen {
     window: Rc<MinimalSoftwareWindow>,
@@ -185,6 +185,7 @@ fn screenshots() {
         (ThemeChoice::Sebchat, "sebchat", 1024),
     ] {
         let ui = MainWindow::new().unwrap();
+        ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.global::<Theme>().set_choice(choice);
         crate::setup(
             &ui,
@@ -301,9 +302,25 @@ fn screenshots() {
         crate::present(&ui, crate::sample::unsplit());
         shot.save(&shot.render(), &dir.join(format!("unaccounted-{name}.png")));
 
-        // #36: the narrowest and the shortest window, the minimum size, and the minimum at 2x;
-        // and a window maximised on a 1920×1080 screen, where the legends wrap least.
+        // #98: Close under the pointer, then the window maximised: no shadow, outline or edges.
         crate::present(&ui, crate::sample::snapshot());
+        let frame = ui.global::<WindowFrame>();
+        let close = match choice {
+            ThemeChoice::Sebchat => (
+                shot.width as f32 - frame.get_drop() - 3.0 - 8.0 - 17.0,
+                23.0,
+            ),
+            _ => (shot.width as f32 - 1.0 - 4.0 - 12.0, 16.0),
+        };
+        shot.pointer(close.0, close.1, false);
+        shot.save(&shot.render(), &dir.join(format!("close-hover-{name}.png")));
+        shot.pointer(500.0, 500.0, false);
+        frame.set_maximized(true);
+        shot.save(&shot.render(), &dir.join(format!("maximised-{name}.png")));
+
+        // #36: the narrowest and the shortest window, the minimum size, and the minimum at 2x,
+        // each with SebChat's shadow beside it, so the window as seen has that size; and a window
+        // maximised on a 1920×1080 screen, where the legends wrap least.
         for (size, width, height, scale_factor) in [
             ("full", 1920, 1040, 1.0),
             ("narrow", 760, 844, 1.0),
@@ -312,6 +329,9 @@ fn screenshots() {
             ("min-2x", 1520, 960, 2.0),
         ] {
             window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+            frame.set_maximized(size == "full");
+            let drop = (frame.get_drop() * scale_factor) as u32;
+            let (width, height) = (width + drop, height + drop);
             window.set_size(PhysicalSize::new(width, height));
             // Icons for the new scale, as the next reading would load them.
             crate::present(&ui, crate::sample::snapshot());
@@ -420,6 +440,7 @@ fn screenshots() {
         (ThemeChoice::Sebchat, "sebchat", 1024),
     ] {
         let ui = MainWindow::new().unwrap();
+        ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.global::<Theme>().set_choice(choice);
         crate::setup(
             &ui,
@@ -545,6 +566,7 @@ fn screenshots() {
         (ThemeChoice::Sebchat, "sebchat", 1024),
     ] {
         let ui = MainWindow::new().unwrap();
+        ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.global::<Theme>().set_choice(choice);
         crate::setup(
             &ui,
@@ -638,6 +660,7 @@ fn screenshots() {
     let mut reader = crate::live::Reader::new();
     let interval = Duration::from_secs(1);
     let ui = MainWindow::new().unwrap();
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.global::<Theme>().set_choice(ThemeChoice::Light);
     crate::setup(
         &ui,
@@ -681,6 +704,7 @@ fn sample_window() -> (Shot, MainWindow) {
         height: 844,
     };
     let ui = MainWindow::new().unwrap();
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.global::<Theme>().set_choice(ThemeChoice::Dark);
     crate::setup(
         &ui,
@@ -868,6 +892,7 @@ fn bench_refresh() {
         .expect("the bench group belongs to an app");
     let (key, processes) = (app.key.clone(), app.pids.len());
     let ui = MainWindow::new().unwrap();
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
     crate::setup(
         &ui,
         first,

@@ -65,18 +65,19 @@ card for the bars and one Apps card holding the search line and the table, clipp
 corners. Every card keeps a 16 px margin to the window's edge and the tiles' gap (Breeze 8 px,
 SebChat 14 px) to its neighbours, and the bars card and the Apps card line up on both sides.
 
-**Title bar** (#98). SebWatch draws its own frame, so the window looks of a piece: Breeze Light
-and Dark get a 29 px bar in Breeze's header colour over its separator line, the icon at the
-left, "SebWatch <version>" centred and KWin Breeze's round buttons (red under the pointer for
-close), and a 1 px outline; SebChat gets a 44 px cream bar like SebChat's own (the name in
-Jersey 10, notched pixel buttons, a brown base line) and a 3 px brown outline. The menu button
-sits in the bar, left of minimise. Every theme casts SebChat's hard drop shadow, 9 px right of
-and below the window. The bar behaves as KWin's: dragging it moves the window, a double click
-maximises or restores, a right click opens KWin's window menu (Wayland and Windows; winit has
-none on X11), and the edges and corners resize, the right and bottom ones from the shadow so
-they don't cover the scroll bar. Maximised, by any means, the window drops its shadow, outline
-and edges. Without KWin's decoration the window has no KWin shading or button layout of the
-user's choosing. `scripts/test-frame` checks it on a kde-emu Plasma desktop, on Wayland and X11.
+**Title bar** (#98). SebWatch draws its own frame, so the window looks of a piece: Breeze Light and
+Dark get a 29 px bar in Breeze's header colour over its separator line, the icon at the left,
+"SebWatch <version>" centred and KWin Breeze's round buttons (red under the pointer for close), and
+a 1 px outline; SebChat gets a 44 px cream bar like SebChat's own (the name in Jersey 10, notched
+pixel buttons, a brown base line) and a 3 px brown outline. The menu button sits in the bar, left
+of minimise. In SebChat the window casts SebChat's hard drop shadow, 9 px right of and below it;
+Breeze has none. The bar behaves as KWin's: dragging it moves the window, a double click maximises
+or restores, a right click opens KWin's window menu (Wayland and Windows; winit has none on X11),
+and the edges and corners resize (in SebChat the right and bottom ones lie on the shadow, so they
+don't cover the scroll bar; in Breeze they are the window's last 4 px). Maximised, by any means,
+the window drops its shadow, outline and edges. Without KWin's decoration the window has no KWin
+shading or button layout of the user's choosing. `scripts/test-frame` checks it on a kde-emu Plasma
+desktop, on Wayland and X11.
 
 **Selecting, pausing, End and Kill** (#42, #63). A click selects a row (the theme's selection
 colour); only its arrow, or Right and Left, Enter and Space, expands it. The selection follows
@@ -96,11 +97,11 @@ reason. Pause, at the right of the search line, freezes the whole window: SebWat
 until Resume, a strip says "Paused at HH:MM:SS", and End and Kill still work, an ended row
 greyed with "ended" until Resume. What End and Kill do is in `docs/accounting.md`.
 
-**Small windows** (#36). The window is at least 760 × 480 (its shadow not counted) and remembers its size in the
-settings file (not when maximised or full screen). A narrow window keeps the name column at
-220 px and in view, while the value columns, header and rows together, scroll sideways under it
-(a shadow on its edge while scrolled; the scrollbar runs under the values only). A short one keeps about 8
-table rows and scrolls the whole page instead.
+**Small windows** (#36). The window is at least 760 × 480 (SebChat's shadow not counted) and
+remembers its size, without the shadow, in the settings file (not when maximised or full screen). A
+narrow window keeps the name column at 220 px and in view, while the value columns, header and rows
+together, scroll sideways under it (a shadow on its edge while scrolled; the scrollbar runs under
+the values only). A short one keeps about 8 table rows and scrolls the whole page instead.
 
 It refreshes every 2 s while visible and does nothing while minimised or hidden.
 Readings that fail say so rather than showing 0: "unavailable" in a tile, "n/a" in a table
@@ -108,20 +109,20 @@ cell, and a KDE-style inline warning above the bars when the figures stop updati
 cause and the time of the reading shown. A system that can't split memory by app shows a plain
 message in place of the table (#38).
 
-**Keyboard and screen readers.** Tab goes from the menu button to the tiles, the search field,
-End, Kill and Pause, the column headers and the table. The tiles are one Tab stop and the headers another: the arrows
-move inside each, and Enter or Space on a header sorts by it. Every tile and column header says
-in one sentence what its number measures (#41): in the bars' tooltip style on hover, at once
-when it has the keyboard focus, and as its accessible description. In the table, Up and Down
-move the focus, Home and End go to the ends, Right and Left (or Enter and Space) expand and fold
-apps, the fold and Closed apps; the focus follows its row when a refresh reorders the rows or a
-search narrows them. A focused row with a tooltip (an app's "Not attributed to processes" row)
+**Keyboard and screen readers.** Tab goes from the menu button to the tiles, the search field, End,
+Kill and Pause, the column headers and the table. The tiles are one Tab stop and the headers
+another: the arrows move inside each, and Enter or Space on a header sorts by it. Every tile and
+column header says in one sentence what its number measures (#41): in the bars' tooltip style on
+hover, at once when it has the keyboard focus, and as its accessible description. In the table, Up
+and Down move the focus, Home and End go to the ends, Right and Left (or Enter and Space) expand
+and fold apps, the fold and Closed apps; the focus follows its row when a refresh reorders the rows
+or a search narrows them. A focused row with a tooltip (an app's "Not attributed to processes" row)
 grows to show it as a second line. The menu opens with Enter, Space or Down; its items take the
 arrows, Enter and Escape. The focused item has Breeze's 1 px accent frame inside it (2 px and
 square in SebChat), shown after a key, not after a click. Rows, bar segments, tiles, column
 headers, the menu button, the title bar's Minimise, Maximise (Restore) and Close buttons (not Tab
-stops, as a system frame's aren't) and the menu's items have accessible roles and names; because AT-SPI
-through AccessKit 0.24 carries no text values or expanded state, the values, a tooltip and
+stops, as a system frame's aren't) and the menu's items have accessible roles and names; because
+AT-SPI through AccessKit 0.24 carries no text values or expanded state, the values, a tooltip and
 "expanded" or "collapsed" are in the description.
 `scripts/a11y` checks the AT-SPI tree on a headless KWin.
 
