@@ -10,7 +10,9 @@ Android emulators never appear.
 ## Technology
 
 - **Rust + Slint**, as in SebChat's PC app: Slint's winit backend with the femtovg renderer
-  and accessibility, far lighter than a web view. A Cargo workspace: `crates/core`
+  and accessibility, far lighter than a web view. On Windows, Slint's software renderer is built
+  in too: Slint falls back to it where femtovg finds no OpenGL 2.0 driver (VMs, Remote Desktop,
+  the Basic Display driver; #110, #136). A Cargo workspace: `crates/core`
   (`sebwatch-core`, all reading and accounting, no UI dependencies, tested headless) and
   `crates/app` (the `sebwatch` binary and its `ui/*.slint`).
 - **One platform seam** (#64, #112): `sebwatch-core` keeps what every platform shares in
@@ -151,7 +153,16 @@ narrow window keeps the name column at 220 px and in view, while the value colum
 together, scroll sideways under it (a shadow on its edge while scrolled; the scrollbar runs under
 the values only). A short one keeps about 8 table rows and scrolls the whole page instead.
 
-It refreshes every 2 s while visible and does nothing while minimised or hidden.
+It refreshes every 2 s while visible and does nothing while minimised or hidden. On Linux a
+minimised or hidden window draws no frames, so no frame means no reading. Windows keeps drawing a
+minimised window and the software renderer reports no frames, so there it asks winit every
+half second whether the window is shown and not minimised, and each refresh goes by the latest
+answer (#136). `scripts/test-windows-renderer` checks the fallback, the pause, startup and the
+shadow in a Remote Desktop session on TCSBackEnd: no OpenGL there; startup 0.15–1.9 s with the
+failed GL attempt (one start 5.6 s) and 0.12–2.9 s without it, the first start after a copy
+6.5–19.6 s either way; SebChat's shadow and transparent margin composite over the wallpaper as on
+Linux. A start that fails on Windows shows the error in a message box, as Explorer gives the app
+no stderr.
 Readings that fail say so rather than showing 0: "unavailable" in a tile, "n/a" in a table
 cell, and a KDE-style inline warning above the bars when the figures stop updating, giving the
 cause and the time of the reading shown. A system that can't split memory by app shows a plain
@@ -209,7 +220,8 @@ minimised; CPU from `/proc/<pid>/stat`, PSS from `/proc/<pid>/smaps_rollup`.
 - About 65 MB of the PSS is the GL driver every GL window loads (NVIDIA's EGL libraries and
   device mappings, and Mesa's LLVM, which glvnd loads alongside). Slint's software renderer
   measured 57 MB and 1.9 % visible (#8), but it has no frame notifications, so it kept reading
-  while minimised (1.1 %); not used.
+  while minimised (1.1 %); not used on Linux. On Windows it is only the fallback without OpenGL 2.0,
+  and the minimised check there doesn't need frames (#136).
 - The optimisation pass in #30 kept what `scripts/bench` showed, run interleaved with main
   (main 2.42 / 2.52 %, after 2.32 / 2.27 %): one cgroup walk per refresh instead of two, and no
   NVML power reading (shown nowhere, 1.2 ms). Measured and dropped as no gain: `lto`,

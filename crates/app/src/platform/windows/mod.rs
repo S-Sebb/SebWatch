@@ -7,4 +7,5 @@ pub mod files;
 pub mod icons;
 pub mod net_helper;
 pub mod shell;
+pub mod shown;
 pub mod theme;
