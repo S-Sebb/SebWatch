@@ -12,7 +12,7 @@ use sebwatch_core::model::{
 };
 use sebwatch_core::net;
 
-use crate::model::{App, Closed, Exited, Igpu, Part, Snapshot, Unreadable, Unsplit};
+use crate::model::{App, Closed, Exited, Igpu, Part, Snapshot, Unreadable};
 
 pub struct Reader {
     host: Native,
@@ -206,7 +206,8 @@ impl Reader {
 
     /// `expanded` holds the keys of the apps whose processes are shown.
     pub fn read(&mut self, interval: Duration, expanded: &HashSet<String>) -> io::Result<Snapshot> {
-        if !self.host.capabilities().splits_by_app {
+        let capabilities = self.host.capabilities();
+        if !capabilities.splits_by_app {
             return self.read_unsplit(interval);
         }
         let mem = self.host.memory()?;
@@ -380,11 +381,14 @@ impl Reader {
         Ok(Snapshot {
             taken: now,
             ram_total: mem.total,
-            swap_total: self.host.swap().0,
+            swap: self.swap(),
+            capabilities,
+            commit: self.host.commit(),
             zswap_pool: mem.zswap_pool,
             file_cache: mem.apps.iter().map(|a| a.file_cache).sum::<u64>() + mem.system_caches,
             kernel_caches: mem.kernel_caches,
             kernel: mem.kernel_and_drivers,
+            kernel_parts: mem.kernel_parts,
             free: mem.free,
             apps,
             closed,
@@ -404,7 +408,7 @@ impl Reader {
             net: traffic.as_ref().map(|t| t.version.clone()),
             pressure: self.pressure(),
             zswap: self.host.zswap(),
-            unsplit: None,
+            unsplit: false,
         })
     }
 
@@ -420,17 +424,19 @@ impl Reader {
             unavailable,
         } = self.read_gpu(interval);
         let igpu = self.host.igpu();
-        let (swap_total, swap_free) = self.host.swap();
         Ok(Snapshot {
             taken,
             ram_total: totals.total,
-            swap_total,
+            swap: self.swap(),
+            capabilities: self.host.capabilities(),
+            commit: self.host.commit(),
             zswap_pool: totals.zswap_pool,
             file_cache: totals.file_cache,
             kernel_caches: totals.kernel_caches,
             kernel: totals
                 .total
                 .saturating_sub(totals.free + totals.file_cache + totals.zswap_pool),
+            kernel_parts: Vec::new(),
             free: totals.free,
             apps: Vec::new(),
             closed: Closed::default(),
@@ -450,14 +456,18 @@ impl Reader {
             net: None,
             pressure: self.pressure(),
             zswap: self.host.zswap(),
-            unsplit: Some(Unsplit {
-                swap_used: swap_total.saturating_sub(swap_free),
-            }),
+            unsplit: true,
         })
     }
 }
 
 impl Reader {
+    /// Swap's size and use.
+    fn swap(&mut self) -> Option<(u64, u64)> {
+        let (size, free) = self.host.swap()?;
+        Some((size, size.saturating_sub(free)))
+    }
+
     /// The closed-apps entry, its groups named like apps and merged by name.
     fn closed(&mut self, entry: &AppMemory) -> Closed {
         let mut exited: Vec<Exited> = Vec::new();

@@ -174,6 +174,7 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
         system_caches,
         kernel_caches: kernel_caches + system_caches,
         available,
+        kernel_parts: Vec::new(),
     })
 }
 

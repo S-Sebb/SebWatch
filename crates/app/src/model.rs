@@ -15,7 +15,7 @@ use crate::{
     Tile,
 };
 use sebwatch_core::host::{Host, Native};
-use sebwatch_core::model::{GroupKey, Labels, Zswap};
+use sebwatch_core::model::{Capabilities, GroupKey, Labels, Zswap};
 
 /// The names of the rows whose sources differ by platform.
 const LABELS: Labels = <Native as Host>::LABELS;
@@ -37,13 +37,21 @@ pub struct Snapshot {
     /// When it was read, for the tiles' graphs.
     pub taken: Instant,
     pub ram_total: u64,
-    pub swap_total: u64,
+    /// Swap's size and its use as the system counts it; None when it couldn't be read, and
+    /// then its bar and line are hidden.
+    pub swap: Option<(u64, u64)>,
+    /// What the system reads by app; the rest is hidden.
+    pub capabilities: Capabilities,
+    /// Commit charge and commit limit, where the system has them (Windows).
+    pub commit: Option<(u64, u64)>,
     /// Compressed pages no app is charged for.
     pub zswap_pool: u64,
     pub file_cache: u64,
     /// The part of `file_cache` in reclaimable kernel caches.
     pub kernel_caches: u64,
     pub kernel: u64,
+    /// Parts of `kernel` the system names, for its tooltip.
+    pub kernel_parts: Vec<(&'static str, u64)>,
     pub free: u64,
     /// Sorted by RAM in use, largest first.
     pub apps: Vec<App>,
@@ -71,9 +79,9 @@ pub struct Snapshot {
     pub pressure: Option<f64>,
     /// None while zswap is off.
     pub zswap: Option<Zswap>,
-    /// Some on a system that can't split memory by app (no cgroup v2 memory accounting or no
-    /// systemd user session): `apps` is empty and `kernel` holds all memory in use.
-    pub unsplit: Option<Unsplit>,
+    /// A system that can't split memory by app (no cgroup v2 memory accounting or no systemd
+    /// user session): `apps` is empty and `kernel` holds all memory in use.
+    pub unsplit: bool,
 }
 
 pub struct Igpu {
@@ -86,10 +94,6 @@ pub struct Igpu {
     /// The apps' memory in the card's own memory; none on an integrated GPU, which keeps it
     /// all in RAM.
     pub dedicated: u64,
-}
-
-pub struct Unsplit {
-    pub swap_used: u64,
 }
 
 pub struct App {
@@ -329,6 +333,8 @@ pub struct View {
     gpu_unavailable: bool,
     /// Set from the reading for the rows: the Intel or AMD GPU tile counts every process.
     igpu_whole: bool,
+    /// Set from the reading: apps can't open, as their processes can't be listed.
+    apps_shut: bool,
     /// Readings failed in a row since the last one shown, and the last error.
     failures: u32,
     error: String,
@@ -463,6 +469,8 @@ pub struct Shown {
     pub warning: String,
     /// The system can't split memory by app: a message replaces the table.
     pub unsplit: bool,
+    /// Which columns show and whether apps open.
+    pub capabilities: Capabilities,
     pub selected: Option<Selected>,
 }
 
@@ -497,6 +505,15 @@ impl View {
         }
     }
 
+    /// The key in `expanded` of the row `key` names, where it opens: apps only while their
+    /// processes can be listed.
+    fn opens(&self, key: &RowId) -> Option<String> {
+        match key {
+            RowId::App(_) if self.apps_shut => None,
+            _ => key.expand_key().map(String::from),
+        }
+    }
+
     /// A click on the row at `index`: selects it.
     pub fn pick(&mut self, index: usize) -> bool {
         if index < self.tree.len() {
@@ -507,10 +524,9 @@ impl View {
 
     /// A click on the row's arrow: expands or folds it. True when it did.
     pub fn expand(&mut self, index: usize) -> bool {
-        let Some(key) = self.tree.get(index).and_then(|n| n.key.expand_key()) else {
+        let Some(key) = self.tree.get(index).and_then(|n| self.opens(&n.key)) else {
             return false;
         };
-        let key = key.to_string();
         self.toggle(&key);
         true
     }
@@ -584,7 +600,7 @@ impl View {
             return false;
         };
         let node = &self.tree[i];
-        let opens = node.key.expand_key().map(String::from);
+        let opens = self.opens(&node.key);
         let expanded = opens.as_ref().is_some_and(|k| self.expanded.contains(k));
         match key {
             TableKey::Up => self.focus_on(i.saturating_sub(1)),
@@ -725,6 +741,7 @@ impl View {
         self.tree.clear();
         self.gpu_unavailable = s.nvidia_unavailable;
         self.igpu_whole = s.igpu.as_ref().is_some_and(|g| g.whole_device);
+        self.apps_shut = !s.capabilities.processes;
         let ram = top(&s.apps, |a| a.ram);
         let swap = top(&s.apps, |a| a.swap);
         let vram = top(&s.apps, |a| a.vram.unwrap_or(0));
@@ -781,7 +798,8 @@ impl View {
                     self.shown_at
                 ),
             },
-            unsplit: s.unsplit.is_some(),
+            unsplit: s.unsplit,
+            capabilities: s.capabilities,
             selected: None,
             sort: self.sort_shown(s),
             filtered: match self.searching() {
@@ -813,11 +831,13 @@ impl View {
     }
 
     /// The saved order, or the default while its column is hidden (no network helper, no Intel
-    /// or AMD GPU); the saved one comes back with the column.
+    /// or AMD GPU, no swap, file cache, CPU or disk by app); the saved one comes back with the column.
     fn sort_shown(&self, s: &Snapshot) -> Sort {
         let hidden = match self.sort.column {
             Column::Download | Column::Upload => s.net.is_none(),
             Column::Igpu => s.igpu.is_none(),
+            Column::Swap | Column::Cache => !s.capabilities.app_swap_and_cache,
+            Column::Cpu | Column::Disk => !s.capabilities.cpu_io,
             _ => false,
         };
         if hidden { Sort::default() } else { self.sort }
@@ -914,7 +934,7 @@ impl View {
     }
 
     fn app_rows(&mut self, rows: &mut Vec<Row>, app: &App, series: i32, parent: Option<RowId>) {
-        let expanded = self.expanded.contains(&app.key);
+        let expanded = !self.apps_shut && self.expanded.contains(&app.key);
         // A detail after "·" names this instance of the app, as in "Android emulator · guide35".
         let name = match app.detail.starts_with('·') {
             true => format!("{} {}", app.name, app.detail),
@@ -1347,7 +1367,7 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
             total,
             &[],
         ),
-        if s.unsplit.is_some() {
+        if s.unsplit {
             segment(
                 SegmentKind::Kernel,
                 "Used, not split by app",
@@ -1356,7 +1376,14 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
                 &[],
             )
         } else {
-            segment(SegmentKind::Kernel, LABELS.kernel, s.kernel, total, &[])
+            // The parts the system names: Windows' pools.
+            let parts: Vec<String> = s
+                .kernel_parts
+                .iter()
+                .filter(|(_, size)| *size > 0)
+                .map(|(name, size)| format!("{name} {}", bytes(*size)))
+                .collect();
+            segment(SegmentKind::Kernel, LABELS.kernel, s.kernel, total, &parts)
         },
         segment(
             SegmentKind::Cache,
@@ -1367,7 +1394,7 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         ),
         segment(SegmentKind::Free, "Free", s.free, total, &[]),
     ]);
-    if s.unsplit.is_some() {
+    if s.unsplit {
         // No apps: memory in use leads, where they would be.
         let kernel = segments.iter().position(|s| s.kind == SegmentKind::Kernel);
         let used = segments.remove(kernel.expect("added above"));
@@ -1378,8 +1405,12 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     bar("Memory", used, segments, "")
 }
 
+/// The swap bar; its title alone where swap couldn't be read, which keeps the popup's other
+/// lines reachable.
 fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
-    let total = s.swap_total;
+    let Some((total, _)) = s.swap else {
+        return bar(LABELS.swap, String::new(), Vec::new(), "");
+    };
     let mut segments: Vec<Segment> = named
         .iter()
         .map(|app| {
@@ -1388,14 +1419,20 @@ fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         })
         .collect();
     let used = swap_used(s);
-    if s.unsplit.is_some() {
+    let free = if s.unsplit {
         segments.push(segment(SegmentKind::Other, "Used swap", used, total, &[]));
-    }
+        "Free swap"
+    } else if !s.capabilities.app_swap_and_cache {
+        segments.push(segment(SegmentKind::Other, "In use", used, total, &[]));
+        "Free"
+    } else {
+        "Free swap"
+    };
     segments.extend(others(&s.apps, named, |a| a.swap, total));
     segments.extend(closed_segment(&s.closed, s.closed.swap, total));
     segments.push(segment(
         SegmentKind::Free,
-        "Free swap",
+        free,
         total.saturating_sub(used),
         total,
         &[],
@@ -1410,9 +1447,9 @@ fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
 }
 
 fn swap_used(s: &Snapshot) -> u64 {
-    match &s.unsplit {
-        Some(unsplit) => unsplit.swap_used,
-        None => s.apps.iter().map(|a| a.swap).sum::<u64>() + s.closed.swap,
+    match s.swap {
+        Some((_, used)) if s.unsplit || !s.capabilities.app_swap_and_cache => used,
+        _ => s.apps.iter().map(|a| a.swap).sum::<u64>() + s.closed.swap,
     }
 }
 
@@ -1445,7 +1482,9 @@ fn swap_label(app: &App) -> String {
 
 /// The Swap title's popup, "Memory pressure and swap": pressure, swap and where it is, then the
 /// apps with the most swap (`most`, most first) with the RAM and swap closing each would free.
+/// Where swap isn't split by app (Windows), "Page file and commit charge": those two rows.
 fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
+    let by_app = s.capabilities.app_swap_and_cache;
     let used = swap_used(s);
     let row = |key: &str, strong: &str, value: String| InfoRow {
         key: key.into(),
@@ -1461,12 +1500,18 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
         };
         rows.push(row("Pressure", level, format!("· {p:.0}% waiting")));
     }
-    rows.push(row(
-        "Swap",
-        "",
-        format!("{} of {}", bytes(used), bytes(s.swap_total)),
-    ));
-    if used > 0 {
+    if let Some((total, _)) = s.swap {
+        rows.push(row(
+            LABELS.swap,
+            "",
+            format!("{} of {}", bytes(used), bytes(total)),
+        ));
+    }
+    if let Some((charge, limit)) = s.commit {
+        let commit = format!("{} of {}", bytes(charge), bytes(limit));
+        rows.push(row("Commit charge", "", commit));
+    }
+    if by_app && s.swap.is_some() && used > 0 {
         let stored = s.zswap.as_ref().map_or(0, |z| z.stored);
         if let Some(z) = &s.zswap {
             let zswap = format!("{} in {} of RAM", bytes(z.stored), bytes(z.pool));
@@ -1477,7 +1522,7 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
     // RAM in use and swap, not file cache: the kernel frees that anyway when it needs to.
     let top: Vec<SwapHolder> = most
         .iter()
-        .take(MOST_IN_SWAP)
+        .take(if by_app { MOST_IN_SWAP } else { 0 })
         .map(|app| {
             let (kind, colour) = match series.get(app.key.as_str()) {
                 Some(&c) => (SegmentKind::App, c as i32),
@@ -1493,7 +1538,10 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
         })
         .collect();
     SwapInfo {
-        title: "Memory pressure and swap".into(),
+        title: match by_app {
+            true => "Memory pressure and swap".into(),
+            false => format!("{} and commit charge", LABELS.swap).into(),
+        },
         high: s.pressure.is_some_and(|p| pressure(p) == Pressure::High),
         rows: ModelRc::from(Rc::new(VecModel::from(rows))),
         top: ModelRc::from(Rc::new(VecModel::from(top))),
@@ -1530,7 +1578,7 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     if unattributed > 0 {
         segments.push(segment(
             SegmentKind::Kernel,
-            if s.unsplit.is_some() {
+            if s.unsplit {
                 "Used"
             } else {
                 "Driver and other"
@@ -2023,10 +2071,10 @@ mod tests {
         assert_eq!(
             popup_lines(&info),
             [
-                "Pressure: None · 0% waiting",
-                "Swap: 15.6 GB of 32.0 GB",
-                "zswap: 6.1 GB in 1.9 GB of RAM",
-                "On disk: 9.5 GB"
+                "Pressure: None · 0% waiting".to_string(),
+                format!("{}: 15.6 GB of 32.0 GB", LABELS.swap),
+                "zswap: 6.1 GB in 1.9 GB of RAM".into(),
+                "On disk: 9.5 GB".into()
             ]
         );
         // Claude agents has the most RAM, the emulator the most swap. Each with its RAM in use
@@ -2048,7 +2096,10 @@ mod tests {
         s.closed.swap = 0;
         let info = View::default().update(s).swap_info;
         assert_eq!(slint::Model::row_count(&info.top), 0);
-        assert_eq!(&popup_lines(&info)[1..], ["Swap: 0 of 32.0 GB"]);
+        assert_eq!(
+            &popup_lines(&info)[1..],
+            [format!("{}: 0 of 32.0 GB", LABELS.swap)]
+        );
     }
 
     #[test]
@@ -2791,6 +2842,69 @@ mod tests {
         assert!(time.len() == 8 && time.split(':').count() == 3, "{time}");
         assert_eq!(names(&shown.memory), names(&view.render().memory));
         assert_eq!(view.update(crate::sample::snapshot()).warning, "");
+    }
+
+    #[test]
+    fn windows_hides_what_it_cant_read_and_shows_the_page_file_and_commit_charge() {
+        let mut view = View {
+            sort: Sort::default().click(Column::Swap),
+            ..View::default()
+        };
+        let shown = view.update(crate::sample::windows());
+        assert!(!shown.capabilities.app_swap_and_cache && !shown.capabilities.cpu_io);
+        // A hidden column doesn't sort.
+        assert_eq!(shown.sort, Sort::default());
+        view.sort = Sort::default().click(Column::Cpu);
+        assert_eq!(view.render().sort, Sort::default());
+
+        assert_eq!(names(&shown.swap), ["In use", "Free"]);
+        assert_eq!(shown.swap.total, "3.4 GB used of 9.5 GB");
+        let info = &shown.swap_info;
+        assert_eq!(info.title, format!("{} and commit charge", LABELS.swap));
+        assert_eq!(
+            popup_lines(info),
+            [
+                format!("{}: 3.4 GB of 9.5 GB", LABELS.swap),
+                "Commit charge: 18.2 GB of 25.2 GB".into()
+            ]
+        );
+        assert!(!info.high);
+        assert_eq!(slint::Model::row_count(&info.top), 0);
+
+        // The kernel's tooltip names its pools and nothing else; no tooltip explains.
+        let kernel = slint::Model::iter(&shown.memory.segments)
+            .find(|s| s.kind == SegmentKind::Kernel)
+            .unwrap();
+        let notes: Vec<_> = slint::Model::iter(&kernel.notes).collect();
+        assert_eq!(notes, ["Nonpaged pool 880 MB", "Paged pool 604 MB"]);
+        for segment in slint::Model::iter(&shown.memory.segments) {
+            assert!(
+                slint::Model::iter(&segment.notes).all(|n| !n.contains("swap")),
+                "{}",
+                segment.name
+            );
+        }
+
+        // Apps don't open: their processes can't be listed yet.
+        let rows = app_rows(&mut view);
+        assert!(rows.iter().all(|r| !r.expanded));
+        assert!(!view.expand(0));
+        view.focus_on(0);
+        assert!(!view.press(TableKey::Right));
+        assert!(view.expanded().is_empty());
+    }
+
+    #[test]
+    fn a_page_file_that_cant_be_read_leaves_its_bar_empty_and_the_commit_charge() {
+        let mut s = crate::sample::windows();
+        s.swap = None;
+        let shown = View::default().update(s);
+        assert_eq!(names(&shown.swap), Vec::<String>::new());
+        assert_eq!(shown.swap.total, "");
+        assert_eq!(
+            popup_lines(&shown.swap_info),
+            ["Commit charge: 18.2 GB of 25.2 GB"]
+        );
     }
 
     #[test]

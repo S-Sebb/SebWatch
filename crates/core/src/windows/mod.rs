@@ -2,11 +2,12 @@
 //! package or process tree (`apps`) and named from version info and package manifests
 //! (`naming`). A [`GroupKey`](crate::model::GroupKey) is `svc:<service>`, `pkg:<package family>` or `exe:<image path>`.
 //! The parsing and grouping are plain Rust, built and tested on every OS; what calls Windows is
-//! built only there. Still unsupported or empty until its reader lands: memory (#116), CPU,
-//! disk and process rows (#117), GPUs (#118), network and per-app disk through the ETW helper
+//! built only there. Memory by app is in `memory`. Still unsupported or empty until its reader
+//! lands: CPU, disk and process rows (#117), GPUs (#118), network and per-app disk through the ETW helper
 //! (#124).
 
 pub mod apps;
+pub mod memory;
 pub mod naming;
 pub mod ntprocess;
 

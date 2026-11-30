@@ -106,6 +106,56 @@ file cache for every app, not only closed ones. Linux 5.15's `memory.stat` has n
 total: RAM in use then has no kernel memory (it stays in Kernel, drivers and unattributed), and
 `slab_reclaimable` still counts as file cache, uncapped.
 
+## Memory on Windows (`crates/core/src/windows/memory.rs`)
+
+Each group is one app. Apps plus Free, Compressed memory, File cache and Kernel, drivers and
+unattributed sum exactly to `PhysicalTotal`; the page file is outside RAM. Checked on YukaROG
+(Windows 11, 16 GB, 2026-11-30) against Windows' own counters, which Task Manager shows:
+total, available, commit charge, page file and Memory Compression's working set matched, and
+the apps' RAM was within about 1% of every process's `Working Set - Private` (`scripts/test-windows-memory.ps1`).
+CI's `windows_memory` example runs on `windows-latest`. It fails unless the parts sum to the
+total, and unless they agree with figures read apart from them: Free plus File cache within 2%
+of RAM of `PhysicalAvailable`, the named pools within the remainder, the remainder under half
+of RAM.
+
+| Row | Windows (Linux: see above and below) |
+|---|---|
+| Total | `GetPerformanceInfo` `PhysicalTotal × PageSize`: the RAM Windows manages, as `MemTotal` |
+| App's RAM in use | Σ `WorkingSetPrivateSize` of its processes from the process table: pages no other process shares. Shared and image pages (DLLs, shared sections) count in no app |
+| Free | PDH `Memory\Free & Zero Page List Bytes` |
+| File cache | PDH `Memory\Standby Cache {Reserve, Normal Priority, Core} Bytes`: the standby list, freed on demand; system-wide only, so every app's File cache is hidden |
+| Compressed memory | the working set of the `Memory Compression` process (System's child): the compression store in RAM. Each app's compressed pages are in it, not in the app's RAM |
+| Kernel, drivers and unattributed | `Total - Free - File cache - Compressed memory - Σ apps' RAM`. The counters are read moments apart; where they claim more than the total, the remainder is 0 and the excess comes off Free, then File cache, so the parts still sum to it. It holds the kernel's pools, the modified list, shared and image pages, the System and Registry processes, drivers' memory. Its tooltip names the nonpaged pool, the paged pool's resident part and the modified list (PDH `Pool Nonpaged Bytes`, `Pool Paged Resident Bytes`, `Modified Page List Bytes`); on YukaROG it was 28% of RAM, a third of that the pools |
+| Available | `PhysicalAvailable` (free, zeroed and standby) |
+| Page file | `NtQuerySystemInformation(SystemPageFileInformation)`: every page file's size and use, summed |
+| Commit charge | `GetPerformanceInfo` `CommitTotal` of `CommitLimit` |
+
+The PDH query takes about a second to build, so it is built on the first reading and kept;
+a reading then takes about 13 ms (process table, paths of new processes, service list and
+counters). If it can't be built, it isn't tried again and memory isn't split by app: the
+window shows totals, Free then holding the standby list as well (`PhysicalAvailable`) and
+File cache none. A page file that can't be read leaves the Page file bar empty and its
+popup row out; the commit charge stays.
+
+What Windows can't give, so it is hidden rather than shown as "n/a" (Seb's decision, #64):
+
+1. **No PSS.** Shared pages aren't split between processes; an app's RAM leaves them out, so
+   it is lower than Task Manager's "Working set" and the remainder is larger.
+2. **No file cache by app.** The standby list is system-wide: no File cache column; File cache
+   is one segment.
+3. **No swap by app.** Windows doesn't say how much of a process is in the page file: no
+   Swapped out column and no "more is swapped out" in tooltips; the Page file bar is In use and
+   Free only.
+4. **No compressed share by app.** Compressed memory is one row.
+5. **No Left by closed apps.** Nothing is charged to a program after it exits.
+6. **No memory pressure.** There is no PSI: no pressure line or chip. The ⓘ popup after Page
+   file shows the commit charge instead, Windows' hard limit.
+7. **Integrated GPUs' memory** is system RAM the graphics kernel allocates, in no working set:
+   it lands in the remainder.
+
+Until their readers land (#117), CPU (cores) and Disk are hidden too
+(`Capabilities::cpu_io`), and apps don't open to their processes (`Capabilities::processes`).
+
 ## Drill-down: processes inside an app
 
 Read only for expanded apps (`crates/core/src/linux/processes.rs`), from each of the app's groups'
@@ -416,6 +466,9 @@ opened then and held, so a PID reused later is never touched.
   it has some, is its own segment in the swap bar too.
 - **Swap bar**: the five biggest apps by swap, Other apps, and free swap (`SwapTotal` minus every
   app's swap).
+- **Windows** has no Swapped out or File cache columns (`Capabilities::app_swap_and_cache`), a
+  Page file bar of In use and Free, and a popup "Page file and commit charge" with two rows,
+  Page file and Commit charge (see Memory on Windows).
 - **Memory pressure and swap** (popup of the ⓘ button after the Swap title, on Linux):
   - Pressure: `some avg10` of `/proc/pressure/memory`, the share of the last 10 s some task
     waited for memory ("Some · 3% waiting"). High from 10%, Some from 1%, else None; High also

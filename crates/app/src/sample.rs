@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use crate::model::{App, Closed, Exited, Igpu, Part, Snapshot, Unreadable};
+use sebwatch_core::model::Capabilities;
 
 const K: f64 = 1024.0;
 const M: f64 = K * K;
@@ -376,12 +377,23 @@ pub fn snapshot() -> Snapshot {
     Snapshot {
         taken: Instant::now(),
         ram_total,
-        swap_total: b(32.0, G),
+        swap: Some((
+            b(32.0, G),
+            apps.iter().map(|a| a.swap).sum::<u64>() + closed.swap,
+        )),
+        capabilities: Capabilities {
+            splits_by_app: true,
+            app_swap_and_cache: true,
+            cpu_io: true,
+            processes: true,
+        },
+        commit: None,
         zswap_pool,
         file_cache,
         kernel_caches: apps_caches + closed_caches,
         // The remainder, as in docs/accounting.md.
         kernel: ram_total - apps_ram - closed.ram - zswap_pool - file_cache - free,
+        kernel_parts: Vec::new(),
         free,
         apps,
         closed,
@@ -404,7 +416,7 @@ pub fn snapshot() -> Snapshot {
             stored: b(6.1, G),
             pool: b(1.9, G),
         }),
-        unsplit: None,
+        unsplit: false,
     }
 }
 
@@ -468,12 +480,49 @@ pub fn unavailable() -> Snapshot {
 pub fn unsplit() -> Snapshot {
     let s = snapshot();
     let used: u64 = s.ram_total - s.free - s.file_cache - s.zswap_pool;
-    let swap_used = s.apps.iter().map(|a| a.swap).sum::<u64>() + s.closed.swap;
     Snapshot {
         kernel: used,
         apps: Vec::new(),
         closed: Default::default(),
-        unsplit: Some(crate::model::Unsplit { swap_used }),
+        unsplit: true,
+        capabilities: Capabilities {
+            splits_by_app: false,
+            ..s.capabilities
+        },
+        ..s
+    }
+}
+
+/// The same machine as Windows reads it: no swap, file cache, CPU, disk or processes by app, no
+/// closed apps or pressure, the page file's use and the commit charge, the kernel's pools named.
+pub fn windows() -> Snapshot {
+    let mut s = snapshot();
+    for app in &mut s.apps {
+        app.swap = 0;
+        app.file_cache = 0;
+        app.zswap = None;
+        app.cpu = 0.0;
+        app.disk_per_s = None;
+    }
+    let apps_ram: u64 = s.apps.iter().map(|a| a.ram).sum();
+    Snapshot {
+        kernel: s.ram_total - apps_ram - s.zswap_pool - s.file_cache - s.free,
+        kernel_parts: vec![
+            ("Nonpaged pool", b(880.0, M)),
+            ("Paged pool", b(604.0, M)),
+            ("Modified pages", 0),
+        ],
+        closed: Default::default(),
+        swap: Some((b(9.5, G), b(3.4, G))),
+        capabilities: Capabilities {
+            app_swap_and_cache: false,
+            cpu_io: false,
+            processes: false,
+            ..s.capabilities
+        },
+        commit: Some((b(18.2, G), b(25.2, G))),
+        pressure: None,
+        zswap: None,
         ..s
     }
 }

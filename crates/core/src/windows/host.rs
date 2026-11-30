@@ -15,6 +15,7 @@ use crate::model::{
 use crate::net;
 
 use super::apps::{self, Extra, Service};
+use super::memory::{self, Counters, Performance};
 use super::naming;
 use super::ntprocess::{self, NtProcess};
 
@@ -28,6 +29,17 @@ pub struct Windows {
     groups: HashMap<u32, GroupKey>,
     /// Names and icons read from programs' files and packages, which don't change.
     names: HashMap<GroupKey, AppName>,
+    pdh: Pdh,
+    /// `GetPerformanceInfo` as the last memory reading read it, for the page file and commit.
+    perf: Option<Performance>,
+}
+
+/// The PDH query of the page lists, built on the first reading: building it takes up to a
+/// second, so a failed build isn't tried again and memory isn't split by app.
+enum Pdh {
+    NotBuilt,
+    Built(Counters),
+    Failed,
 }
 
 /// What doesn't change while a process runs.
@@ -200,25 +212,60 @@ impl Host for Windows {
             table: Vec::new(),
             groups: HashMap::new(),
             names: HashMap::new(),
+            pdh: Pdh::NotBuilt,
+            perf: None,
         }
     }
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            splits_by_app: false,
+            splits_by_app: !matches!(self.pdh, Pdh::Failed),
+            app_swap_and_cache: false,
+            // Until their readers land (#117).
+            cpu_io: false,
+            processes: false,
         }
     }
 
     fn memory(&mut self) -> io::Result<MemorySnapshot> {
-        Err(unsupported())
+        self.refresh()?;
+        let perf = *self.perf.insert(memory::performance()?);
+        if let Pdh::NotBuilt = self.pdh {
+            match Counters::new() {
+                Ok(counters) => self.pdh = Pdh::Built(counters),
+                Err(e) => {
+                    self.pdh = Pdh::Failed;
+                    return Err(e);
+                }
+            }
+        }
+        let Pdh::Built(counters) = &mut self.pdh else {
+            return Err(io::Error::other("memory isn't split by app"));
+        };
+        let system = counters.system(&perf)?;
+        Ok(memory::snapshot(&self.table, &self.groups, &system))
     }
 
+    /// Without the page lists: free and standby pages are one, Free.
     fn totals(&mut self) -> io::Result<Totals> {
-        Err(unsupported())
+        self.refresh()?;
+        let perf = *self.perf.insert(memory::performance()?);
+        Ok(Totals {
+            total: perf.total,
+            free: perf.available,
+            file_cache: 0,
+            kernel_caches: 0,
+            zswap_pool: memory::compressed(&self.table),
+        })
     }
 
-    fn swap(&mut self) -> (u64, u64) {
-        (0, 0)
+    fn swap(&mut self) -> Option<(u64, u64)> {
+        let (size, used) = memory::page_file(self.perf?.page_size).ok()?;
+        Some((size, size.saturating_sub(used)))
+    }
+
+    fn commit(&mut self) -> Option<(u64, u64)> {
+        self.perf.map(|p| (p.commit, p.commit_limit))
     }
 
     fn zswap(&mut self) -> Option<Zswap> {
