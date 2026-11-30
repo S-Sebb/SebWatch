@@ -89,8 +89,10 @@ pub struct Capabilities {
     pub splits_by_app: bool,
     /// Each app's swap and file cache are known; else their columns and splits are hidden.
     pub app_swap_and_cache: bool,
-    /// Each app's CPU and disk use are read; else their columns are hidden.
-    pub cpu_io: bool,
+    /// Each app's CPU use is read; else its column is hidden.
+    pub app_cpu: bool,
+    /// Each app's disk use is read; else its column is hidden.
+    pub app_disk: bool,
     /// An app's processes can be listed; else apps don't expand.
     pub processes: bool,
 }

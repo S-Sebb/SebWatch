@@ -40,8 +40,9 @@ pub trait Host {
     /// Share of the last 10 s some task waited for memory, 0–100; None where it isn't tracked.
     fn pressure(&mut self) -> Option<f64>;
 
-    /// The CPU and disk counters of `groups`; the empty key reads the whole system. A group that
-    /// is gone is left out.
+    /// The CPU and disk counters of `groups`; the empty key reads the whole system, and a
+    /// platform that reads it apart from the groups adds it unasked. A group that is gone is
+    /// left out.
     fn cpu_io<'a>(&mut self, groups: impl IntoIterator<Item = &'a GroupKey>) -> CpuIoSample;
 
     /// The group's processes; none once it has gone.

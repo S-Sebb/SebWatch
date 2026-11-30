@@ -1,4 +1,4 @@
-//! A real-time PDH query, shared by the memory and GPU readers. Adding counters takes up to a
+//! A real-time PDH query, shared by the memory, GPU and disk readers. Adding counters takes up to a
 //! second (wildcards expand over every instance), so a query is built once and kept; [`Lazy`]
 //! builds it on first use and remembers a failure instead of trying again every refresh.
 
@@ -6,9 +6,9 @@ use std::io;
 
 use windows_sys::Win32::System::Performance::{
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE,
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW,
-    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue,
-    PdhOpenQueryW,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_RAW_COUNTER,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhGetFormattedCounterValue, PdhGetRawCounterValue, PdhOpenQueryW,
 };
 
 pub use windows_sys::Win32::System::Performance::{PDH_FMT_DOUBLE, PDH_FMT_LARGE};
@@ -94,6 +94,23 @@ impl Query {
         };
         check(status, &self.paths[i])?;
         Ok(value)
+    }
+
+    /// Counter `i`'s raw value at the last collect: a count's is its running total. An error
+    /// where PDH doesn't mark it valid.
+    pub fn raw(&self, i: usize) -> io::Result<i64> {
+        let mut raw = PDH_RAW_COUNTER::default();
+        // SAFETY: a counter of this query; `raw` is written.
+        let status =
+            unsafe { PdhGetRawCounterValue(self.counters[i], std::ptr::null_mut(), &mut raw) };
+        check(status, &self.paths[i])?;
+        match raw.CStatus {
+            PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA => Ok(raw.FirstValue),
+            status => Err(io::Error::other(format!(
+                "PDH {}: status {status:#x}",
+                self.paths[i]
+            ))),
+        }
     }
 
     /// Wildcard counter `i`'s instances at the last collect, by name; those without a valid

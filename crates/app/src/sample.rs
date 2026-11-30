@@ -384,7 +384,8 @@ pub fn snapshot() -> Snapshot {
         capabilities: Capabilities {
             splits_by_app: true,
             app_swap_and_cache: true,
-            cpu_io: true,
+            app_cpu: true,
+            app_disk: true,
             processes: true,
         },
         commit: None,
@@ -494,16 +495,28 @@ pub fn unsplit() -> Snapshot {
     }
 }
 
-/// The same machine as Windows reads it: no swap, file cache, CPU, disk or processes by app, no
-/// closed apps or pressure, the page file's use and the commit charge, the kernel's pools named.
+/// The same machine as Windows reads it: no swap, file cache or disk by app, no closed apps or
+/// pressure, the page file's use and the commit charge, the kernel's pools named. Every process
+/// is read and an app's RAM is its processes' sum.
 pub fn windows() -> Snapshot {
     let mut s = snapshot();
     for app in &mut s.apps {
         app.swap = 0;
         app.file_cache = 0;
         app.zswap = None;
-        app.cpu = 0.0;
         app.disk_per_s = None;
+        app.parts.retain(|p| p.ram.is_some());
+        for part in &mut app.parts {
+            part.swap = None;
+            part.disk_per_s = None;
+        }
+        if !app.parts.is_empty() {
+            app.ram = app.parts.iter().filter_map(|p| p.ram).sum();
+        }
+        app.unattributed_ram = 0;
+        app.unattributed_swap = 0;
+        app.over_charge = 0;
+        app.unreadable.clear();
     }
     let apps_ram: u64 = s.apps.iter().map(|a| a.ram).sum();
     Snapshot {
@@ -517,8 +530,7 @@ pub fn windows() -> Snapshot {
         swap: Some((b(9.5, G), b(3.4, G))),
         capabilities: Capabilities {
             app_swap_and_cache: false,
-            cpu_io: false,
-            processes: false,
+            app_disk: false,
             ..s.capabilities
         },
         commit: Some((b(18.2, G), b(25.2, G))),
