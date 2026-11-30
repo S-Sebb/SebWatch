@@ -50,6 +50,63 @@ export struct Bar {
     segments: [Segment],
 }
 
+// One arc of the Disk page's sunburst, in a 1000 × 1000 square.
+export struct DiskArc {
+    commands: string,
+    kind: SegmentKind,
+    series: int,
+    // How far towards the card's colour: lighter further out.
+    shade: float,
+    hovered: bool,
+}
+
+// A first-ring arc, in the list beside the sunburst.
+export struct DiskRow {
+    name: string,
+    size: string,
+    share: string,
+    kind: SegmentKind,
+    series: int,
+    // Its arc, or one further out under it, is under the pointer.
+    hovered: bool,
+    // A click zooms into it.
+    zoomable: bool,
+}
+
+// A mounted drive in the Disk page's picker.
+export struct Drive {
+    path: string,
+    label: string,
+    space: string,
+    // "not scanned", "scanning" or empty.
+    note: string,
+}
+
+export struct DiskView {
+    drives: [Drive],
+    // The chosen drive's index, -1 for none.
+    drive: int,
+    // "412 GB used of 931 GB · scanned 2 min ago".
+    space: string,
+    scanning: bool,
+    scanned: bool,
+    progress: float,
+    progress-text: string,
+    arcs: [DiskArc],
+    // The hovered arc's tooltip; empty for none.
+    tip-title: string,
+    tip-detail: string,
+    centre-size: string,
+    centre-name: string,
+    zoomed: bool,
+    centre-hovered: bool,
+    // What's under the pointer acts on a click.
+    pointer: bool,
+    // The drive, then each folder zoomed into.
+    crumbs: [string],
+    rows: [DiskRow],
+}
+
 // The Swap title's popup, "Memory pressure and swap". Empty lines are left out.
 export struct SwapInfo {
     // Pressure is high: the warning chip shows.
@@ -690,6 +747,7 @@ component BarView {
     // The swap bar: the ⓘ button and the pressure chip after the title.
     in property <bool> explained;
     in property <SwapInfo> info;
+    in property <length> bar-height: 28px;
     callback picked <=> segments.picked;
     vertical-stretch: 0;
     VerticalLayout {
@@ -710,6 +768,7 @@ component BarView {
             }
         }
         segments := SegmentBar {
+            height: root.bar-height;
             title: root.bar.title + ", " + root.bar.total;
             segments: root.bar.segments;
             note: root.bar.note;
@@ -1988,6 +2047,412 @@ component PatchNotes inherits Rectangle {
     }
 }
 
+// The bars card's pages as a segmented control: a recessed track, the page shown raised.
+// The same shape in every theme; SebChat changes only its colours and font.
+component PageTabs inherits FocusScope {
+    in property <[string]> pages;
+    in-out property <int> current;
+    callback chosen(int);
+    property <bool> keyboard;
+    accessible-role: tab-list;
+    accessible-delegate-focus: root.current;
+    accessible-item-count: self.pages.length;
+    horizontal-stretch: 0;
+    height: Theme.picnic ? 28px : 26px;
+
+    function choose(i: int) {
+        root.current = i;
+        root.chosen(i);
+    }
+
+    key-pressed(event) => {
+        if event.text == Key.LeftArrow {
+            root.choose(Math.max(0, root.current - 1));
+        } else if event.text == Key.RightArrow {
+            root.choose(Math.min(root.pages.length - 1, root.current + 1));
+        } else {
+            return reject;
+        }
+        root.keyboard = true;
+        accept
+    }
+    focus-gained(reason) => {
+        root.keyboard = reason == FocusReason.tab-navigation;
+    }
+
+    Rectangle {
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.line;
+        border-radius: 6px;
+    }
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for page[i] in root.pages: Rectangle {
+            property <bool> on: i == root.current;
+            min-width: label.preferred-width + 28px;
+            border-radius: 4px;
+            background: self.on ? (Theme.dark ? Theme.button : Theme.view) : touch.has-hover ? Theme.hover : transparent;
+            border-width: self.on ? 1px : 0;
+            border-color: Theme.picnic ? Theme.hatch : Theme.dark ? Theme.button-line : Theme.line;
+            drop-shadow-blur: self.on ? 2px : 0;
+            drop-shadow-offset-y: 1px;
+            drop-shadow-color: #00000022;
+            accessible-role: tab;
+            accessible-label: page;
+            accessible-item-index: i;
+            accessible-item-selected: self.on;
+            accessible-action-default => {
+                root.choose(i);
+            }
+            label := Label {
+                text: page;
+                horizontal-alignment: center;
+                color: parent.on ? Theme.fg : Theme.muted;
+                font-weight: parent.on ? (Theme.picnic ? 800 : 700) : Theme.weight;
+            }
+            if root.has-focus && root.keyboard && i == root.current: FocusRing {
+                width: 100%;
+                height: 100%;
+            }
+            touch := TouchArea {
+                mouse-cursor: parent.on ? MouseCursor.default : MouseCursor.pointer;
+                clicked => {
+                    root.keyboard = false;
+                    root.choose(i);
+                }
+            }
+        }
+    }
+}
+
+// The Disk page's drive picker: the drive shown, and the mounted drives on a click.
+component DrivePicker {
+    in property <[Drive]> drives;
+    in property <int> current;
+    callback chosen(int);
+    height: Theme.picnic ? 30px : 28px;
+    horizontal-stretch: 0;
+    min-width: row.preferred-width;
+    accessible-role: combobox;
+    accessible-label: "Drive";
+    accessible-value: root.current >= 0 ? root.drives[root.current].path : "";
+    accessible-action-default => {
+        list.show();
+    }
+
+    if Theme.picnic: Rectangle {
+        x: 2px;
+        y: 2px;
+        background: #5B331C30;
+    }
+    Rectangle {
+        background: area.has-hover ? Theme.hover : Theme.button;
+        border-width: Theme.picnic ? 2px : 1px;
+        border-radius: Theme.picnic ? 0 : 3px;
+        border-color: area.has-hover ? Theme.accent : Theme.button-line;
+    }
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+        Label {
+            text: root.current >= 0 ? root.drives[root.current].path : "";
+            font-weight: Theme.picnic ? 800 : 700;
+        }
+        Muted {
+            text: root.current >= 0 ? root.drives[root.current].label : "";
+        }
+        Label {
+            text: "▾";
+        }
+    }
+    area := Clickable {
+        width: 100%;
+        height: 100%;
+        clicked => {
+            list.show();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " || event.text == Key.DownArrow {
+                list.show();
+                return accept;
+            }
+            reject
+        }
+    }
+    list := PopupWindow {
+        y: root.height + (Theme.picnic ? 8px : 2px);
+        width: 380px;
+        Rectangle {
+            background: Theme.popup;
+            border-width: Theme.picnic ? 3px : 1px;
+            border-color: Theme.picnic ? Theme.outline : Theme.line;
+            border-radius: Theme.picnic ? 0 : 4px;
+            drop-shadow-blur: Theme.picnic ? 0 : 10px;
+            drop-shadow-offset-y: 3px;
+            drop-shadow-offset-x: Theme.picnic ? 3px : 0;
+            drop-shadow-color: Theme.picnic ? #5B331C30 : #00000040;
+            VerticalLayout {
+                padding: Theme.picnic ? 7px : 4px;
+                for d[i] in root.drives: Rectangle {
+                    height: 28px;
+                    background: i == root.current ? Theme.selection : item.has-hover ? Theme.hover : transparent;
+                    border-radius: Theme.picnic ? 0 : 3px;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        Label {
+                            text: d.path;
+                            font-weight: Theme.picnic ? 800 : 700;
+                        }
+                        Label {
+                            text: d.label;
+                            horizontal-stretch: 1;
+                        }
+                        Muted {
+                            text: d.note == "" ? d.space : d.space + " · " + d.note;
+                            font-size: Theme.small;
+                        }
+                    }
+                    item := TouchArea {
+                        clicked => {
+                            root.chosen(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The Disk page: the sunburst of the folder zoomed into, and beside it the drive picker, where
+// it is and the first ring as a list. The chart is as big as the page's height allows with a
+// clear margin above and below.
+component DiskPage {
+    in property <DiskView> disk;
+    callback point(float, float);
+    callback leave();
+    callback clicked();
+    callback row-clicked(int);
+    callback crumb(int);
+    callback drive-chosen(int);
+    callback rescan();
+    callback cancel();
+    property <length> size: Math.max(150px, Math.min(300px, root.height - 48px));
+    property <length> hole: root.size * 0.135;
+
+    HorizontalLayout {
+        spacing: 18px;
+        chart := Rectangle {
+            width: root.size;
+            accessible-role: list;
+            accessible-label: "Disk space by folder";
+            accessible-item-count: root.disk.rows.length;
+            for a in root.disk.arcs: Path {
+                y: (parent.height - root.size) / 2;
+                width: root.size;
+                height: root.size;
+                viewbox-width: 1000;
+                viewbox-height: 1000;
+                commands: a.commands;
+                fill: a.kind == SegmentKind.free ? transparent : SegmentFill.color(a.kind, a.series).mix(Theme.view, 1 - a.shade);
+                stroke: a.hovered ? Theme.fg : a.kind == SegmentKind.free ? Theme.muted : transparent;
+                stroke-width: a.hovered ? 2px : 1px;
+            }
+            // Zoomed in, the centre goes back out.
+            if root.disk.zoomed: Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 2 * root.hole - 6px;
+                height: self.width;
+                border-radius: self.width / 2;
+                background: root.disk.centre-hovered ? Theme.hover : transparent;
+                border-width: 1px;
+                border-color: root.disk.centre-hovered ? Theme.accent : Theme.line;
+            }
+            VerticalLayout {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 2 * root.hole - 12px;
+                height: self.preferred-height;
+                if root.disk.zoomed: Label {
+                    text: "←";
+                    color: Theme.accent;
+                    horizontal-alignment: center;
+                }
+                Label {
+                    text: root.disk.zoomed ? root.disk.centre-name : root.disk.centre-size;
+                    font-weight: Theme.picnic ? 800 : 700;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+                Muted {
+                    text: root.disk.zoomed ? root.disk.centre-size : root.disk.centre-name;
+                    font-size: Theme.small;
+                    horizontal-alignment: center;
+                }
+            }
+            if !root.disk.scanned: VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+                Muted {
+                    text: root.disk.progress-text;
+                    font-size: Theme.small;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    height: 6px;
+                    background: Theme.track;
+                    border-radius: Theme.picnic ? 0 : 3px;
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * root.disk.progress;
+                        background: Theme.accent;
+                        border-radius: parent.border-radius;
+                    }
+                }
+            }
+            touch := TouchArea {
+                mouse-cursor: root.disk.pointer ? MouseCursor.pointer : MouseCursor.default;
+                changed mouse-x => {
+                    if self.has-hover {
+                        root.point(self.mouse-x / self.width, (self.mouse-y - (self.height - root.size) / 2) / root.size);
+                    }
+                }
+                changed mouse-y => {
+                    if self.has-hover {
+                        root.point(self.mouse-x / self.width, (self.mouse-y - (self.height - root.size) / 2) / root.size);
+                    }
+                }
+                changed has-hover => {
+                    if !self.has-hover {
+                        root.leave();
+                    }
+                }
+                clicked => {
+                    root.clicked();
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 6px;
+            alignment: start;
+            HorizontalLayout {
+                spacing: 8px;
+                DrivePicker {
+                    drives: root.disk.drives;
+                    current: root.disk.drive;
+                    chosen(i) => {
+                        root.drive-chosen(i);
+                    }
+                }
+                if root.disk.zoomed: HorizontalLayout {
+                    spacing: 4px;
+                    for c[i] in root.disk.crumbs: HorizontalLayout {
+                        spacing: 4px;
+                        if i > 0: Muted {
+                            text: "›";
+                        }
+                        Label {
+                            text: c;
+                            color: i < root.disk.crumbs.length - 1 ? Theme.accent : Theme.fg;
+                            font-weight: i < root.disk.crumbs.length - 1 ? Theme.weight : (Theme.picnic ? 800 : 700);
+                            accessible-role: button;
+                            accessible-action-default => {
+                                root.crumb(i);
+                            }
+                            TouchArea {
+                                mouse-cursor: i < root.disk.crumbs.length - 1 ? MouseCursor.pointer : MouseCursor.default;
+                                clicked => {
+                                    root.crumb(i);
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                PushButton {
+                    text: root.disk.scanning ? "Cancel" : "Rescan";
+                    clicked => {
+                        if root.disk.scanning {
+                            root.cancel();
+                        } else {
+                            root.rescan();
+                        }
+                    }
+                }
+            }
+            Muted {
+                text: root.disk.scanning && root.disk.scanned ? root.disk.progress-text : root.disk.space;
+                font-size: Theme.small;
+            }
+            for r[i] in root.disk.rows: Rectangle {
+                height: 20px;
+                background: r.hovered ? Theme.hover : transparent;
+                border-radius: Theme.picnic ? 0 : 3px;
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Swatch {
+                            kind: r.kind;
+                            series: r.series;
+                        }
+                    }
+                    Label {
+                        text: r.name;
+                        font-size: Theme.small;
+                        font-weight: r.hovered ? (Theme.picnic ? 800 : 700) : Theme.weight;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Label {
+                        text: r.size;
+                        font-size: Theme.small;
+                        horizontal-alignment: right;
+                    }
+                    Muted {
+                        width: 36px;
+                        text: r.share;
+                        font-size: Theme.small;
+                        horizontal-alignment: right;
+                    }
+                }
+                TouchArea {
+                    mouse-cursor: r.zoomable ? MouseCursor.pointer : MouseCursor.default;
+                    clicked => {
+                        root.row-clicked(i);
+                    }
+                }
+            }
+        }
+    }
+    if touch.has-hover && root.disk.tip-title != "": TipCard {
+        inset: 0;
+        x: Math.min(root.width - self.width, touch.mouse-x + 14px);
+        y: chart.y + touch.mouse-y + 18px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        Label {
+            text: root.disk.tip-title;
+            font-size: Theme.small;
+            font-weight: Theme.picnic ? 800 : 700;
+        }
+        if root.disk.tip-detail != "": Muted {
+            text: root.disk.tip-detail;
+            font-size: Theme.small;
+        }
+    }
+}
+
 // A line above the rows, as KDE's inline messages: paused, End's news, or a failure.
 component Strip inherits Rectangle {
     in property <string> message;
@@ -3190,6 +3655,21 @@ export component MainWindow inherits Window {
     // No NVIDIA GPU: no VRAM bar.
     in property <bool> has-vram;
     in property <Bar> vram;
+    // The Intel or AMD GPU's memory by app; none without one.
+    in property <bool> has-igpu;
+    in property <Bar> igpu-memory;
+    // The bars card's page: 0 RAM, 1 GPU, 2 Disk.
+    in-out property <int> page;
+    callback page-chosen(int);
+    in property <DiskView> disk;
+    callback disk-point(float, float);
+    callback disk-leave();
+    callback disk-clicked();
+    callback disk-row(int);
+    callback disk-crumb(int);
+    callback drive-chosen(int);
+    callback rescan();
+    callback cancel-scan();
     in property <[Tile]> tiles;
     in property <[Row]> rows;
     // "Not updating: …" while readings fail, else empty.
@@ -3418,36 +3898,111 @@ export component MainWindow inherits Window {
                             width: root.tiles-width;
                             min-height: tiles.needs;
                         }
-                        // The bars' card runs as deep as the tiles beside it; the bars share out
-                        // the spare height in equal gaps, so the last legend ends on the card's edge.
+                        // The bars card: the pages' tabs, then the page shown. As deep as the tiles
+                        // beside it and the tallest page, so switching pages moves nothing; the bars
+                        // share out the spare height in equal gaps.
                         Card {
                             inset: root.bars-inset;
-                            BarView {
-                                bar: root.memory;
-                                picked(key) => {
-                                    root.pick-section(key);
+                            HorizontalLayout {
+                                alignment: start;
+                                PageTabs {
+                                    pages: ["RAM", "GPU", "Disk"];
+                                    current <=> root.page;
+                                    chosen(i) => {
+                                        root.page-chosen(i);
+                                    }
                                 }
                             }
                             Rectangle {
-                                min-height: 14px;
-                                vertical-stretch: 1;
+                                height: 10px;
                             }
-                            BarView {
-                                bar: root.swap;
-                                picked(key) => {
-                                    root.pick-section(key);
+                            Rectangle {
+                                vertical-stretch: 1;
+                                min-height: Math.max(ram-page.min-height, gpu-page.min-height, 270px);
+                                ram-page := VerticalLayout {
+                                    visible: root.page == 0;
+                                    accessible-role: tab-panel;
+                                    BarView {
+                                        bar: root.memory;
+                                        bar-height: 34px;
+                                        picked(key) => {
+                                            root.pick-section(key);
+                                        }
+                                    }
+                                    Rectangle {
+                                        min-height: 18px;
+                                        vertical-stretch: 1;
+                                    }
+                                    BarView {
+                                        bar: root.swap;
+                                        bar-height: 34px;
+                                        picked(key) => {
+                                            root.pick-section(key);
+                                        }
+                                        explained: true;
+                                        info: root.swap-info;
+                                    }
+                                    Rectangle {
+                                        vertical-stretch: 1;
+                                    }
                                 }
-                                explained: true;
-                                info: root.swap-info;
-                            }
-                            if root.has-vram: Rectangle {
-                                min-height: 14px;
-                                vertical-stretch: 1;
-                            }
-                            if root.has-vram: BarView {
-                                bar: root.vram;
-                                picked(key) => {
-                                    root.pick-section(key);
+                                gpu-page := VerticalLayout {
+                                    visible: root.page == 1;
+                                    accessible-role: tab-panel;
+                                    if root.has-vram: BarView {
+                                        bar: root.vram;
+                                        bar-height: 34px;
+                                        picked(key) => {
+                                            root.pick-section(key);
+                                        }
+                                    }
+                                    if root.has-vram && root.has-igpu: Rectangle {
+                                        min-height: 18px;
+                                        vertical-stretch: 1;
+                                    }
+                                    if root.has-igpu: BarView {
+                                        bar: root.igpu-memory;
+                                        bar-height: 34px;
+                                        picked(key) => {
+                                            root.pick-section(key);
+                                        }
+                                    }
+                                    if !root.has-vram && !root.has-igpu: Muted {
+                                        text: "No GPU found";
+                                    }
+                                    Rectangle {
+                                        vertical-stretch: 1;
+                                    }
+                                }
+                                if root.page == 2: DiskPage {
+                                    width: 100%;
+                                    height: 100%;
+                                    accessible-role: tab-panel;
+                                    disk: root.disk;
+                                    point(x, y) => {
+                                        root.disk-point(x, y);
+                                    }
+                                    leave => {
+                                        root.disk-leave();
+                                    }
+                                    clicked => {
+                                        root.disk-clicked();
+                                    }
+                                    row-clicked(i) => {
+                                        root.disk-row(i);
+                                    }
+                                    crumb(i) => {
+                                        root.disk-crumb(i);
+                                    }
+                                    drive-chosen(i) => {
+                                        root.drive-chosen(i);
+                                    }
+                                    rescan => {
+                                        root.rescan();
+                                    }
+                                    cancel => {
+                                        root.cancel-scan();
+                                    }
                                 }
                             }
                         }

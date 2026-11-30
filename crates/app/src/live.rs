@@ -326,6 +326,14 @@ impl Reader {
             };
             // Its clients' busy % on the Intel or AMD GPU, summed over its groups. Unknown when
             // some process couldn't be read and none read was busy (KWin, whose own fds are closed).
+            let igpu_memory = igpu.as_ref().and_then(|r| {
+                let used: Vec<_> = app
+                    .cgroups
+                    .iter()
+                    .filter_map(|g| r.usage.apps.get(g))
+                    .collect();
+                (!used.is_empty()).then(|| used.iter().map(|u| u.memory_bytes).sum())
+            });
             let (igpu_percent, igpu_unreadable) = match &igpu {
                 Some(r) => {
                     let used: Vec<_> = app
@@ -432,6 +440,7 @@ impl Reader {
                 gpu_percent: usage(|u| u.sm_percent).map(|p| p as f32),
                 igpu_percent,
                 igpu_unreadable,
+                igpu_memory,
                 vram: usage(|u| u.vram_bytes as f64).map(|b| b as u64),
                 parts,
                 unattributed_ram,

@@ -1,7 +1,7 @@
-//! The chosen theme, table order, window size and update check, kept in
-//! `$XDG_CONFIG_HOME/sebwatch/settings` as `theme=<name>`, `sort=<column>[ ascending]`,
-//! `size=<width>x<height>` (logical pixels) and `update-check=off` lines.
-
+//! The chosen theme, table order, window size, update check, bars card page and Disk page drive,
+//! kept in `$XDG_CONFIG_HOME/sebwatch/settings` as `theme=<name>`, `sort=<column>[ ascending]`,
+//! `size=<width>x<height>` (logical pixels), `update-check=off`, `page=<ram|gpu|disk>` and
+//! `drive=<mount point>` lines.
 use std::path::PathBuf;
 
 use crate::ThemeChoice;
@@ -161,6 +161,35 @@ pub fn save_update_check(on: bool) {
     save("update-check", if on { "on" } else { "off" });
 }
 
+const PAGES: [&str; 3] = ["ram", "gpu", "disk"];
+
+/// The bars card's page, 0 for RAM, as the window numbers them; RAM when nothing is saved yet.
+fn parse_page(text: &str) -> i32 {
+    let name = get(text, "page");
+    PAGES.iter().position(|p| *p == name).unwrap_or(0) as i32
+}
+
+pub fn page() -> i32 {
+    parse_page(&read())
+}
+
+pub fn save_page(page: i32) {
+    if let Some(name) = PAGES.get(page as usize) {
+        save("page", name);
+    }
+}
+
+/// The Disk page's drive, by mount point; None when nothing is saved yet.
+pub fn drive() -> Option<PathBuf> {
+    Some(get(&read(), "drive"))
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn save_drive(path: &std::path::Path) {
+    save("drive", &path.display().to_string());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +247,14 @@ mod tests {
             "update-check",
             "on"
         )));
+    }
+
+    #[test]
+    fn page_round_trips_and_defaults_to_ram() {
+        for (i, name) in PAGES.iter().enumerate() {
+            assert_eq!(parse_page(&set("theme=dark\n", "page", name)), i as i32);
+        }
+        assert_eq!(parse_page(""), 0);
+        assert_eq!(parse_page("page=net\n"), 0);
     }
 }

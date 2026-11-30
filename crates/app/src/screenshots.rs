@@ -426,6 +426,57 @@ fn screenshots() {
         shot.tap(Key::Escape);
         assert_eq!(ui.get_search(), "");
 
+        // #96: the GPU page, then the Disk page with a folder hovered, zoomed into it, and (in
+        // Breeze Light) a drive's first scan running.
+        shot.pointer(4.0, 4.0, false);
+        ui.set_page(1);
+        shot.save(&shot.render(), &dir.join(format!("page-gpu-{name}.png")));
+        let (mount, tree) = crate::disk::tests::sample();
+        crate::DISK.set(Default::default());
+        crate::DISK.with_borrow_mut(|d| {
+            d.set_drives(vec![mount.clone()]);
+            d.finished("/".into(), Some(tree), Instant::now());
+        });
+        crate::setup_pages(&ui, 2, vec![mount.clone()], None, |_| {});
+        shot.render();
+        let chart = ElementHandle::find_by_accessible_label(&ui, "Disk space by folder")
+            .next()
+            .expect("the sunburst");
+        let (at, size) = (chart.absolute_position(), chart.size());
+        let side = size.width;
+        let top = at.y + (size.height - side) / 2.0;
+        // The second ring, a little clockwise from the top: /home/tony.
+        let (angle, radius) = (0.3f32, side * 0.39);
+        shot.pointer(
+            at.x + side / 2.0 + radius * angle.sin(),
+            top + side / 2.0 - radius * angle.cos(),
+            false,
+        );
+        shot.wait(Duration::from_millis(100));
+        shot.save(&shot.render(), &dir.join(format!("page-disk-{name}.png")));
+        shot.pointer(
+            at.x + side / 2.0 + radius * angle.sin(),
+            top + side / 2.0 - radius * angle.cos(),
+            true,
+        );
+        // Over the first ring of the zoomed-in folder.
+        shot.pointer(at.x + side / 2.0 + side * 0.2, top + side / 2.0, false);
+        shot.save(
+            &shot.render(),
+            &dir.join(format!("page-disk-zoomed-{name}.png")),
+        );
+        if choice == ThemeChoice::Light {
+            crate::DISK.set(Default::default());
+            crate::DISK.with_borrow_mut(|d| {
+                d.set_drives(vec![mount]);
+                d.start();
+            });
+            crate::show_disk(&ui);
+            shot.save(&shot.render(), &dir.join("page-disk-scanning-light.png"));
+        }
+        shot.pointer(4.0, 4.0, false);
+        ui.set_page(0);
+
         if choice == ThemeChoice::Light {
             // The menu button, left of the title bar's three 24 px buttons.
             shot.pointer(1000.0 - 110.0, 15.0, true);

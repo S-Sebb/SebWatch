@@ -113,6 +113,9 @@ pub struct App {
     /// Some of its processes' GPU clients can't be read (KWin's) and none read was busy: its Intel
     /// or AMD figure is unknown rather than none.
     pub igpu_unreadable: bool,
+    /// Its clients' memory on the Intel or AMD GPU, which keeps it in RAM; None when it holds
+    /// none of its clients.
+    pub igpu_memory: Option<u64>,
     pub vram: Option<u64>,
     pub parts: Vec<Part>,
     /// Charged to the app but to none of the processes read: kernel memory, zswap and the
@@ -382,6 +385,8 @@ pub struct Shown {
     pub swap_info: SwapInfo,
     /// `None` without an NVIDIA GPU.
     pub vram: Option<Bar>,
+    /// The Intel or AMD GPU's memory by app; `None` without one.
+    pub igpu_memory: Option<Bar>,
     /// The Intel or AMD GPU's column heading, empty without one.
     pub igpu: String,
     /// The network helper's version, as `Snapshot::net`: the Download and Upload columns show.
@@ -689,14 +694,14 @@ impl View {
         let ram = top(&s.apps, |a| a.ram);
         let swap = top(&s.apps, |a| a.swap);
         let vram = top(&s.apps, |a| a.vram.unwrap_or(0));
+        let igpu = top(&s.apps, |a| a.igpu_memory.unwrap_or(0));
         // RAM's five first, then the swap and VRAM bars' apps rank by rank, so each bar's
-        // biggest app always has a colour.
+        // biggest app always has a colour; the Intel or AMD GPU's bar takes what is left.
         let mut named: Vec<&str> = ram.iter().map(|a| a.key.as_str()).collect();
-        for i in 0..NAMED {
-            for app in [swap.get(i), vram.get(i)].into_iter().flatten() {
-                if named.len() < SERIES && !named.contains(&app.key.as_str()) {
-                    named.push(&app.key);
-                }
+        let ranks = (0..NAMED).flat_map(|i| [swap.get(i), vram.get(i)]);
+        for app in ranks.chain(igpu.iter().map(Some)).flatten() {
+            if named.len() < SERIES && !named.contains(&app.key.as_str()) {
+                named.push(&app.key);
             }
         }
         let slots = self.colours.assign(&named);
@@ -706,6 +711,7 @@ impl View {
             swap_info: swap_info(s, &series, &swap),
             swap: swap_bar(s, &series, &coloured(swap, &series)),
             vram: vram_bar(s, &series, &coloured(vram, &series)),
+            igpu_memory: igpu_bar(s, &series, &coloured(igpu, &series)),
             igpu: s.igpu.as_ref().map_or(String::new(), |g| g.vendor.clone()),
             net: s.net.clone(),
             tiles: tiles(s, &self.history),
@@ -1538,11 +1544,11 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     let Some((used, total)) = s.vram else {
         if s.nvidia_unavailable {
             let note = "The NVIDIA driver is not answering";
-            return Some(bar("VRAM", "unavailable".into(), Vec::new(), note));
+            return Some(bar("NVIDIA GPU", "unavailable".into(), Vec::new(), note));
         }
         return s
             .gpu_asleep
-            .then(|| bar("VRAM", "GPU asleep".into(), Vec::new(), ""));
+            .then(|| bar("NVIDIA GPU", "GPU asleep".into(), Vec::new(), ""));
     };
     let vram = |app: &App| app.vram.unwrap_or(0);
     let mut segments: Vec<Segment> = named
@@ -1588,8 +1594,43 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     ));
     stack(&mut segments);
     Some(bar(
-        "VRAM",
-        format!("{} used of {}", bytes(used), bytes(total)),
+        "NVIDIA GPU",
+        format!("{} used of {} dedicated memory", bytes(used), bytes(total)),
+        segments,
+        "",
+    ))
+}
+
+/// The Intel or AMD GPU's memory by app, from its clients' fdinfo. It keeps that memory in RAM,
+/// so the bar has no free part: it shows what the apps read hold, already counted in the RAM bar.
+fn igpu_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
+    let igpu = s.igpu.as_ref()?;
+    let memory = |app: &App| app.igpu_memory.unwrap_or(0);
+    let total: u64 = s.apps.iter().map(memory).sum();
+    let mut segments: Vec<Segment> = named
+        .iter()
+        .map(|app| {
+            let notes: Vec<String> = app
+                .igpu_percent
+                .map(|p| format!("{} of the GPU's time", percent(p)))
+                .into_iter()
+                .collect();
+            let place = "of RAM held for the GPU";
+            app_segment(
+                app,
+                series[app.key.as_str()],
+                memory(app),
+                total,
+                place,
+                notes,
+            )
+        })
+        .collect();
+    segments.extend(others(&s.apps, named, memory, total));
+    stack(&mut segments);
+    Some(bar(
+        &format!("{} GPU", igpu.vendor),
+        format!("{} of RAM in use", bytes(total)),
         segments,
         "",
     ))
@@ -1906,6 +1947,14 @@ mod tests {
         let zen = shown.rows.iter().find(|r| r.name == "Zen Browser").unwrap();
         assert_eq!(zen.igpu_tip, "");
         assert_eq!(cell(&shown, "Discord"), (NONE.into(), NONE.into()));
+        // Its memory bar (#96): the apps' clients, biggest first, adding up to its total. The
+        // swap and VRAM bars took the last colours, so it names only Zen Browser.
+        let bar = shown.igpu_memory.as_ref().unwrap();
+        assert_eq!(bar.title, "Intel GPU");
+        assert_eq!(bar.total, "976 MB of RAM in use");
+        assert_eq!(names(bar), ["Zen Browser", "Other apps"]);
+        let sum: f32 = slint::Model::iter(&bar.segments).map(|s| s.fraction).sum();
+        assert!((sum - 1.0).abs() < 1e-4);
 
         // Sorted by it, the busiest first.
         let mut view = View {
@@ -1922,6 +1971,7 @@ mod tests {
             ..crate::sample::snapshot()
         });
         assert_eq!(plain.igpu, "");
+        assert!(plain.igpu_memory.is_none());
         let gpu = &plain.tiles[1];
         assert_eq!(
             (gpu.value.as_str(), gpu.unit.as_str(), gpu.unit2.as_str()),

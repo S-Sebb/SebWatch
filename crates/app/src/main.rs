@@ -1,6 +1,7 @@
 mod art;
 mod clock;
 mod desktop;
+mod disk;
 mod ending;
 mod frame;
 mod history;
@@ -19,6 +20,7 @@ mod version;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +40,10 @@ const END_GRACE: Duration = Duration::from_secs(5);
 thread_local! {
     /// The window's view. It lives on the UI thread; readings come from the reader thread.
     static VIEW: RefCell<model::View> = RefCell::default();
+    /// The Disk page: the drives, their scans and where it is zoomed in.
+    static DISK: RefCell<disk::Disk> = RefCell::default();
+    /// Shows a running scan's progress.
+    static SCAN_TICKS: slint::Timer = slint::Timer::default();
     static ENDING: RefCell<Ending> = RefCell::new(Ending {
         system: ending::System::new(),
         last: None,
@@ -193,6 +199,11 @@ fn show(window: &MainWindow, shown: model::Shown) {
     window.set_swap_info(shown.swap_info);
     window.set_has_vram(shown.vram.is_some());
     window.set_vram(rebar(window.get_vram(), shown.vram.unwrap_or_default()));
+    window.set_has_igpu(shown.igpu_memory.is_some());
+    window.set_igpu_memory(rebar(
+        window.get_igpu_memory(),
+        shown.igpu_memory.unwrap_or_default(),
+    ));
     window.global::<Columns>().set_igpu(shown.igpu.into());
     window.global::<Columns>().set_net(shown.net.is_some());
     net_helper::show(window, shown.net.as_deref());
@@ -354,6 +365,129 @@ fn setup(
     });
 }
 
+/// A page or drive the user chose, to remember.
+pub enum Chosen {
+    Page(i32),
+    Drive(PathBuf),
+}
+
+/// The Disk page as it is now.
+fn show_disk(window: &MainWindow) {
+    window.set_disk(DISK.with_borrow_mut(|d| d.render(Instant::now())));
+}
+
+/// Scans the chosen drive off the UI thread, if no scan runs, showing its progress until it ends.
+fn scan(window: &MainWindow) {
+    let Some((path, progress)) = DISK.with_borrow_mut(|d| d.start()) else {
+        return;
+    };
+    let weak = window.as_weak();
+    SCAN_TICKS.with(|ticks| {
+        ticks.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(250),
+            move || {
+                if let Some(window) = weak.upgrade() {
+                    show_disk(&window);
+                }
+            },
+        )
+    });
+    let weak = window.as_weak();
+    // A deep folder tree recurses deep.
+    let spawned = std::thread::Builder::new()
+        .name("disk scan".into())
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let tree = sebwatch_core::disk::scan(&path, &progress);
+            let _ = weak.upgrade_in_event_loop(move |window| {
+                SCAN_TICKS.with(|ticks| ticks.stop());
+                DISK.with_borrow_mut(|d| d.finished(path, tree, Instant::now()));
+                show_disk(&window);
+            });
+        });
+    if let Err(error) = spawned {
+        eprintln!("sebwatch: cannot start the disk scan: {error}");
+    }
+    show_disk(window);
+}
+
+/// The bars card's pages: switching them, and the Disk page's drives, scans and zoom. A drive is
+/// scanned when the Disk page first shows it and on Rescan. `chosen` gets the page or drive the
+/// user picks; `drives` are the mounted drives, `saved` the one picked last time.
+fn setup_pages(
+    window: &MainWindow,
+    page: i32,
+    drives: Vec<sebwatch_core::disk::Mount>,
+    saved: Option<PathBuf>,
+    chosen: impl Fn(Chosen) + 'static,
+) {
+    DISK.with_borrow_mut(|d| {
+        d.set_drives(drives);
+        if let Some(saved) = saved {
+            d.choose(&saved);
+        }
+    });
+    let chosen = Rc::new(chosen);
+    let open = |window: &MainWindow| {
+        if window.get_page() == 2 && DISK.with_borrow(|d| d.unscanned()) {
+            scan(window);
+        }
+        show_disk(window);
+    };
+    window.set_page(page);
+    open(window);
+    let weak = window.as_weak();
+    window.on_page_chosen({
+        let chosen = chosen.clone();
+        move |page| {
+            open(&weak.unwrap());
+            chosen(Chosen::Page(page));
+        }
+    });
+    let weak = window.as_weak();
+    window.on_drive_chosen(move |i| {
+        let window = weak.unwrap();
+        let Some(drive) = window.get_disk().drives.row_data(i as usize) else {
+            return;
+        };
+        let path = PathBuf::from(drive.path.as_str());
+        DISK.with_borrow_mut(|d| d.choose(&path));
+        open(&window);
+        chosen(Chosen::Drive(path));
+    });
+    let weak = window.as_weak();
+    window.on_rescan(move || scan(&weak.unwrap()));
+    window.on_cancel_scan(|| DISK.with_borrow_mut(|d| d.cancel()));
+    // Pointer and clicks: shown again only when they change something.
+    let act = {
+        let weak = window.as_weak();
+        move |act: &dyn Fn(&mut disk::Disk) -> bool| {
+            if DISK.with_borrow_mut(act) {
+                show_disk(&weak.unwrap());
+            }
+        }
+    };
+    let act = Rc::new(act);
+    window.on_disk_point({
+        let act = act.clone();
+        move |x, y| act(&|d| d.point(x, y))
+    });
+    window.on_disk_leave({
+        let act = act.clone();
+        move || act(&|d| d.leave())
+    });
+    window.on_disk_clicked({
+        let act = act.clone();
+        move || act(&|d| d.click())
+    });
+    window.on_disk_row({
+        let act = act.clone();
+        move |i| act(&|d| d.row(i as usize))
+    });
+    window.on_disk_crumb(move |i| act(&|d| d.crumb(i as usize)));
+}
+
 /// The reader thread: reads every 2 s while the window draws (`drawn`, set on each frame; `None`
 /// reads always), and at once when an app is expanded or folded or the window resumes; nothing
 /// while it is paused. Ends with the window.
@@ -395,6 +529,11 @@ fn read_loop(
                         return;
                     }
                     present(&window, snapshot);
+                    // The drives' space, and "scanned N min ago", while the Disk page shows.
+                    if window.get_page() == 2 {
+                        DISK.with_borrow_mut(|d| d.set_drives(sebwatch_core::disk::mounts()));
+                        show_disk(&window);
+                    }
                     // A frame even when nothing changed, so the next reading isn't skipped.
                     window.window().request_redraw();
                 });
@@ -517,6 +656,17 @@ fn main() -> Result<(), slint::PlatformError> {
                     let _ = resumed.send(VIEW.with_borrow(|view| view.expanded().clone()));
                 }
             }
+        },
+    );
+
+    setup_pages(
+        &window,
+        settings::page(),
+        sebwatch_core::disk::mounts(),
+        settings::drive(),
+        |chosen| match chosen {
+            Chosen::Page(page) => settings::save_page(page),
+            Chosen::Drive(path) => settings::save_drive(&path),
         },
     );
 
