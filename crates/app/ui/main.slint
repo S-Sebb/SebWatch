@@ -707,7 +707,8 @@ component SwapExplain {
     }
 
     popup := PopupWindow {
-        x: -root.x;
+        // Under the title row's start, kept 8 px inside the window as seen (#134).
+        x: Math.min(-root.x, WindowFrame.seen-width - 8px - self.width - root.absolute-position.x);
         y: root.height + 8px;
         // The same width in every theme, its lines wrapped inside it (#134).
         width: 560px;

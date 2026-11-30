@@ -265,6 +265,58 @@ fn screenshots() {
         shot.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, false);
         shot.wait(Duration::from_millis(800));
         shot.save(&shot.render(), &dir.join(format!("about-tile-{name}.png")));
+        // The swap popup in the narrowest window.
+        let drop = ui.global::<WindowFrame>().get_drop() as u32;
+        let narrow = Shot {
+            window: window.clone(),
+            now: now.clone(),
+            width: 760 + drop,
+            height: shot.height,
+        };
+        window.set_size(PhysicalSize::new(narrow.width, narrow.height));
+        narrow.render();
+        let info = ElementHandle::find_by_accessible_label(&ui, "Memory pressure and swap")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .expect("the ⓘ button");
+        let (at, size) = (info.absolute_position(), info.size());
+        narrow.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, true);
+        narrow.save(
+            &narrow.render(),
+            &dir.join(format!("popup-narrow-{name}.png")),
+        );
+        narrow.tap(Key::Escape);
+        // Closed after a click, it leaves the focus nowhere; Ctrl+F below needs it in the window.
+        narrow.tap(Key::Tab);
+        narrow.pointer(4.0, 4.0, false);
+        window.set_size(PhysicalSize::new(shot.width, shot.height));
+        shot.render();
+        // An expanded app's "Not attributed to processes" row hovered: its tooltip.
+        let leftover = || {
+            i_slint_backend_testing::ElementQuery::from_root(&ui)
+                .match_accessible_role(AccessibleRole::ListItem)
+                .find_all()
+                .into_iter()
+                .find(|e| {
+                    e.accessible_label()
+                        .is_some_and(|l| l.starts_with("Not attributed"))
+                })
+        };
+        shot.pointer(4.0, 4.0, false);
+        shot.render();
+        let toggled = leftover().is_none();
+        if toggled {
+            toggle(&ui, "Android emulator");
+            shot.render();
+        }
+        let row = leftover().expect("the leftover row");
+        let at = row.absolute_position();
+        shot.pointer(at.x + 300.0, at.y + 10.0, false);
+        shot.wait(Duration::from_millis(800));
+        shot.save(&shot.render(), &dir.join(format!("row-tip-{name}.png")));
+        shot.pointer(4.0, 4.0, false);
+        if toggled {
+            toggle(&ui, "Android emulator");
+        }
 
         // Left by closed apps hovered, found by its colour on the bar's row; and its row
         // expanded in a window tall enough for the whole table.
