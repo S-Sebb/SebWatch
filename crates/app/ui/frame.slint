@@ -14,6 +14,9 @@ export global WindowFrame {
     // Room right of and below the window for SebChat's shadow; Breeze has none. Part of the
     // window's size, so main.rs saves and restores the size without it.
     out property <length> drop: !self.maximized && Theme.picnic ? 9px : 0;
+    // The window as seen, without the shadow's room: hover tooltips keep inside it.
+    in-out property <length> seen-width;
+    in-out property <length> seen-height;
     callback drag();
     callback resize(ResizeEdge);
     callback minimize();
@@ -239,6 +242,20 @@ export component WindowBody {
     out property <length> inner-y: self.line;
     out property <length> inner-width: self.width - self.drop - 2 * self.line;
     out property <length> inner-height: self.height - self.drop - 2 * self.line;
+    property <length> visible-height: self.height - self.drop;
+    function seen() {
+        WindowFrame.seen-width = self.visible-width;
+        WindowFrame.seen-height = self.visible-height;
+    }
+    init => {
+        root.seen();
+    }
+    changed visible-width => {
+        root.seen();
+    }
+    changed visible-height => {
+        root.seen();
+    }
 
     if root.drop > 0: Rectangle {
         x: root.width - root.drop;

@@ -219,8 +219,7 @@ fn screenshots() {
         shot.wait(Duration::from_millis(800));
         shot.save(&shot.render(), &dir.join(format!("app-{name}.png")));
 
-        // The RAM bar's leftover, then the expanded app's leftover row: five rows below the
-        // app's row, found by its swatch (the lowest pixel of its colour near the left edge).
+        // The RAM bar's leftover.
         let kernel = ui.global::<Theme>().get_kernel();
         shot.pointer(4.0, 4.0, false);
         let (start, end) = run_in_row(&first, shot.width, kernel, y);
@@ -230,32 +229,86 @@ fn screenshots() {
             &shot.render(),
             &dir.join(format!("leftover-bar-{name}.png")),
         );
-        let swatch = (0..first.len())
-            .rev()
-            .find(|&i| i as u32 % shot.width < 60 && same(first[i], android))
-            .expect("the app's swatch");
-        let row = 28.0;
+        // #41: the "RAM in use" header hovered.
+        let header = |title: &'static str| {
+            let cell = i_slint_backend_testing::ElementQuery::from_root(&ui)
+                .match_accessible_role(AccessibleRole::ListItem)
+                .match_predicate(move |e| e.accessible_label().as_deref() == Some(title))
+                .find_first()
+                .expect("the column header");
+            let (at, size) = (cell.absolute_position(), cell.size());
+            (at.x + size.width / 2.0, at.y + size.height / 2.0)
+        };
+        let (hx, hy) = header("RAM in use");
         shot.pointer(4.0, 4.0, false);
-        shot.pointer(
-            300.0,
-            (swatch as u32 / shot.width) as f32 + 5.0 * row,
-            false,
-        );
-        shot.wait(Duration::from_millis(800));
-        shot.save(
-            &shot.render(),
-            &dir.join(format!("leftover-row-{name}.png")),
-        );
-        // #41: a header hovered ("RAM in use", "Swapped out" in SebChat's wider table), two rows
-        // and a header's half above the app's row.
-        let header = (swatch as u32 / shot.width) as f32 - 5.0 - 1.5 * row - 14.0;
-        shot.pointer(4.0, 4.0, false);
-        shot.pointer(440.0, header, false);
+        shot.pointer(hx, hy, false);
         shot.wait(Duration::from_millis(800));
         shot.save(
             &shot.render(),
             &dir.join(format!("about-header-{name}.png")),
         );
+        // The CPU tile hovered: its About tooltip.
+        let tile = ElementHandle::find_by_accessible_label(&ui, "CPU")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::ListItem))
+            .expect("the CPU tile");
+        let (at, size) = (tile.absolute_position(), tile.size());
+        shot.pointer(4.0, 4.0, false);
+        shot.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, false);
+        shot.wait(Duration::from_millis(800));
+        shot.save(&shot.render(), &dir.join(format!("about-tile-{name}.png")));
+        // The swap popup in the narrowest window.
+        let drop = ui.global::<WindowFrame>().get_drop() as u32;
+        let narrow = Shot {
+            window: window.clone(),
+            now: now.clone(),
+            width: 760 + drop,
+            height: shot.height,
+        };
+        window.set_size(PhysicalSize::new(narrow.width, narrow.height));
+        narrow.render();
+        let info = ElementHandle::find_by_accessible_label(&ui, "Memory pressure and swap")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .expect("the ⓘ button");
+        let (at, size) = (info.absolute_position(), info.size());
+        narrow.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, true);
+        narrow.save(
+            &narrow.render(),
+            &dir.join(format!("popup-narrow-{name}.png")),
+        );
+        narrow.tap(Key::Escape);
+        narrow.pointer(4.0, 4.0, false);
+        window.set_size(PhysicalSize::new(shot.width, shot.height));
+        shot.render();
+        // An expanded app's "Not attributed to processes" row hovered: its tooltip.
+        let leftover = || {
+            i_slint_backend_testing::ElementQuery::from_root(&ui)
+                .match_accessible_role(AccessibleRole::ListItem)
+                .find_all()
+                .into_iter()
+                .find(|e| {
+                    e.accessible_label()
+                        .is_some_and(|l| l.starts_with("Not attributed"))
+                })
+        };
+        shot.pointer(4.0, 4.0, false);
+        shot.render();
+        let toggled = leftover().is_none();
+        if toggled {
+            toggle(&ui, "Android emulator");
+            shot.render();
+        }
+        let row = leftover().expect("the leftover row");
+        let at = row.absolute_position();
+        shot.pointer(at.x + 300.0, at.y + 10.0, false);
+        shot.wait(Duration::from_millis(800));
+        shot.save(
+            &shot.render(),
+            &dir.join(format!("leftover-row-{name}.png")),
+        );
+        shot.pointer(4.0, 4.0, false);
+        if toggled {
+            toggle(&ui, "Android emulator");
+        }
 
         // Left by closed apps hovered, found by its colour on the bar's row; and its row
         // expanded in a window tall enough for the whole table.
@@ -383,7 +436,9 @@ fn screenshots() {
         );
         ui.invoke_sort_clicked(0);
 
-        // Ctrl+F, then "k": five apps, three of them from the fold. Escape clears it.
+        // Ctrl+F, then "k": five apps, three of them from the fold. Escape clears it. The swap
+        // popup, closed after a click, left the focus nowhere; Ctrl+F needs it in the window.
+        shot.tap(Key::Tab);
         shot.key(Key::Control, true);
         shot.tap("f");
         shot.key(Key::Control, false);
@@ -414,9 +469,8 @@ fn screenshots() {
             .rev()
             .find(|&i| i as u32 % shot.width < 60 && same(pixels[i], colour))
             .expect("KWin's swatch");
-        // The Intel column's middle: right of it NVIDIA (62 px), VRAM (60 px) and the margins.
         shot.pointer(
-            shot.width as f32 - 8.0 - 60.0 - 62.0 - 26.0 - 22.0,
+            header("Intel").0,
             (swatch as u32 / shot.width) as f32,
             false,
         );
@@ -975,7 +1029,8 @@ fn sample_window() -> (Shot, MainWindow) {
 }
 
 /// #86: a bar segment's hover ring and tooltip stay while the pointer rests on it through
-/// refreshes. #88: a click on it selects its app's row, scrolled into view.
+/// refreshes, and (#134) while it moves over it; the tooltip takes no click from it. #88: a
+/// click on it selects its app's row, scrolled into view.
 #[test]
 fn bar_section_hover_and_click() {
     let (shot, ui) = sample_window();
@@ -1008,6 +1063,18 @@ fn bar_section_hover_and_click() {
         crate::present(&ui, reading);
         assert_eq!(hovered(&shot.render()), (true, true), "after refresh {i}");
     }
+    // Drawn over the window, not a popup that takes the pointer: a move over the section keeps
+    // it, and the first click with it open selects the app.
+    shot.pointer(x + 2.0, y, false);
+    assert_eq!(
+        hovered(&shot.render()),
+        (true, true),
+        "moved over the section"
+    );
+    shot.pointer(x + 2.0, y, true);
+    assert_eq!(ui.get_current(), 1, "a click with the tooltip open");
+    shot.pointer(x + 2.0, y, true);
+    assert_eq!(ui.get_current(), -1);
     // Another app's segment takes the ring over; then off the bar, nothing is hovered.
     let claude = theme.get_series().row_data(0).unwrap();
     let (other, _) = find(&first, shot.width, claude);
@@ -1382,6 +1449,41 @@ fn sebchat_lines_up_with_breeze() {
     let (across, down) = measure(&ui);
     assert_eq!(across, light_across, "across");
     let (sebchat_popups, sebchat_short) = popups(&sebchat, drop);
+
+    // #134: a tooltip by the window's right edge stays inside the window as seen, clear of
+    // SebChat's shadow: hovering the Memory bar's last section, Free, opens it and leaves the
+    // shadow's pixels as they were.
+    let shadow = |pixels: &[Rgb8Pixel]| -> Vec<Rgb8Pixel> {
+        (pixels.chunks(sebchat.width as usize))
+            .flat_map(|row| row[shot.width as usize..].to_vec())
+            .collect()
+    };
+    sebchat.pointer(4.0, 4.0, false);
+    let closed = sebchat.render();
+    let memory = i_slint_backend_testing::ElementQuery::from_root(&ui)
+        .match_accessible_role(AccessibleRole::List)
+        .find_all()
+        .into_iter()
+        .find(|e| {
+            e.accessible_label()
+                .is_some_and(|l| l.starts_with("Memory, "))
+        })
+        .unwrap();
+    let (at, size) = (memory.absolute_position(), memory.size());
+    sebchat.pointer(at.x + size.width - 4.0, at.y + size.height / 2.0, false);
+    sebchat.wait(Duration::from_millis(800));
+    let open = sebchat.render();
+    // SebChat's tooltip has the card's colour: what changes is its frame and words.
+    let changed = (open.iter().zip(&closed)).filter(|(a, b)| a != b).count();
+    assert!(
+        changed > 2000,
+        "the tooltip opens ({changed} pixels change)"
+    );
+    assert!(
+        shadow(&open) == shadow(&closed),
+        "a tooltip at the right edge stays off the shadow"
+    );
+    sebchat.pointer(4.0, 4.0, false);
     for ((name, a, tolerance), (_, b, _)) in sebchat_popups.iter().zip(&light_popups) {
         assert!(
             (a - b).abs() <= *tolerance,
