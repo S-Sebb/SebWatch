@@ -14,6 +14,8 @@ use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferTyp
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel};
 
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+
 use crate::{MainWindow, Theme, ThemeChoice};
 
 struct Offscreen {
@@ -759,11 +761,19 @@ fn bar_section_hover_and_click() {
 
 /// #99: one pointer click on a button acts, though it hasn't the focus: the menu button opens
 /// the theme menu, the ⓘ button the swap popup, Kill its question, and the question's Kill
-/// kills. Nothing can be ended in a /proc that doesn't exist, so nothing is signalled and the
-/// strip says why.
+/// kills. Each click lands on the middle of the laid-out button, wherever the fonts put it.
+/// Nothing is signalled: the plan looks in an empty /proc of the test's own, and the strip says
+/// why.
 #[test]
 fn one_click_acts() {
     let (shot, ui) = sample_window();
+    let click = |label: &str| {
+        let button = ElementHandle::find_by_accessible_label(&ui, label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("a button labelled {label}"));
+        let (at, size) = (button.absolute_position(), button.size());
+        shot.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, true);
+    };
     let theme = ui.global::<Theme>();
     let popup = |pixels: &[Rgb8Pixel]| {
         pixels
@@ -772,39 +782,30 @@ fn one_click_acts() {
             .count()
     };
     let closed = popup(&shot.render());
-    for (name, x, y) in [("menu", 1000.0 - 16.0 - 15.0, 29.0), ("ⓘ", 268.0, 180.0)] {
-        shot.pointer(x, y, true);
+    for label in ["Menu", "Memory pressure and swap"] {
+        click(label);
         assert!(
             popup(&shot.render()) > closed + 5000,
-            "one click on {name} opens it"
+            "one click on {label} opens it"
         );
         shot.tap(Key::Escape);
-        assert_eq!(popup(&shot.render()), closed, "Escape closes {name}");
+        assert_eq!(popup(&shot.render()), closed, "Escape closes {label}");
     }
 
     toggle(&ui, "Android emulator");
     ui.invoke_pick(2);
     assert_eq!(ui.get_end_full(), "qemu-system-x86_64 (4130176)");
-    crate::ENDING.with_borrow_mut(|e| {
-        e.system.proc_root = std::env::temp_dir().join("sebwatch-no-proc");
-    });
-    // Kill's glyph is the only thing in the theme's red: beside the search field, then, under
-    // the question's dimming, on its Kill button.
-    let glyph = |pixels: &[Rgb8Pixel]| {
-        let i = pixels
-            .iter()
-            .position(|&p| same(p, theme.get_negative()))
-            .expect("Kill's glyph");
-        (
-            (i as u32 % shot.width) as f32,
-            (i as u32 / shot.width) as f32 + 1.0,
-        )
-    };
-    let (x, y) = glyph(&shot.render());
-    shot.pointer(x, y, true);
-    let (qx, qy) = glyph(&shot.render());
-    assert!(qy > y, "one click on Kill opens the question");
-    shot.pointer(qx, qy, true);
+    let proc = tempfile::tempdir().unwrap();
+    crate::ENDING.with_borrow_mut(|e| e.system.proc_root = proc.path().into());
+    click(&format!("Kill {}", ui.get_end_name()));
+    let question = format!("Kill {}?", ui.get_end_full());
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, &question)
+            .next()
+            .is_some(),
+        "one click on Kill opens the question"
+    );
+    click("Kill");
     assert_eq!(
         ui.get_strip(),
         "Could not kill qemu-system-x86_64: Nothing to end: it has exited.",
