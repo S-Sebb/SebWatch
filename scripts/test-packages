@@ -38,6 +38,20 @@ if [ "${1:-}" = --inside ]; then
         wait
         [ $up = 1 ]
     }
+    # Ubuntu's primary archive has outages (#107): try it twice, then switch the container's
+    # sources to each mirror in turn until one serves every index.
+    apt_update() {
+        local sources=/etc/apt/sources.list.d/ubuntu.sources mirror
+        for mirror in '' '' http://mirrors.edge.kernel.org/ubuntu/ http://azure.archive.ubuntu.com/ubuntu/; do
+            if [ -n "$mirror" ]; then
+                echo "apt: switching to $mirror"
+                sed -i -E "s|^URIs: .*|URIs: $mirror|" "$sources"
+            fi
+            apt-get update --error-on=any -o Acquire::http::Timeout=20 && return
+            sleep 5
+        done
+        return 1
+    }
     # A desktop's own libraries and fonts plus the test's tools, none of them SebWatch's.
     desktop() {
         if command -v dnf >/dev/null; then
@@ -46,13 +60,14 @@ if [ "${1:-}" = --inside ]; then
                 libxkbcommon-x11 libwayland-client libwayland-cursor libwayland-egl \
                 libXcursor libXi libXrandr desktop-file-utils
         else
-            apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            apt_update || return
+            DEBIAN_FRONTEND=noninteractive apt-get install -y \
                 --no-install-recommends xvfb x11-utils libgl1-mesa-dri libegl1 libgl1 \
                 fonts-dejavu-core fontconfig libxkbcommon-x11-0 libwayland-client0 \
                 libwayland-cursor0 libwayland-egl1 libx11-xcb1 libxcursor1 libxi6 libxrandr2
         fi
     }
-    export -f starts desktop
+    export -f starts desktop apt_update
     case $kind in
     rpm)
         # The rpm goes in first, so its own Requires bring its libraries.
