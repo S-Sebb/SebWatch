@@ -1,8 +1,9 @@
 //! Friendly name and icon name for a cgroup leaf (see docs/accounting.md, "Apps are cgroups").
 //!
 //! Order: a running Android emulator gets its own name; then a Steam game its shortcut or manifest
-//! name; then the `.desktop` file of the desktop or Flatpak id in the leaf name; then the unit file's `Description=`, or for a `systemd-run`
-//! unit (whose Description is its command line) the program it runs; then the cleaned name.
+//! name; then the `.desktop` file of the desktop or Flatpak id in the leaf name; then the unit
+//! file's `Description=`, or for a `systemd-run` unit (whose Description is its command line) the
+//! program it runs; then the cleaned name.
 //! Everything is read from files, once per leaf name. Files are found by the leaf's own bytes:
 //! a leaf that isn't UTF-8 has no desktop or unit file (systemd escapes unit names), so it is
 //! named from its cleaned name alone, never from a file another leaf shows alike.
@@ -87,8 +88,10 @@ impl Naming {
         ] {
             unit_dirs.push(dir.into());
         }
+        // `~/.steam/steam` points at any native install (Debian's included); Steam ignores
+        // XDG_DATA_HOME.
         let steam_dirs = vec![
-            data_home.join("Steam"),
+            home.join(".steam/steam"),
             home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
         ];
         Self::new(desktop_dirs, unit_dirs, steam_dirs)
@@ -182,7 +185,7 @@ impl Naming {
             .flat_map(|entries| entries.flatten())
             .filter(|entry| entry.path().extension() == Some(OsStr::new("desktop")))
             .filter_map(|entry| fs::read_to_string(entry.path()).ok())
-            .find(|text| runs_game(text));
+            .find(|text| runs_game(text) && group_value(text, "Desktop Entry", "Name").is_some());
         let icon = format!("steam_icon_{id}");
         if let Some(text) = shortcut {
             let name = group_value(&text, "Desktop Entry", "Name")?;
@@ -646,6 +649,11 @@ mod tests {
                 (
                     "Other.desktop",
                     "[Desktop Entry]\nName=Other\nExec=steam steam://rungameid/41154501\n",
+                ),
+                // A shortcut without a name doesn't hide the manifest.
+                (
+                    "Nameless.desktop",
+                    "[Desktop Entry]\nExec=steam steam://rungameid/292030\n",
                 ),
             ],
             &[],
