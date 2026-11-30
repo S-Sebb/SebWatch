@@ -14,9 +14,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # Slint's winit backend and femtovg renderer: fonts and keyboard layouts.
+      # Slint's winit backend and femtovg renderer: fonts and keyboard layouts. Noto Sans, Plasma's
+      # font, for the SebChat test's vertical checks.
       - name: Install system libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev desktop-file-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev desktop-file-utils fonts-noto-core
       - name: Check
         run: scripts/check
       - name: Install round trip

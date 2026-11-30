@@ -1169,6 +1169,11 @@ fn sebchat_lines_up_with_breeze() {
             );
         }
     } else {
+        // CI installs Noto Sans, so the check that guards merges never skips.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI needs Noto Sans; the sans font is {sans:?}"
+        );
         eprintln!("down not compared: the sans font is {sans:?}, not Noto Sans");
     }
 }
