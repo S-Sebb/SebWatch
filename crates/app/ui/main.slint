@@ -985,7 +985,7 @@ export global NetHelper {
     // The helper answering is older than the one beside the app.
     in property <bool> outdated;
     in property <bool> enabling;
-    // Why enabling failed, in one sentence; empty for none.
+    // Why enabling failed, in a few words for the status line; empty for none.
     in property <string> error;
     callback enable();
 }
@@ -1112,9 +1112,13 @@ component MenuButton {
     // Where the switch and the Network button are among the menu's items.
     property <int> auto-index: self.choices.length + self.actions.length;
     property <int> count: self.auto-index + 1 + (self.net-label != "" ? 1 : 0);
+    // The button gone (the helper answers now), the keyboard leaves it for good.
     changed net-label => {
-        if root.net-label == "" && root.current > root.auto-index {
-            root.current = root.auto-index;
+        if root.net-label == "" {
+            root.on-net = false;
+            if root.current > root.auto-index {
+                root.current = root.auto-index;
+            }
         }
     }
     callback chosen(ThemeChoice);
@@ -1127,7 +1131,7 @@ component MenuButton {
     property <VersionAction> focus-action;
     changed actions => {
         if root.current >= root.choices.length {
-            root.current = root.on-net ? root.auto-index + 1 : root.choices.length + root.index-of(root.focus-action);
+            root.current = root.on-net && root.net-label != "" ? root.auto-index + 1 : root.choices.length + root.index-of(root.focus-action);
         }
     }
 
@@ -1286,7 +1290,7 @@ component MenuButton {
                     } else if root.current == root.auto-index {
                         root.act(VersionAction.auto);
                     } else if root.current > root.auto-index {
-                        if !NetHelper.enabling {
+                        if root.net-label != "" && !NetHelper.enabling {
                             NetHelper.enable();
                         }
                     } else if root.actions[root.current - root.choices.length].enabled {
@@ -1549,25 +1553,21 @@ component MenuButton {
                     spacing: 2px;
                     accessible-role: text;
                     accessible-label: helper.text;
-                    accessible-description: net-status.text + (NetHelper.error != "" ? ". " + NetHelper.error : "");
+                    accessible-description: net-status.text;
                     HorizontalLayout {
                         spacing: 8px;
                         helper := Label {
-                            text: NetHelper.enabling ? (NetHelper.running == "" ? "Enabling the network helper…" : "Updating the network helper…") : NetHelper.running == "" ? "Network helper" : "Network helper " + NetHelper.running;
+                            text: NetHelper.running == "" ? "Network helper" : "Network helper " + NetHelper.running;
                             overflow: elide;
                             horizontal-stretch: 1;
                         }
                         net-status := Label {
-                            text: NetHelper.enabling ? "" : NetHelper.error != "" ? (NetHelper.running == "" ? "Enabling failed" : "Update failed") : NetHelper.running == "" ? "Not installed" : NetHelper.outdated ? "Out of date" : "Running";
+                            // A failure's reason in a few words ("Not authorised").
+                            text: NetHelper.enabling ? (NetHelper.running == "" ? "Enabling…" : "Updating…") : NetHelper.error != "" ? NetHelper.error : NetHelper.running == "" ? "Not installed" : NetHelper.outdated ? "Out of date" : "Running";
                             horizontal-stretch: 0;
                             // News in the text colour, as in the Version section.
                             color: !NetHelper.enabling && (NetHelper.error != "" || NetHelper.outdated) ? Theme.fg : Theme.muted;
                         }
-                    }
-                    if NetHelper.error != "" && !NetHelper.enabling: Muted {
-                        text: NetHelper.error;
-                        font-size: Theme.small;
-                        wrap: word-wrap;
                     }
                 }
                 network := FocusScope {
@@ -3078,6 +3078,26 @@ component Table {
                     }
                 }
             }
+            NameEdge {
+                x: root.name-width;
+                height: min(parent.height, (root.rows.length == 0 ? 0 : root.row-y(root.rows.length - 1) + root.row-h(root.rows.length - 1)) + view.content-y);
+                visible: root.overflows;
+                scrolled: root.scrolled;
+            }
+            // Shares the list's sideways scroll; as wide as the values that scroll, less the
+            // vertical bar's corner.
+            values-bar := ScrollView {
+                x: root.name-width;
+                y: parent.height - self.height;
+                width: parent.width - root.name-width - 14px;
+                height: 14px;
+                min-height: 0;
+                visible: root.overflows;
+                vertical-scrollbar-policy: always-off;
+                content-width: self.width + root.content-width - view.visible-width;
+                content-height: self.height;
+                content-x <=> view.content-x;
+            }
         }
     }
 
@@ -3145,26 +3165,6 @@ component Table {
                         }
                     }
                 }
-            }
-            NameEdge {
-                x: root.name-width;
-                height: min(parent.height, (root.rows.length == 0 ? 0 : root.row-y(root.rows.length - 1) + root.row-h(root.rows.length - 1)) + view.content-y);
-                visible: root.overflows;
-                scrolled: root.scrolled;
-            }
-            // Shares the list's sideways scroll; as wide as the values that scroll, less the
-            // vertical bar's corner.
-            values-bar := ScrollView {
-                x: root.name-width;
-                y: parent.height - self.height;
-                width: parent.width - root.name-width - 14px;
-                height: 14px;
-                min-height: 0;
-                visible: root.overflows;
-                vertical-scrollbar-policy: always-off;
-                content-width: self.width + root.content-width - view.visible-width;
-                content-height: self.height;
-                content-x <=> view.content-x;
             }
         }
     }

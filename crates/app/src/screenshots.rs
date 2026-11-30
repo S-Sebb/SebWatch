@@ -530,7 +530,7 @@ fn screenshots() {
         for (file, snapshot, enabling, error) in [
             ("missing", no_net(), false, ""),
             ("enabling", no_net(), true, ""),
-            ("failed", no_net(), false, "Authorisation failed."),
+            ("failed", no_net(), false, "Not authorised"),
             ("outdated", with_helper("0.2.1"), false, ""),
             ("running", with_helper("0.3.0"), false, ""),
         ] {

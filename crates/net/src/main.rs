@@ -21,15 +21,13 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
-use sebwatch_core::net::Counters;
+use sebwatch_core::net::{Counters, PACKAGED};
 
 const IDLE: Duration = Duration::from_secs(60);
 const SERVICE: &str = include_str!("../../../packaging/sebwatch-net.service");
 const SOCKET_UNIT: &str = include_str!("../../../packaging/sebwatch-net.socket");
 const INSTALLED: &str = "/usr/local/libexec/sebwatch-net";
 const UNITS: &str = "/etc/systemd/system";
-/// The rpm's socket unit: with it, the package owns the helper.
-const PACKAGED: &str = "/usr/lib/systemd/system/sebwatch-net.socket";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -95,11 +93,11 @@ fn serve(listener: UnixListener) -> io::Result<()> {
         let Ok((mut stream, _)) = listener.accept() else {
             continue;
         };
-        // Processes first: a packet counted in between then shows in its group, not only its
-        // process (the app raises a group to its processes' sum for what still slips through).
+        // Processes first: a packet counted in between shows in its group now and in its
+        // process on the next answer, so a process never runs ahead of its group.
         let processes = counter.processes()?.into_iter().collect();
         let counters = Counters {
-            version: Some(env!("CARGO_PKG_VERSION").into()),
+            version: env!("CARGO_PKG_VERSION").into(),
             generation: Some(counter.generation()?),
             groups: counter.groups()?.into_iter().collect::<HashMap<_, _>>(),
             processes,

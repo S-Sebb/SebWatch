@@ -49,6 +49,19 @@ struct NetRates {
 }
 
 impl NetRates {
+    /// Rates over `secs` between two answers. The helper reads its process counters before its
+    /// groups', so a burst between the two reads shows in its app's total one refresh before its
+    /// process: the processes may add up to more than their app for a refresh, and the
+    /// leftover row then shows zero, rather than raising the app, which would count the burst
+    /// twice.
+    fn between(prev: &net::Counters, cur: &net::Counters, secs: f64) -> NetRates {
+        NetRates {
+            version: cur.version.clone(),
+            cgroups: net::rates(&prev.groups, &cur.groups, secs),
+            processes: net::rates(&prev.processes, &cur.processes, secs),
+        }
+    }
+
     /// A cgroup's traffic, by its id (`net::cgroup_id`).
     fn group(&self, id: Option<u64>) -> (u64, u64) {
         id.and_then(|id| self.cgroups.get(&id))
@@ -202,22 +215,7 @@ impl Reader {
             }
             _ => (&counters, 0.0),
         };
-        let mut rates = NetRates {
-            version: counters.version.clone().unwrap_or_default(),
-            cgroups: net::rates(&prev.groups, &counters.groups, secs),
-            processes: net::rates(&prev.processes, &counters.processes, secs),
-        };
-        // The helper reads the two maps one after the other, so packets in between can show in
-        // a process but not yet its cgroup: a cgroup shows at least what its processes do.
-        let mut sums: HashMap<u64, (f64, f64)> = HashMap::new();
-        for (&(id, _), &(rx, tx)) in &rates.processes {
-            let sum = sums.entry(id).or_default();
-            *sum = (sum.0 + rx, sum.1 + tx);
-        }
-        for (id, (rx, tx)) in sums {
-            let group = rates.cgroups.entry(id).or_default();
-            *group = (group.0.max(rx), group.1.max(tx));
-        }
+        let rates = NetRates::between(prev, &counters, secs);
         self.net = Some((now, counters));
         Some(rates)
     }
@@ -651,7 +649,36 @@ mod tests {
 
     use sebwatch_core::nvidia::{AppUsage, Gpu, Nvidia};
 
-    use super::{home_as_tilde, nvml_due, sum_known};
+    use super::{NetRates, home_as_tilde, nvml_due, sum_known};
+    use sebwatch_core::net::Counters;
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_burst_between_the_helpers_two_reads_counts_once_for_its_app() {
+        // App cgroup 7, process 100. 200 MB arrive after the helper read the processes and
+        // before it read the cgroups: answer 2 has them in the cgroup only, answer 3 in the
+        // process too.
+        const MB: u64 = 1_000_000;
+        let answer = |group: u64, process: u64| Counters {
+            version: "0.3.0".into(),
+            generation: Some(1),
+            groups: HashMap::from([(7, (group, 0))]),
+            processes: HashMap::from([((7, 100), (process, 0))]),
+        };
+        let answers = [
+            answer(0, 0),
+            answer(200 * MB, 0),
+            answer(200 * MB, 200 * MB),
+        ];
+        let rates: Vec<NetRates> = answers
+            .windows(2)
+            .map(|w| NetRates::between(&w[0], &w[1], 1.0))
+            .collect();
+        let app: u64 = rates.iter().map(|r| r.group(Some(7)).0).sum();
+        let process: u64 = rates.iter().map(|r| r.process(Some(7), 100).0).sum();
+        assert_eq!(app, 200 * MB);
+        assert_eq!(process, 200 * MB);
+    }
 
     #[test]
     fn an_idle_gpu_is_read_every_10_s_and_a_used_or_asleep_one_every_refresh() {

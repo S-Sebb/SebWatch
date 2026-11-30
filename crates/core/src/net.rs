@@ -23,8 +23,12 @@ use std::time::Duration;
 /// Where the helper's systemd socket unit listens.
 pub const SOCKET: &str = "/run/sebwatch/net.sock";
 
-/// The header's first words; the helper's version follows.
-const HEADER: &str = "sebwatch-net 1";
+/// The rpm's socket unit: with it, the package owns the helper, and the app neither installs
+/// nor updates one.
+pub const PACKAGED: &str = "/usr/lib/systemd/system/sebwatch-net.socket";
+
+/// The header's first words, protocol 1; the helper's version follows.
+const HEADER: &str = "sebwatch-net 1 ";
 
 /// How long the app waits for the helper's answer. The first connection starts it, which loads
 /// its programs.
@@ -36,7 +40,7 @@ pub type Bytes = (u64, u64);
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Counters {
     /// The helper's version, from the header.
-    pub version: Option<String>,
+    pub version: String,
     /// Changes when the counters start over from zero (Linux: the counter maps were made anew).
     pub generation: Option<u64>,
     pub groups: HashMap<u64, Bytes>,
@@ -47,7 +51,7 @@ pub struct Counters {
 
 impl Counters {
     pub fn format(&self) -> String {
-        let mut text = format!("{HEADER} {}\n", self.version.as_deref().unwrap_or(""));
+        let mut text = format!("{HEADER}{}\n", self.version);
         if let Some(generation) = self.generation {
             text += &format!("generation {generation}\n");
         }
@@ -65,7 +69,7 @@ impl Counters {
         let mut counters = Counters::default();
         for line in text.lines() {
             if let Some(version) = line.strip_prefix(HEADER) {
-                counters.version = Some(version.trim().to_string()).filter(|v| !v.is_empty());
+                counters.version = version.trim().to_string();
                 continue;
             }
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -93,14 +97,15 @@ impl Counters {
 }
 
 /// The helper's counters, or an error when it isn't installed or running. An answer without the
-/// header (the service failed to start behind its socket) or the end line (cut off) is an error
-/// too.
+/// header and the helper's version (the service failed to start behind its socket) or the end
+/// line (cut off) is an error too.
 pub fn read(socket: &Path) -> io::Result<Counters> {
     let mut stream = connect(socket)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     let mut text = String::new();
     stream.read_to_string(&mut text)?;
-    if !text.starts_with(HEADER) || !text.ends_with("\nend\n") {
+    let version = text.lines().next().and_then(|l| l.strip_prefix(HEADER));
+    if version.is_none_or(|v| v.trim().is_empty()) || !text.ends_with("\nend\n") {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "no answer from the helper",
@@ -181,7 +186,7 @@ mod tests {
     #[test]
     fn counters_round_trip_and_skip_unknown_lines() {
         let counters = Counters {
-            version: Some("0.3.0".into()),
+            version: "0.3.0".into(),
             generation: Some(42),
             groups: HashMap::from([(4026, (10, 20)), (7, (0, 1))]),
             processes: HashMap::from([((4026, 1234), (5, 6))]),
@@ -190,8 +195,8 @@ mod tests {
         assert!(text.ends_with("\nend\n"));
         let text = text + "future 1 2 3\ngroup x 1 2\nprocess 9 1 2\n";
         assert_eq!(Counters::parse(&text), counters);
-        // A helper from before versions in the header.
-        assert_eq!(Counters::parse("sebwatch-net 1\n").version, None);
+        // Protocol 12 isn't protocol 1.
+        assert_eq!(Counters::parse("sebwatch-net 12 0.9.0\n").version, "");
     }
 
     #[test]

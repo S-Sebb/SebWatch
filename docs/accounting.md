@@ -149,9 +149,10 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
   maker has exited, or handed over from another app, shows on "Not attributed to processes"
   when the app has that row for its memory; traffic alone doesn't add the row, which would come
   and go with the rates. The helper drops processes that have exited from its counters each
-  time it answers. The helper reads the process counters, then the cgroups', and the app shows
-  a cgroup as at least the sum of its processes, so packets counted between the two reads
-  can't make the processes add up to more than their app.
+  time it answers. It reads the process counters, then the cgroups': a burst between the two
+  reads shows in its app one refresh before its process, so for that refresh the processes can
+  add up to more than their app and the leftover row shows zero. Raising the app to its
+  processes' sum instead would count the burst twice.
 - **PID reuse**: the tag is the PID alone (its start time isn't readable from these programs
   without kernel-version-specific offsets). When a process exits while a child still uses a
   socket it made, and a new process in the same cgroup gets its PID, that socket's traffic
@@ -176,8 +177,10 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
   Upload columns are hidden. Where the helper sits beside the app (the AppImage, `scripts/install`)
   the ☰ menu's Network section offers **Enable…**, which asks for the admin password (`pkexec`)
   and runs `sebwatch-net --install`; it offers **Update to <version>** the same way when the
-  helper answering is older than the app (the version in its answer's header). The section shows
-  "Enabling…" until the new helper answers, or says it doesn't after 10 s.
+  helper answering is older than the app (the version in its answer's header); not where the
+  rpm's socket unit is installed, since the package owns the helper there. The section shows
+  "Enabling…" until the new helper answers (checked on its own, so also while SebWatch is
+  paused), or "Not answering" after 10 s.
 
 ## GPU
 

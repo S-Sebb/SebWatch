@@ -6,20 +6,30 @@
 # start counts for its scope; the programs stay attached and keep counting while the helper is
 # stopped, under the same counter generation; --detach removes them; --install starts it from
 # systemd's socket and --uninstall removes it again.
-# Run as root through sudo from the desktop user's session, after `cargo build -p sebwatch-net`:
+# Also reads the helper through the app's own code (`net::read`, `net::cgroup_id`: the
+# net_probe example) as the desktop user, and checks the download shows under its cgroup.
+# Run as root through sudo from the desktop user's session, after
+# `cargo build -p sebwatch-net -p sebwatch-core --example net_probe`:
 #   sudo scripts/test-net [path to sebwatch-net]
 # One line per check; logs in target/logs/test-net/. Exit 0 only when every check passes.
 set -u
 cd "$(dirname "$0")/.."
 helper=$(realpath "${1:-${CARGO_TARGET_DIR:-target}/debug/sebwatch-net}")
+probe=$(dirname "$helper")/examples/net_probe
 logs=$PWD/target/logs/test-net
 
 [ "$(id -u)" = 0 ] || { echo "MISSING: run as root (sudo scripts/test-net)"; exit 1; }
 [ -n "${SUDO_USER:-}" ] || { echo "MISSING: run through sudo from the desktop user"; exit 1; }
 [ -x "$helper" ] || { echo "MISSING: $helper (cargo build -p sebwatch-net)"; exit 1; }
+[ -x "$probe" ] || { echo "MISSING: $probe (cargo build -p sebwatch-core --example net_probe)"; exit 1; }
 for tool in ip curl python3 bpftool systemd-run; do
     command -v $tool >/dev/null || { echo "MISSING: $tool"; exit 1; }
 done
+# The test attaches, pins and detaches programs under the names an installed helper uses.
+if [ -e /etc/systemd/system/sebwatch-net.socket ] || [ -e /usr/lib/systemd/system/sebwatch-net.socket ]; then
+    echo "MISSING: sebwatch-net is installed here (sebwatch-net --uninstall, or remove the package, first)"
+    exit 1
+fi
 if ls -d /sys/fs/bpf/sebwatch-net* >/dev/null 2>&1; then
     echo "MISSING: a sebwatch-net is already attached here (sebwatch-net --uninstall first)"
     exit 1
@@ -167,6 +177,11 @@ read -r rx tx < <(counters "$sock" group "$cg")
 result "download charged to its scope" "$([ "$rx" -ge 20000000 ] && [ "$rx" -le 21500000 ] && echo 1)" "cgroup $cg received $rx sent $tx"
 read -r prx ptx < <(counters "$sock" process "$pid" "$cg")
 result "download charged to its process" "$([ "$prx" -ge 20000000 ] && [ "$prx" -le 21500000 ] && echo 1)" "pid $pid received $prx"
+# The app's view: its code reads the helper as the desktop user and finds the download under
+# the downloading process's cgroup directory, the way it keys an app's groups.
+dir=/sys/fs/cgroup$(cut -d: -f3 "/proc/$pid/cgroup")
+read -r arx atx < <(runuser -u "$SUDO_USER" -- "$probe" "$sock" "$dir" 2>"$logs/probe.log")
+result "the app's reader finds the download under its cgroup" "$([ "${arx:-0}" -ge 20000000 ] && [ "${arx:-0}" -le 21500000 ] && echo 1)" "$dir received ${arx:-nothing}; $(cat "$logs/probe.log")"
 
 # Upload: 10 MB sent from the scope.
 out=$(in_scope 'head -c 10000000 /dev/zero >/dev/tcp/10.70.0.2/8071' 2>"$logs/upload.log")
@@ -206,14 +221,10 @@ kill "$helper_pid"; wait "$helper_pid" 2>/dev/null
 result "--detach removes the programs" "$([ "$(attached)" = 0 ] && echo 1)" "$(attached) still attached"
 
 # Install round trip: systemd starts it from its socket on the first connection.
-if [ -e /etc/systemd/system/sebwatch-net.socket ] || [ -e /usr/lib/systemd/system/sebwatch-net.socket ]; then
-    echo "SKIP install round trip: sebwatch-net is already installed here"
-else
-    "$helper" --install >"$logs/install.log" 2>&1
-    answer=$(header /run/sebwatch/net.sock)
-    result "--install: systemd starts it on connect" "$([[ $answer == "sebwatch-net 1 "* ]] && echo 1)" "$answer; $(journalctl -u sebwatch-net.service -n 5 --no-pager 2>&1 | tail -3)"
-    "$helper" --uninstall >"$logs/uninstall.log" 2>&1
-    left=$(ls -d /etc/systemd/system/sebwatch-net.* /usr/local/libexec/sebwatch-net /run/sebwatch/net.sock /sys/fs/bpf/sebwatch-net* 2>/dev/null)
-    result "--uninstall removes it and its programs" "$([ -z "$left" ] && [ "$(attached)" = 0 ] && echo 1)" "left: $left; $(attached) attached"
-fi
+"$helper" --install >"$logs/install.log" 2>&1
+answer=$(header /run/sebwatch/net.sock)
+result "--install: systemd starts it on connect" "$([[ $answer == "sebwatch-net 1 "* ]] && echo 1)" "$answer; $(journalctl -u sebwatch-net.service -n 5 --no-pager 2>&1 | tail -3)"
+"$helper" --uninstall >"$logs/uninstall.log" 2>&1
+left=$(ls -d /etc/systemd/system/sebwatch-net.* /usr/local/libexec/sebwatch-net /run/sebwatch/net.sock /sys/fs/bpf/sebwatch-net* 2>/dev/null)
+result "--uninstall removes it and its programs" "$([ -z "$left" ] && [ "$(attached)" = 0 ] && echo 1)" "left: $left; $(attached) attached"
 exit $status

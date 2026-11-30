@@ -114,6 +114,13 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   (there is no user column hiding), and the ☰ menu's Network section offers Enable… (admin
   password) where the helper sits beside the app, and Update to <version> when the one
   answering is older than the app's. Seb, 2026-11-30.
+- **Download and Upload keep their widths (#70):** 92 px and 84 px like the other value
+  columns; at the default 1000 px window NVIDIA and VRAM scroll sideways into view, and the
+  default window size stays. Seb, 2026-11-30.
+- **The network helper is enabled from the ☰ menu, not a chip (#70):** a Network section under
+  Version, with the helper's status line and one `MenuAction` button (Enable…, Try again or
+  Update to <version>) as the last item of the menu; no chip or hint by the search field. Seb,
+  2026-11-30.
 - **The network helper's protocol is OS-neutral** so Windows' ETW helper (#64) can speak it: on
   each connection the helper writes `sebwatch-net 1 <its version>`, then cumulative byte
   counters, one line each, `group <id> <received> <sent>` and
