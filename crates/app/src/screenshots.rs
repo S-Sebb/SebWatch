@@ -19,7 +19,7 @@ use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel};
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 
-use crate::{MainWindow, NetHelper, Theme, ThemeChoice, UpdateState, Updates, WindowFrame};
+use crate::{Hover, MainWindow, NetHelper, Theme, ThemeChoice, UpdateState, Updates, WindowFrame};
 
 struct Offscreen {
     window: Rc<MinimalSoftwareWindow>,
@@ -97,6 +97,20 @@ impl Shot {
         self.key(text, false);
     }
 
+    /// Rests the pointer on `x`, `y` till its tooltip opens: the window with it. Panics should no
+    /// tooltip open.
+    fn hover(&self, ui: &MainWindow, x: f32, y: f32) -> Vec<Rgb8Pixel> {
+        self.pointer(4.0, 4.0, false);
+        self.render();
+        self.pointer(x, y, false);
+        self.wait(Duration::from_millis(800));
+        assert!(
+            ui.global::<Hover>().get_tip().shown,
+            "no tooltip at {x}, {y}"
+        );
+        self.render()
+    }
+
     fn save(&self, pixels: &[Rgb8Pixel], path: &std::path::Path) {
         let file = std::fs::File::create(path).unwrap();
         let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), self.width, self.height);
@@ -114,20 +128,6 @@ fn same(p: Rgb8Pixel, colour: slint::Color) -> bool {
     (p.r, p.g, p.b) == (colour.red(), colour.green(), colour.blue())
 }
 
-/// The first run of this colour on pixel row `y`: its start and end.
-fn run_in_row(pixels: &[Rgb8Pixel], width: u32, colour: slint::Color, y: f32) -> (f32, f32) {
-    let line = &pixels[(y as u32 * width) as usize..][..width as usize];
-    let start = line
-        .iter()
-        .position(|&p| same(p, colour))
-        .expect("the colour is on the row");
-    let run = line[start..]
-        .iter()
-        .take_while(|&&p| same(p, colour))
-        .count();
-    (start as f32, (start + run) as f32)
-}
-
 /// The middle of the first run of this colour on the topmost row that has it.
 fn find(pixels: &[Rgb8Pixel], width: u32, colour: slint::Color) -> (f32, f32) {
     let i = pixels
@@ -140,6 +140,45 @@ fn find(pixels: &[Rgb8Pixel], width: u32, colour: slint::Color) -> (f32, f32) {
         .count();
     let (x, y) = (i as u32 % width, i as u32 / width);
     (x as f32 + run as f32 / 2.0, y as f32 + 12.0)
+}
+
+fn middle(e: &ElementHandle) -> (f32, f32) {
+    let (at, size) = (e.absolute_position(), e.size());
+    (at.x + size.width / 2.0, at.y + size.height / 2.0)
+}
+
+/// The middle of the section of the bar titled `bar` whose label starts with `name`.
+fn section(ui: &MainWindow, bar: &str, name: &str) -> (f32, f32) {
+    let title = format!("{bar}, ");
+    let list = i_slint_backend_testing::ElementQuery::from_root(ui)
+        .match_accessible_role(AccessibleRole::List)
+        .match_predicate(move |e| e.accessible_label().is_some_and(|l| l.starts_with(&title)))
+        .find_first()
+        .unwrap_or_else(|| panic!("the {bar} bar"));
+    let prefix = name.to_string();
+    let item = list
+        .query_descendants()
+        .match_accessible_role(AccessibleRole::ListItem)
+        .match_predicate(move |e| e.accessible_label().is_some_and(|l| l.starts_with(&prefix)))
+        .find_first()
+        .unwrap_or_else(|| panic!("{name} on the {bar} bar"));
+    middle(&item)
+}
+
+/// Whether a focus ring (`FocusRing`) crosses pixel rows `top` to `top + height`: a column of
+/// the accent colour down their middle.
+fn ring_across(
+    pixels: &[Rgb8Pixel],
+    width: u32,
+    accent: slint::Color,
+    top: f32,
+    height: f32,
+) -> bool {
+    let rows = top as u32 + 6..(top + height) as u32 - 6;
+    (0..width).any(|x| {
+        rows.clone()
+            .all(|y| same(pixels[(y * width + x) as usize], accent))
+    })
 }
 
 /// End and Kill on the sample: its processes in a /proc of their own, so selecting one offers
@@ -247,7 +286,7 @@ fn screenshots() {
             |_| {},
             |_| {},
         );
-        let began = Instant::now();
+        let began = crate::sample::clock();
         for reading in crate::sample::minute(crate::sample::snapshot, began) {
             crate::present(&ui, reading);
         }
@@ -261,21 +300,14 @@ fn screenshots() {
         window.set_size(PhysicalSize::new(shot.width, shot.height));
 
         ui.invoke_pick(1);
-        let first = shot.render();
-        let android = ui.global::<Theme>().get_series().row_data(1).unwrap();
-        let (x, y) = find(&first, shot.width, android);
-        shot.pointer(x, y, false);
-        shot.wait(Duration::from_millis(800));
-        shot.save(&shot.render(), &dir.join(format!("app-{name}.png")));
+        shot.render();
+        let (x, y) = section(&ui, "Memory", "Android emulator");
+        shot.save(&shot.hover(&ui, x, y), &dir.join(format!("app-{name}.png")));
 
         // The RAM bar's leftover.
-        let kernel = ui.global::<Theme>().get_kernel();
-        shot.pointer(4.0, 4.0, false);
-        let (start, end) = run_in_row(&first, shot.width, kernel, y);
-        shot.pointer((start + end) / 2.0, y, false);
-        shot.wait(Duration::from_millis(800));
+        let (x, y) = section(&ui, "Memory", "Kernel");
         shot.save(
-            &shot.render(),
+            &shot.hover(&ui, x, y),
             &dir.join(format!("leftover-bar-{name}.png")),
         );
         // #41: the "RAM in use" header hovered.
@@ -289,22 +321,10 @@ fn screenshots() {
             (at.x + size.width / 2.0, at.y + size.height / 2.0)
         };
         let (hx, hy) = header("RAM in use");
-        shot.pointer(4.0, 4.0, false);
-        shot.pointer(hx, hy, false);
-        shot.wait(Duration::from_millis(800));
         shot.save(
-            &shot.render(),
+            &shot.hover(&ui, hx, hy),
             &dir.join(format!("about-header-{name}.png")),
         );
-        // The CPU tile hovered: its About tooltip.
-        let tile = ElementHandle::find_by_accessible_label(&ui, "CPU")
-            .find(|e| e.accessible_role() == Some(AccessibleRole::ListItem))
-            .expect("the CPU tile");
-        let (at, size) = (tile.absolute_position(), tile.size());
-        shot.pointer(4.0, 4.0, false);
-        shot.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, false);
-        shot.wait(Duration::from_millis(800));
-        shot.save(&shot.render(), &dir.join(format!("about-tile-{name}.png")));
         // The swap popup in the narrowest window.
         let drop = ui.global::<WindowFrame>().get_drop() as u32;
         let narrow = Shot {
@@ -348,10 +368,8 @@ fn screenshots() {
         }
         let row = leftover().expect("the leftover row");
         let at = row.absolute_position();
-        shot.pointer(at.x + 300.0, at.y + 10.0, false);
-        shot.wait(Duration::from_millis(800));
         shot.save(
-            &shot.render(),
+            &shot.hover(&ui, at.x + 300.0, at.y + 10.0),
             &dir.join(format!("leftover-row-{name}.png")),
         );
         shot.pointer(4.0, 4.0, false);
@@ -359,12 +377,9 @@ fn screenshots() {
             toggle(&ui, "Android emulator");
         }
 
-        // Left by closed apps hovered, found by its colour on the bar's row; and its row
-        // expanded in a window tall enough for the whole table.
+        // Left by closed apps hovered, and its row expanded in a window tall enough for the whole
+        // table.
         toggle(&ui, "Android emulator");
-        let left = ui.global::<Theme>().get_left();
-        let (start, end) = run_in_row(&first, shot.width, left, y);
-        let closed = (start + end) / 2.0;
         toggle(&ui, "\u{0}closed");
         window.set_size(PhysicalSize::new(shot.width, 1300));
         let tall = Shot {
@@ -374,10 +389,11 @@ fn screenshots() {
             height: 1300,
         };
         tall.render();
-        tall.pointer(4.0, 4.0, false);
-        tall.pointer(closed, y, false);
-        tall.wait(Duration::from_millis(800));
-        tall.save(&tall.render(), &dir.join(format!("closed-{name}.png")));
+        let (x, y) = section(&ui, "Memory", "Left by closed apps");
+        tall.save(
+            &tall.hover(&ui, x, y),
+            &dir.join(format!("closed-{name}.png")),
+        );
         window.set_size(PhysicalSize::new(shot.width, shot.height));
         toggle(&ui, "\u{0}closed");
         toggle(&ui, "Android emulator");
@@ -396,7 +412,10 @@ fn screenshots() {
         crate::present(&ui, crate::sample::snapshot());
         let error = "cannot read /sys/fs/cgroup/user.slice/memory.stat: No such file or directory";
         for _ in 0..3 {
-            crate::VIEW.with_borrow_mut(|view| crate::show(&ui, view.failed(error.into())));
+            crate::VIEW.with_borrow_mut(|view| {
+                view.set_shown_at("09:12:30");
+                crate::show(&ui, view.failed(error.into()))
+            });
         }
         shot.save(&shot.render(), &dir.join(format!("stale-{name}.png")));
         crate::present(&ui, crate::sample::unsplit());
@@ -518,13 +537,8 @@ fn screenshots() {
             .rev()
             .find(|&i| i as u32 % shot.width < 60 && same(pixels[i], colour))
             .expect("KWin's swatch");
-        shot.pointer(
-            header("Intel").0,
-            (swatch as u32 / shot.width) as f32,
-            false,
-        );
-        shot.wait(Duration::from_millis(800));
-        shot.save(&shot.render(), &dir.join(format!("igpu-na-{name}.png")));
+        let pixels = shot.hover(&ui, header("Intel").0, (swatch as u32 / shot.width) as f32);
+        shot.save(&pixels, &dir.join(format!("igpu-na-{name}.png")));
         shot.pointer(4.0, 4.0, false);
         shot.tap(Key::Escape);
         assert_eq!(ui.get_search(), "");
@@ -750,6 +764,7 @@ fn screenshots() {
         updates.set_running("0.2.1".into());
 
         updates.set_state(UpdateState::Available);
+        updates.set_latest("0.3.0".into());
         updates.set_from_source(false);
         updates.set_new_notes(crate::version::lines(
             "## New\n\n- **SebWatch keeps itself up to date.** The menu shows the running version, \
@@ -762,13 +777,21 @@ fn screenshots() {
             "## Fixes\n\n- Swap is counted once.\n",
         ));
         updates.set_notes_open(true);
-        shot.save(
-            &shot.render(),
-            &dir.join(format!("version-notes-{name}.png")),
-        );
+        let pixels = shot.render();
+        let open = |tab: &str| {
+            ElementHandle::find_by_accessible_label(&ui, tab)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Tab))
+                .unwrap_or_else(|| panic!("the {tab} tab"))
+                .accessible_checked()
+                == Some(true)
+        };
+        assert!(open("0.3.0 · new"), "the new release's notes");
+        shot.save(&pixels, &dir.join(format!("version-notes-{name}.png")));
         shot.tap(Key::RightArrow);
+        let pixels = shot.render();
+        assert!(open("0.2.1 · running"), "the running version's notes");
         shot.save(
-            &shot.render(),
+            &pixels,
             &dir.join(format!("version-notes-running-{name}.png")),
         );
         shot.tap(Key::Escape);
@@ -799,6 +822,10 @@ fn screenshots() {
             |_| {},
             |_| {},
         );
+        // The tiles' graphs as in the shots above.
+        for reading in crate::sample::minute(crate::sample::snapshot, crate::sample::clock()) {
+            crate::present(&ui, reading);
+        }
         ui.show().unwrap();
         let shot = Shot {
             window: window.clone(),
@@ -888,10 +915,17 @@ fn screenshots() {
         ui.invoke_sort_clicked(0);
         shot.tap(Key::Tab);
         shot.save(&shot.render(), &dir.join(format!("focus-row-{name}.png")));
+        // Down from Claude agents, past Android emulator's four processes, to its leftover row.
+        toggle(&ui, "Android emulator");
         for _ in 0..5 {
             shot.tap(Key::DownArrow);
         }
-        assert_eq!(ui.get_current(), 6);
+        let current = ui.get_rows().row_data(ui.get_current() as usize).unwrap();
+        assert!(
+            current.name.starts_with("Not attributed"),
+            "{}",
+            current.name
+        );
         shot.save(
             &shot.render(),
             &dir.join(format!("focus-leftover-{name}.png")),
@@ -903,13 +937,30 @@ fn screenshots() {
         if choice == ThemeChoice::Light {
             shot.save(&shot.render(), &dir.join("focus-search-light.png"));
         }
-        // Back past the ⓘ button to the menu button.
-        shot.tap(Key::Backtab);
-        shot.tap(Key::Backtab);
-        shot.tap(Key::Backtab);
-        shot.tap(Key::Return);
-        shot.tap(Key::DownArrow);
-        shot.save(&shot.render(), &dir.join(format!("focus-menu-{name}.png")));
+        let button = ElementHandle::find_by_accessible_label(&ui, "Menu")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .expect("the menu button");
+        // The menu opened by a click on its button, then Home to its first item, System: never
+        // the checked one here. The menu, a popup, isn't among the window's elements: System is
+        // its first item, below the Theme heading (24 px) and the menu's 4 px padding, the menu
+        // 2 px below the button (8 px in SebChat).
+        let (x, y) = middle(&button);
+        shot.pointer(x, y, true);
+        shot.pointer(4.0, 4.0, false);
+        shot.tap(Key::Home);
+        let pixels = shot.render();
+        let gap = if choice == ThemeChoice::Sebchat {
+            8.0
+        } else {
+            2.0
+        };
+        let top = button.absolute_position().y + button.size().height + gap + 4.0 + 24.0;
+        let accent = ui.global::<Theme>().get_accent();
+        shot.save(&pixels, &dir.join(format!("focus-menu-{name}.png")));
+        assert!(
+            ring_across(&pixels, shot.width, accent, top, 26.0),
+            "System focused"
+        );
         ui.hide().unwrap();
     }
 
@@ -1033,6 +1084,7 @@ fn screenshots() {
             };
             view.note(&netsimd, crate::model::Note::Ended);
         });
+        crate::VIEW.with_borrow_mut(|view| view.set_shown_at("09:12:30"));
         ui.invoke_pause_clicked();
         assert!(ui.get_paused());
         shot.save(&shot.render(), &dir.join(format!("paused-{name}.png")));

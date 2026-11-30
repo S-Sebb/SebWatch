@@ -1,6 +1,7 @@
 //! A fixed reading with the approved mockup's numbers (this PC, 2026-11-15), shown until the
 //! window reads `sebwatch-core`.
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use crate::model::{App, Closed, Exited, Igpu, Part, Snapshot, Unreadable};
@@ -78,6 +79,13 @@ fn part(name: &str, pid: u32, about: &str, ram: u64, swap: u64, cpu: f32) -> Par
         disk_per_s: None,
         net_per_s: Some((0, 0)),
     }
+}
+
+/// The fixture's clock: every sample is taken at this one instant, so a tile's graph holds only
+/// the readings a test gives it (`minute`), however slowly the test runs (#135).
+pub fn clock() -> Instant {
+    static AT: LazyLock<Instant> = LazyLock::new(Instant::now);
+    *AT
 }
 
 pub fn snapshot() -> Snapshot {
@@ -375,7 +383,7 @@ pub fn snapshot() -> Snapshot {
     let apps_ram: u64 = apps.iter().map(|a| a.ram).sum();
     let closed = closed();
     Snapshot {
-        taken: Instant::now(),
+        taken: clock(),
         ram_total,
         swap: Some((
             b(32.0, G),
