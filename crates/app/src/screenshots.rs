@@ -929,9 +929,41 @@ fn screenshots() {
             "{}",
             current.name
         );
-        shot.save(
-            &shot.render(),
-            &dir.join(format!("focus-leftover-{name}.png")),
+        let pixels = shot.render();
+        shot.save(&pixels, &dir.join(format!("focus-leftover-{name}.png")));
+        // #155: its explanation opens as the hover tooltip's card by it, over the rows around it,
+        // and no row of the table is drawn over another.
+        let items = i_slint_backend_testing::ElementQuery::from_root(&ui)
+            .match_accessible_role(AccessibleRole::ListItem)
+            .find_all();
+        let row = (items.iter())
+            .find(|e| {
+                e.accessible_label()
+                    .is_some_and(|l| l.starts_with("Not attributed"))
+            })
+            .expect("the leftover row");
+        let (at, size) = (row.absolute_position(), row.size());
+        let mut rows: Vec<_> = (items.iter())
+            .filter(|e| e.absolute_position().x == at.x && e.size().width == size.width)
+            .map(|e| (e.absolute_position().y, e.size().height))
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for pair in rows.windows(2) {
+            assert!(
+                pair[0].0 + pair[0].1 <= pair[1].0,
+                "{name}: rows {pair:?} overlap"
+            );
+        }
+        // Above the row where the window ends below it.
+        let popup = |top: f32| {
+            pixels[top as usize * width as usize..][..40 * width as usize]
+                .iter()
+                .filter(|&&p| same(p, ui.global::<Theme>().get_popup()))
+                .count()
+        };
+        assert!(
+            popup(at.y + size.height) > 2000 || popup(at.y - 40.0) > 2000,
+            "{name}: no explanation by the focused row"
         );
         // Back past the headers, Pause, Kill and End.
         for _ in 0..5 {
