@@ -179,12 +179,12 @@ fn screenshots() {
     }))
     .unwrap();
 
-    // The same room for the window's contents in each theme; the sizes hold the title bar,
-    // outline and SebChat's shadow (#98, #128).
+    // The same window as seen in each theme, as SebWatch restores it; SebChat's size adds its
+    // 9 px shadow (#132).
     for (choice, name, width, height) in [
         (ThemeChoice::Light, "light", 1000, 844),
         (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1013, 874),
+        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -584,7 +584,7 @@ fn screenshots() {
     for (choice, name, width, height) in [
         (ThemeChoice::Light, "light", 1000, 844),
         (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1013, 874),
+        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -711,7 +711,7 @@ fn screenshots() {
     for (choice, name, width, height) in [
         (ThemeChoice::Light, "light", 1000, 844),
         (ThemeChoice::Dark, "dark", 1000, 844),
-        (ThemeChoice::Sebchat, "sebchat", 1013, 874),
+        (ThemeChoice::Sebchat, "sebchat", 1009, 853),
     ] {
         let ui = MainWindow::new().unwrap();
         ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -1075,6 +1075,107 @@ fn one_click_acts() {
         "Could not kill qemu-system-x86_64: Nothing to end: it has exited.",
         "one click on the question's Kill acts"
     );
+}
+
+/// #132: in a window of the same size, SebChat's tiles, bars and table sit where Breeze Light's
+/// do: its 3 px outline and its own title bar take their room from the margins, not from the
+/// contents. Across, exactly; down, within 1 px, and only with the desktop's Noto Sans, which
+/// SebChat was matched to: Breeze's heights follow the system's font.
+#[test]
+fn sebchat_lines_up_with_breeze() {
+    let (shot, ui) = sample_window();
+    ui.global::<Theme>().set_choice(ThemeChoice::Light);
+    let find = |ui: &MainWindow, label: &str| {
+        let e = ElementHandle::find_by_accessible_label(ui, label)
+            .find(|e| {
+                matches!(
+                    e.accessible_role(),
+                    Some(AccessibleRole::ListItem | AccessibleRole::List)
+                )
+            })
+            .unwrap_or_else(|| panic!("{label}"));
+        (e.absolute_position(), e.size())
+    };
+    // The CPU tile and the header across; the tile's height, the header's distance below the
+    // tile's top (the bars card's height decides both), the Memory and Swap bars' and the rows'
+    // height down.
+    let measure = |ui: &MainWindow| {
+        let ((tile, tile_size), (header, header_size)) = (find(ui, "CPU"), find(ui, "Columns"));
+        let rows = ElementHandle::find_by_element_id(ui, "Table::view")
+            .next()
+            .unwrap()
+            .size();
+        // The bars by their accessible labels ("Memory, 14.5 GB used of 15.3 GB").
+        let bar = |title: &str| {
+            i_slint_backend_testing::ElementQuery::from_root(ui)
+                .match_accessible_role(AccessibleRole::List)
+                .find_all()
+                .into_iter()
+                .find(|e| {
+                    e.accessible_label()
+                        .is_some_and(|l| l.starts_with(&format!("{title}, ")))
+                })
+                .unwrap_or_else(|| panic!("the {title} bar"))
+                .absolute_position()
+                .y
+                - tile.y
+        };
+        (
+            [tile.x, tile_size.width, header.x, header_size.width],
+            [
+                tile_size.height,
+                bar("Memory"),
+                bar("Swap"),
+                header.y - tile.y,
+                rows.height,
+            ],
+        )
+    };
+    shot.render();
+    let (light_across, light_down) = measure(&ui);
+    ui.global::<Theme>().set_choice(ThemeChoice::Sebchat);
+    let drop = ui.global::<WindowFrame>().get_drop() as u32;
+    let sebchat = Shot {
+        width: shot.width + drop,
+        height: shot.height + drop,
+        now: shot.now.clone(),
+        window: shot.window.clone(),
+    };
+    sebchat
+        .window
+        .set_size(PhysicalSize::new(sebchat.width, sebchat.height));
+    sebchat.render();
+    let (across, down) = measure(&ui);
+    assert_eq!(across, light_across, "across");
+    let sans = std::process::Command::new("fc-match")
+        .args(["-f", "%{family}", "sans-serif"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    if sans.starts_with("Noto Sans") {
+        for (name, (a, b)) in [
+            "tile height",
+            "Memory bar",
+            "Swap bar",
+            "header below the tile",
+            "rows' height",
+        ]
+        .iter()
+        .zip(down.iter().zip(light_down))
+        {
+            assert!(
+                (a - b).abs() <= 1.0,
+                "{name}: SebChat {a}, Breeze Light {b}"
+            );
+        }
+    } else {
+        // CI installs Noto Sans, so the check that guards merges never skips.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI needs Noto Sans; the sans font is {sans:?}"
+        );
+        eprintln!("down not compared: the sans font is {sans:?}, not Noto Sans");
+    }
 }
 
 /// `scripts/bench processes`: the CPU one refresh costs, reading and showing it, with the app

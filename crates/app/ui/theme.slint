@@ -74,9 +74,12 @@ export global Theme {
     out property <int> weight: self.picnic ? 600 : 400;
     out property <length> font-size: self.picnic ? 13px : 13.33px;
     out property <length> small: 12px;
-    // Section titles: Breeze bold body text, SebChat Jersey 10.
+    // Section titles: Breeze bold body text, SebChat Jersey 10 at twice its pixel grid, which keeps
+    // it crisp; its line is cut to Breeze's (`title-line`), as its leading is empty (#132).
     out property <string> title-font: self.picnic ? "Jersey 10" : "";
-    out property <length> title-size: self.picnic ? 24px : self.font-size;
+    out property <length> title-size: self.picnic ? 20px : self.font-size;
+    // The line of Breeze's bold 10 pt title, the height a SebChat title takes.
+    out property <length> title-line: 19px;
     out property <int> title-weight: self.picnic ? 400 : 700;
     // Square corners in SebChat.
     out property <length> radius: self.picnic ? 0 : 4px;
@@ -194,6 +197,8 @@ export component Card {
     in property <color> fill: Theme.view;
     in property <color> high: #ffffff;
     in property <color> low: #ECD0AE;
+    // SebChat's outline; a focused tile's is the accent colour.
+    in property <color> outline: Theme.outline;
     property <length> w: 3px;
 
     if Theme.picnic: Rectangle {
@@ -256,34 +261,6 @@ export component Card {
             height: root.height - 2 * root.w;
             background: root.high;
         }
-        Rectangle {
-            x: root.w;
-            y: 0;
-            width: root.width - 2 * root.w;
-            height: root.w;
-            background: Theme.outline;
-        }
-        Rectangle {
-            x: root.w;
-            y: root.height - root.w;
-            width: root.width - 2 * root.w;
-            height: root.w;
-            background: Theme.outline;
-        }
-        Rectangle {
-            x: 0;
-            y: root.w;
-            width: root.w;
-            height: root.height - 2 * root.w;
-            background: Theme.outline;
-        }
-        Rectangle {
-            x: root.width - root.w;
-            y: root.w;
-            width: root.w;
-            height: root.height - 2 * root.w;
-            background: Theme.outline;
-        }
     }
 
     if !Theme.picnic: Rectangle {
@@ -292,7 +269,7 @@ export component Card {
     }
 
     Rectangle {
-        clip: root.clip-content && !Theme.picnic;
+        clip: root.clip-content;
         border-radius: Theme.picnic ? 0 : 5px;
         VerticalLayout {
             padding: root.inset;
@@ -301,7 +278,38 @@ export component Card {
         }
     }
 
-    // Drawn over the contents, so a row or header reaching the edge doesn't cover it.
+    // The outlines are drawn over the contents, so a row or header reaching the edge doesn't cover
+    // them: contents get the room they have in Breeze, under SebChat's 3 px outline too (#132).
+    if Theme.picnic: Rectangle {
+        Rectangle {
+            x: root.w;
+            y: 0;
+            width: root.width - 2 * root.w;
+            height: root.w;
+            background: root.outline;
+        }
+        Rectangle {
+            x: root.w;
+            y: root.height - root.w;
+            width: root.width - 2 * root.w;
+            height: root.w;
+            background: root.outline;
+        }
+        Rectangle {
+            x: 0;
+            y: root.w;
+            width: root.w;
+            height: root.height - 2 * root.w;
+            background: root.outline;
+        }
+        Rectangle {
+            x: root.width - root.w;
+            y: root.w;
+            width: root.w;
+            height: root.height - 2 * root.w;
+            background: root.outline;
+        }
+    }
     if !Theme.picnic: Rectangle {
         border-width: 1px;
         border-color: Theme.line;
