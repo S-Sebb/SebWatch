@@ -751,6 +751,70 @@ fn bar_section_hover_and_click() {
     assert!(swatch(&short.render()), "the row scrolled into sight");
 }
 
+/// #99: one pointer click on a PushButton acts, even one without focus: Kill opens its
+/// question, and the question's Kill kills. By then nothing in this /proc can be ended, so
+/// nothing is signalled and the strip says why.
+#[test]
+fn kill_by_pointer() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(Offscreen {
+        window: window.clone(),
+        now: now.clone(),
+    }))
+    .unwrap();
+    let shot = Shot {
+        window: window.clone(),
+        now,
+        width: 1000,
+        height: 844,
+    };
+    let ui = MainWindow::new().unwrap();
+    ui.global::<Theme>().set_choice(ThemeChoice::Dark);
+    crate::setup(
+        &ui,
+        crate::sample::snapshot(),
+        Default::default(),
+        sample_system(),
+        |_| {},
+        |_| {},
+        |_| {},
+    );
+    ui.show().unwrap();
+    window.set_size(PhysicalSize::new(shot.width, shot.height));
+    toggle(&ui, "Android emulator");
+    ui.invoke_pick(2);
+    assert_eq!(ui.get_end_full(), "qemu-system-x86_64 (4130176)");
+    // Kill's glyph is the only thing in the theme's red: beside the search field, then, under
+    // the question's dimming, on its Kill button.
+    let red = ui.global::<Theme>().get_negative();
+    let glyph = |pixels: &[Rgb8Pixel]| {
+        let i = pixels
+            .iter()
+            .position(|&p| same(p, red))
+            .expect("Kill's glyph");
+        (
+            (i as u32 % shot.width) as f32,
+            (i as u32 / shot.width) as f32 + 1.0,
+        )
+    };
+    let (x, y) = glyph(&shot.render());
+    shot.pointer(x, y, true);
+    let (qx, qy) = glyph(&shot.render());
+    assert!(qy > y, "one click on Kill opens the question");
+
+    let empty = std::env::temp_dir().join(format!("sebwatch-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&empty).unwrap();
+    crate::ENDING.with_borrow_mut(|e| e.system.proc_root = empty.clone());
+    shot.pointer(qx, qy, true);
+    assert_eq!(
+        ui.get_strip(),
+        "Could not kill qemu-system-x86_64: Nothing to end: it has exited.",
+        "one click on the question's Kill acts"
+    );
+    std::fs::remove_dir(&empty).unwrap();
+}
+
 /// `scripts/bench processes`: the CPU one refresh costs, reading and showing it, with the app
 /// that holds the group `SEBWATCH_BENCH_GROUP` (relative to the cgroup root) folded, then
 /// expanded. Prints one line each.

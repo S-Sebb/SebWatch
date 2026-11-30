@@ -1181,10 +1181,14 @@ component PushButton {
     touch := TouchArea {
         clicked => {
             root.keyboard = false;
+            scope.focus();
             root.clicked();
         }
     }
+    // Above the TouchArea: taking focus on a press would swallow the click (#99), so the click
+    // focuses it instead.
     scope := FocusScope {
+        focus-on-click: false;
         focus-gained(reason) => {
             root.keyboard = reason == FocusReason.tab-navigation || root.keyboard;
         }
