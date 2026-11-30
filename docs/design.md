@@ -19,6 +19,9 @@ Android emulators never appear.
   layout (#128), except the title bar (below). The
   default follows the system's light/dark. Slint does not pick up the desktop's style by
   itself, so the Breeze look is ours to draw and keep close.
+  On Windows, Windows Light and Windows Dark take Breeze's place: the same components and
+  layout in Windows 11's colours, Segoe UI and Windows caption buttons (approved mockup:
+  `docs/mockups/windows.png`, #111).
 - Charts are custom-painted (a few bars), not a charting library.
 - NVIDIA data through NVML loaded at runtime with `libloading`, never by spawning `nvidia-smi`.
   No NVIDIA driver means no NVIDIA section, not an error.
