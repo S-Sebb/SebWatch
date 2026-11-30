@@ -649,9 +649,11 @@ component SwapExplain {
     popup := PopupWindow {
         x: -root.x;
         y: root.height + 8px;
-        width: 500px;
+        // The same width in every theme, its lines wrapped inside it (#134).
+        width: 560px;
         close-policy: close-on-click-outside;
         TipCard {
+            width: 100%;
             accessible-role: groupbox;
             accessible-label: "Memory pressure and swap";
             FocusScope {
@@ -845,6 +847,8 @@ component TileView inherits Card {
     in property <Tile> tile;
     in property <int> index;
     in property <bool> focused;
+    // Taken from the graph in a short SebChat window (`MainWindow.squeeze`).
+    in property <length> squeeze;
     // The NVIDIA GPU's colour beside the Intel or AMD one's accent.
     property <color> second: Theme.picnic ? #8a63d2 : Theme.muted;
     inset: Theme.picnic ? 3px : 0;
@@ -892,7 +896,7 @@ component TileView inherits Card {
             // The last minute along the bottom, below the words so no line runs under them;
             // the same room left empty without a graph.
             Rectangle {
-                min-height: 16px;
+                min-height: 16px - root.squeeze;
                 vertical-stretch: 1;
                 if root.tile.area != "": Path {
                     viewbox-width: 290;
@@ -952,6 +956,8 @@ component TileStrip inherits FocusScope {
     // Two by two.
     in property <bool> wide;
     in property <length> gap;
+    // Taken from the grid's height, shared out among the rows' graphs.
+    in property <length> squeeze;
     // The grid's height, for the room left for it.
     out property <length> needs: grid.min-height;
     property <int> current;
@@ -1002,6 +1008,7 @@ component TileStrip inherits FocusScope {
             tile: tile;
             index: i;
             focused: root.has-focus && i == root.at;
+            squeeze: root.squeeze / root.rows;
             // Fixed: the grid would otherwise give the columns unequal widths.
             width: 180px;
             row: floor(i / root.columns);
@@ -1152,6 +1159,9 @@ component MenuButton {
         { choice: ThemeChoice.sebchat, name: "SebChat", note: "" },
     ];
     in property <bool> enabled: true;
+    // The window's right edge as seen; the menu ends where Breeze's menu button does, so it sits
+    // in the same place in every theme (#134).
+    in property <length> edge;
     property <bool> has-update: Updates.latest != "";
     // Whether the menu offers Update: taken when it opens, so a check that finds an update while
     // it's open doesn't put Update under the pointer where Check for updates was. The dot shows
@@ -1331,7 +1341,9 @@ component MenuButton {
     }
 
     menu := PopupWindow {
-        x: root.width - 244px;
+        // Breeze's button ends 95 px in: two 8 px gaps round a 2 px spacer, three 24 px caption
+        // buttons, 4 px of padding and the 1 px outline a maximised window doesn't have.
+        x: root.edge - (WindowFrame.maximized ? 94px : 95px) - self.width - root.absolute-position.x;
         // 2 px below the button, past its frame and shadow in SebChat (3 px each).
         y: root.height + (Theme.picnic ? 8px : 2px);
         // Wide enough for "Network helper 0.2.1  Out of date".
@@ -2257,13 +2269,14 @@ component DiskPage {
     callback rescan();
     callback scan-as-admin();
     callback cancel();
-    // Breeze's size in every theme, not the page's height: the page is never shorter, and
-    // SebChat's title bar leaves its page less room in the same window. Smaller only where the
-    // width runs out, which is the same in both. The column keeps a fixed minimum, the room
+    // Breeze's size in every theme: SebChat's title bar leaves its page less room in the same
+    // window. Smaller where the width runs out, which is the same in both, or where the page is
+    // shorter: a short SebChat window takes its title bar's room back from the page (#134). The
+    // column keeps a fixed minimum, the room
     // the drive's rows need ("Other used space" with Scan as admin, its size and share), so the
     // chart doesn't change size on a zoom or with the theme's font.
     property <length> column: 352px;
-    property <length> size: Math.max(120px, Math.min(270px, root.width - Math.max(root.column, side.min-width) - 18px));
+    property <length> size: Math.max(120px, Math.min(270px, root.height, root.width - Math.max(root.column, side.min-width) - 18px));
     // The list row under the pointer that says what it holds, and its top: none once the rows
     // change under a still pointer, as on a zoom.
     property <int> tip-row: -1;
@@ -3916,6 +3929,19 @@ export component MainWindow inherits Window {
     property <length> gap: 8px;
     property <length> tiles-width: self.wide ? 2 * 180px + self.gap : 180px;
     property <length> bars-inset: 12px;
+    // A page that scrolls starts its cards lower in SebChat than in Breeze, 9 px (7 px maximised):
+    // its outline and 44 px title bar take more than the 10 px less padding gives back. Then the
+    // top card is that much shorter, from the tiles' graphs and the bars' pages (their gaps and
+    // 270 px floor), so the Apps card's search line sits where Breeze's does (#134). Set on
+    // changes, not bound: the page's height decides it and it decides the page's height.
+    property <length> short-by: Theme.picnic ? body.inner-y + title-bar.height - 40px - (WindowFrame.maximized ? 0 : 1px) : 0;
+    property <length> squeeze;
+    function fit() {
+        root.squeeze = page.visible-height < content.min-height + root.squeeze ? root.short-by : 0;
+    }
+    changed short-by => {
+        root.fit();
+    }
     min-height: 480px + WindowFrame.drop;
     default-font-family: Theme.font;
     default-font-size: Theme.font-size;
@@ -3951,6 +3977,7 @@ export component MainWindow inherits Window {
                 // Not over the End or Kill question.
                 MenuButton {
                     enabled: root.asking == 0;
+                    edge: body.visible-width;
                     chosen(choice) => {
                         root.theme-chosen(choice);
                     }
@@ -3966,7 +3993,13 @@ export component MainWindow inherits Window {
             height: body.inner-height - title-bar.height;
             content-width: self.visible-width;
             content-height: max(self.visible-height, content.min-height);
+            changed visible-height => {
+                root.fit();
+            }
             content := VerticalLayout {
+                changed min-height => {
+                    root.fit();
+                }
                 width: page.visible-width;
                 height: page.content-height;
                 // SebChat's 3 px outline and its 44 px title bar take the room from this margin,
@@ -4059,7 +4092,7 @@ export component MainWindow inherits Window {
                             }
                             Rectangle {
                                 vertical-stretch: 1;
-                                min-height: Math.max(ram-page.min-height, gpu-page.min-height, 270px);
+                                min-height: Math.max(ram-page.min-height, gpu-page.min-height, 270px - root.squeeze);
                                 ram-page := VerticalLayout {
                                     visible: root.page == 0;
                                     accessible-role: tab-panel;
@@ -4072,7 +4105,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     Rectangle {
-                                        min-height: 18px;
+                                        min-height: 18px - root.squeeze;
                                         vertical-stretch: 1;
                                     }
                                     BarView {
@@ -4100,7 +4133,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     if root.has-vram && root.has-igpu: Rectangle {
-                                        min-height: 18px;
+                                        min-height: 18px - root.squeeze;
                                         vertical-stretch: 1;
                                     }
                                     if root.has-igpu: BarView {
@@ -4162,6 +4195,7 @@ export component MainWindow inherits Window {
                         tiles: root.tiles;
                         wide: root.wide;
                         gap: root.gap;
+                        squeeze: root.squeeze;
                     }
                 }
                 // The Apps card: the search line, then the table clipped to the card's corners.

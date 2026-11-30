@@ -469,6 +469,30 @@ fn screenshots() {
             &shot.render(),
             &dir.join(format!("page-disk-zoomed-{name}.png")),
         );
+        // #134: the GPU and Disk pages in short windows, as `short-*` shows the RAM page.
+        ui.invoke_disk_crumb(0);
+        shot.pointer(4.0, 4.0, false);
+        let drop = ui.global::<WindowFrame>().get_drop() as u32;
+        for width in [1000, 760, 1600] {
+            let small = Shot {
+                window: window.clone(),
+                now: now.clone(),
+                width: width + drop,
+                height: 480 + drop,
+            };
+            window.set_size(PhysicalSize::new(small.width, small.height));
+            for (page, label) in [(1, "gpu"), (2, "disk")] {
+                ui.set_page(page);
+                crate::show_disk(&ui);
+                small.save(
+                    &small.render(),
+                    &dir.join(format!("short-{label}-{width}-{name}.png")),
+                );
+            }
+        }
+        window.set_size(PhysicalSize::new(shot.width, shot.height));
+        ui.set_page(2);
+        shot.render();
         if choice == ThemeChoice::Light {
             // Back out, over the Other used space row: what it holds.
             ui.invoke_disk_crumb(0);
@@ -1213,8 +1237,136 @@ fn sebchat_lines_up_with_breeze() {
             ],
         )
     };
+    // #134: the ☰ menu's fill, its left and right edges within the 2 px SebChat's thicker
+    // frame takes, also maximised; the swap popup's muted keys' left edge (within SebChat's
+    // fonts) and its width. Then, in short windows (as `scripts/screenshots` draws them, the
+    // page scrolling) with each page shown, how far the search field's bottom lies above the
+    // window's bottom edge: compared below with the heights, as it depends on the font.
+    type Checks = Vec<(String, f32, f32)>;
+    let popups = |shot: &Shot, drop: u32| -> (Checks, Vec<(String, f32)>) {
+        // Where the pixels that turn this colour when a popup opens lie across: the menu's fill,
+        // or the swap popup's muted keys (its fill is the card's colour in SebChat). Elements in
+        // a popup report positions within the popup, not the window.
+        let bounds = |at: &Shot, button: &str, colour: slint::Color| {
+            let closed = at.render();
+            let e = ElementHandle::find_by_accessible_label(&ui, button)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .unwrap();
+            let (p, size) = (e.absolute_position(), e.size());
+            at.pointer(p.x + size.width / 2.0, p.y + size.height / 2.0, true);
+            let open = at.render();
+            // A popup's own width, which sizes within it are true to.
+            let width = ElementHandle::find_by_accessible_label(&ui, button)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Groupbox))
+                .map_or(0.0, |e| e.size().width);
+            at.tap(Key::Escape);
+            let xs: Vec<u32> = (0..open.len())
+                .filter(|&i| same(open[i], colour) && !same(closed[i], colour))
+                .map(|i| i as u32 % at.width)
+                .collect();
+            let (left, right) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
+            [left as f32, right as f32, width]
+        };
+        let theme = ui.global::<Theme>();
+        let frame = ui.global::<WindowFrame>();
+        let [menu_left, menu_right, _] = bounds(shot, "Menu", theme.get_popup());
+        let [swap_left, _, swap_width] =
+            bounds(shot, "Memory pressure and swap", theme.get_muted());
+        // Maximised: no shadow, so the window is the size it is seen at.
+        frame.set_maximized(true);
+        let full = Shot {
+            width: shot.width - drop,
+            height: shot.height - drop,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        full.window
+            .set_size(PhysicalSize::new(full.width, full.height));
+        let [max_left, max_right, _] = bounds(&full, "Menu", theme.get_popup());
+        frame.set_maximized(false);
+        let across: Checks = vec![
+            ("menu's left".into(), menu_left, 3.0),
+            ("menu's right".into(), menu_right, 3.0),
+            ("maximised menu's left".into(), max_left, 3.0),
+            ("maximised menu's right".into(), max_right, 3.0),
+            ("swap popup's keys' left".into(), swap_left, 3.0),
+            ("swap popup's width".into(), swap_width, 0.0),
+        ];
+        let mut down = vec![];
+        for width in [1000, 760, 1600] {
+            let height = 480;
+            let short = Shot {
+                width: width + drop,
+                height: height + drop,
+                now: shot.now.clone(),
+                window: shot.window.clone(),
+            };
+            short
+                .window
+                .set_size(PhysicalSize::new(short.width, short.height));
+            for (page, name) in ["RAM", "GPU", "Disk"].iter().enumerate() {
+                ui.set_page(page as i32);
+                short.render();
+                // Not found when scrolled out of view: NaN, which no comparison passes.
+                let field =
+                    ElementHandle::find_by_accessible_label(&ui, "Search apps, groups or PIDs")
+                        .next();
+                down.push((
+                    format!("search field above a {width}×{height} window's bottom, {name} page"),
+                    field.map_or(f32::NAN, |f| {
+                        height as f32 - f.absolute_position().y - f.size().height
+                    }),
+                ));
+            }
+            ui.set_page(0);
+        }
+        // The GPU page the tallest, just past the pages' floor: its bars the RAM page's, the
+        // first with a legend row more; its gap gives way too.
+        let short = Shot {
+            width: 1600 + drop,
+            height: 480 + drop,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        short
+            .window
+            .set_size(PhysicalSize::new(short.width, short.height));
+        let (memory, swap) = (ui.get_memory(), ui.get_swap());
+        let (vram, igpu, has_igpu) = (ui.get_vram(), ui.get_igpu_memory(), ui.get_has_igpu());
+        ui.set_memory(vram.clone());
+        ui.set_swap(igpu.clone());
+        let mut long = memory.clone();
+        long.segments = Rc::new(slint::VecModel::from(
+            (0..5)
+                .flat_map(|_| memory.segments.iter())
+                .collect::<Vec<_>>(),
+        ))
+        .into();
+        ui.set_vram(long);
+        ui.set_igpu_memory(swap.clone());
+        ui.set_has_igpu(true);
+        short.render();
+        let field =
+            ElementHandle::find_by_accessible_label(&ui, "Search apps, groups or PIDs").next();
+        down.push((
+            "search field above a 1600×480 window's bottom, the GPU page the tallest".into(),
+            field.map_or(f32::NAN, |f| {
+                480.0 - f.absolute_position().y - f.size().height
+            }),
+        ));
+        ui.set_memory(memory);
+        ui.set_swap(swap);
+        ui.set_vram(vram);
+        ui.set_igpu_memory(igpu);
+        ui.set_has_igpu(has_igpu);
+        shot.window
+            .set_size(PhysicalSize::new(shot.width, shot.height));
+        shot.render();
+        (across, down)
+    };
     shot.render();
     let (light_across, light_down) = measure(&ui);
+    let (light_popups, light_short) = popups(&shot, 0);
     ui.global::<Theme>().set_choice(ThemeChoice::Sebchat);
     let drop = ui.global::<WindowFrame>().get_drop() as u32;
     let sebchat = Shot {
@@ -1229,22 +1381,35 @@ fn sebchat_lines_up_with_breeze() {
     sebchat.render();
     let (across, down) = measure(&ui);
     assert_eq!(across, light_across, "across");
+    let (sebchat_popups, sebchat_short) = popups(&sebchat, drop);
+    for ((name, a, tolerance), (_, b, _)) in sebchat_popups.iter().zip(&light_popups) {
+        assert!(
+            (a - b).abs() <= *tolerance,
+            "{name}: SebChat {a}, Breeze Light {b}"
+        );
+    }
     let sans = std::process::Command::new("fc-match")
         .args(["-f", "%{family}", "sans-serif"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
     if sans.starts_with("Noto Sans") {
-        for (name, (a, b)) in [
+        let names = [
             "tile height",
             "Memory bar",
             "Swap bar",
             "header below the tile",
             "rows' height",
-        ]
-        .iter()
-        .zip(down.iter().zip(light_down))
-        {
+        ];
+        let sebchat_down = names
+            .iter()
+            .map(|n| n.to_string())
+            .zip(down)
+            .chain(sebchat_short);
+        let light_down = light_down
+            .into_iter()
+            .chain(light_short.into_iter().map(|(_, b)| b));
+        for ((name, a), b) in sebchat_down.zip(light_down) {
             assert!(
                 (a - b).abs() <= 1.0,
                 "{name}: SebChat {a}, Breeze Light {b}"
@@ -1259,10 +1424,11 @@ fn sebchat_lines_up_with_breeze() {
         eprintln!("down not compared: the sans font is {sans:?}, not Noto Sans");
     }
 
-    // #96: the bars card's pages, in the default window, the shortest and the narrowest. Each
-    // page's panel and what it holds across, the same in both themes, and inside its panel:
-    // the Disk page's chart gives way to its column only when the width runs out, so Rescan,
-    // the sizes and the shares stay in the card.
+    // #96: the bars card's pages, in the default window, the shortest, the narrowest and a
+    // wide short one. Each page's panel and what it holds across, the same in both themes, and
+    // inside its panel: the Disk page's chart gives way to its column only when the width runs
+    // out, so Rescan, the sizes and the shares stay in the card, and to the panel's height
+    // where a short SebChat window takes it (#134).
     let (mut mount, mut scan) = crate::disk::tests::sample();
     (mount.used, scan.used) = (552 << 30, 552 << 30);
     crate::DISK.set(Default::default());
@@ -1272,7 +1438,8 @@ fn sebchat_lines_up_with_breeze() {
     });
     crate::setup_pages(&ui, 0, vec![mount], None, |_| {});
     let pages = |ui: &MainWindow, at: &Shot| {
-        let (mut across, mut chart) = (Vec::new(), 0.0);
+        // The RAM and GPU pages' positions, then the Disk page's.
+        let (mut across, mut disk, mut chart) = (Vec::new(), Vec::new(), 0.0);
         // The Disk page a second time zoomed into home, with the path beside the picker.
         for (page, name, zoomed) in [
             (0, "RAM", false),
@@ -1290,6 +1457,7 @@ fn sebchat_lines_up_with_breeze() {
                 .find(|e| e.accessible_role() == Some(AccessibleRole::TabPanel))
                 .unwrap_or_else(|| panic!("the {name} page"));
             let (start, size) = (panel.absolute_position(), panel.size());
+            let across = if page == 2 { &mut disk } else { &mut across };
             across.extend([start.x, size.width]);
             for e in panel
                 .query_descendants()
@@ -1314,6 +1482,15 @@ fn sebchat_lines_up_with_breeze() {
                 );
                 if label == "Disk space by folder" && !zoomed {
                     chart = s.width;
+                    // The chart is as tall as it is wide.
+                    assert!(
+                        s.width <= size.height + 0.5,
+                        "the {}px chart is taller than its {}px panel at {}×{}",
+                        s.width,
+                        size.height,
+                        at.width,
+                        at.height
+                    );
                 }
                 // A button's width is its text's, in each theme's font.
                 if e.accessible_role() != Some(AccessibleRole::Button) {
@@ -1323,9 +1500,9 @@ fn sebchat_lines_up_with_breeze() {
         }
         ui.invoke_disk_crumb(0);
         ui.set_page(0);
-        (across, chart)
+        (across, disk, chart)
     };
-    for (width, height) in [(1000, 844), (1000, 480), (760, 480)] {
+    for (width, height) in [(1000, 844), (1000, 480), (760, 480), (1600, 480)] {
         ui.global::<Theme>().set_choice(ThemeChoice::Light);
         let light = Shot {
             width,
@@ -1345,8 +1522,19 @@ fn sebchat_lines_up_with_breeze() {
         sebchat
             .window
             .set_size(PhysicalSize::new(sebchat.width, sebchat.height));
-        let (across, chart) = pages(&ui, &sebchat);
+        let (across, disk, chart) = pages(&ui, &sebchat);
         assert_eq!(across, breeze.0, "the pages across at {width}×{height}");
+        // A short SebChat window whose page the floor sets takes its title bar's room from the
+        // chart, which moves what lies beside it.
+        if chart == breeze.2 {
+            assert_eq!(disk, breeze.1, "the Disk page across at {width}×{height}");
+        } else {
+            assert!(
+                height == 480 && chart < breeze.2,
+                "the sunburst at {width}×{height}: SebChat {chart} px, Breeze Light {} px",
+                breeze.2
+            );
+        }
         // Breeze's size wherever the width allows it.
         eprintln!("the sunburst at {width}×{height}: {chart} px");
         if width == 1000 {
