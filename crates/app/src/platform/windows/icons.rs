@@ -13,10 +13,14 @@ pub fn find(icon: &str, px: u32, _scale: f32) -> Option<Image> {
     if !path.is_absolute() {
         return None;
     }
-    let program = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-    if !program {
+    // A Store logo is an image; any other file is a program, whatever its extension
+    // (`steamcommunity_302.cli`).
+    let image = path.extension().is_some_and(|e| {
+        ["png", "jpg", "jpeg", "svg"]
+            .iter()
+            .any(|i| e.eq_ignore_ascii_case(i))
+    });
+    if image {
         return crate::icons::load(path, px);
     }
     let (width, height, rgba) = naming::exe_icon(icon, px)?;

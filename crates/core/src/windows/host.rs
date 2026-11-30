@@ -26,6 +26,7 @@ pub struct Windows {
     services: HashMap<u32, Vec<Service>>,
     table: Vec<NtProcess>,
     groups: HashMap<u32, GroupKey>,
+    /// Names and icons read from programs' files and packages, which don't change.
     names: HashMap<GroupKey, AppName>,
 }
 
@@ -34,6 +35,8 @@ struct Known {
     path: Option<String>,
     /// Its Store package as (family, full name).
     package: Option<(String, String)>,
+    /// Its image is a windowed program.
+    windowed: bool,
 }
 
 impl Windows {
@@ -45,15 +48,31 @@ impl Windows {
             self.table.iter().map(|p| (p.pid, p.create_time)).collect();
         self.known.retain(|k, _| live.contains(k));
         let mut extra = HashMap::new();
+        // Drives are read again at most once a refresh, when a path names a device none
+        // stands for: a drive mounted since.
+        let mut devices_read = false;
         for p in &self.table {
-            let known = self
-                .known
-                .entry((p.pid, p.create_time))
-                .or_insert_with(|| Known {
-                    path: ntprocess::nt_image_path(p.pid)
-                        .map(|nt| ntprocess::dos_path(&nt, &self.devices)),
-                    package: naming::package_of(p.pid),
-                });
+            let key = (p.pid, p.create_time);
+            if !self.known.contains_key(&key) {
+                let nt = ntprocess::nt_image_path(p.pid);
+                let mut path = nt.as_ref().map(|nt| ntprocess::dos_path(nt, &self.devices));
+                if path.as_ref().is_some_and(|p| p.starts_with(r"\Device\")) && !devices_read {
+                    self.devices = ntprocess::devices();
+                    devices_read = true;
+                    path = nt.as_ref().map(|nt| ntprocess::dos_path(nt, &self.devices));
+                }
+                let package = naming::package_of(p.pid);
+                let windowed = path.as_deref().is_some_and(windowed);
+                self.known.insert(
+                    key,
+                    Known {
+                        path,
+                        package,
+                        windowed,
+                    },
+                );
+            }
+            let known = &self.known[&key];
             extra.insert(
                 p.pid,
                 Extra {
@@ -64,6 +83,7 @@ impl Windows {
                         .unwrap_or_default(),
                     package: known.package.as_ref().map(|(family, _)| family.clone()),
                     path: known.path.clone(),
+                    windowed: known.windowed,
                 },
             );
         }
@@ -92,7 +112,10 @@ impl Windows {
         members
     }
 
-    fn name(&self, group: &GroupKey) -> AppName {
+    /// The group's name and icon, and whether they came from what the system says about it (its
+    /// program's path or its package) and can be kept. A service's are never kept: its "+N
+    /// services" changes as the services in its process start and stop.
+    fn name(&self, group: &GroupKey) -> (AppName, bool) {
         let key = group.as_os_str().to_string_lossy();
         let members = self.members(group);
         let known = |p: &&NtProcess| self.known.get(&(p.pid, p.create_time));
@@ -115,32 +138,45 @@ impl Windows {
                     naming::service_name(&s.name, &s.display_name)
                 });
             let detail = running.and_then(|s| naming::more_services(s.len()));
-            return app(name, SERVICE_ICON.into(), detail);
+            return (app(name, SERVICE_ICON.into(), detail), false);
         }
         if let Some(family) = key.strip_prefix("pkg:") {
             let full = members
                 .iter()
                 .find_map(|p| known(p)?.package.as_ref().map(|(_, full)| full.clone()));
-            let (name, logo) = full.map_or((None, None), |f| naming::package_name(&f));
+            let (name, logo) = full.as_deref().map_or((None, None), naming::package_name);
             let identity = family.split('_').next().unwrap_or(family);
-            return app(
+            let named = app(
                 name.unwrap_or_else(|| identity.into()),
                 logo.map_or(SERVICE_ICON.into(), |l| l.to_string_lossy().into_owned()),
                 None,
             );
+            return (named, full.is_some());
         }
         // A program: its path as the system spells it, from the process that started it.
-        let path = members
-            .first()
-            .and_then(|p| known(p)?.path.clone())
-            .unwrap_or_else(|| key.trim_start_matches("exe:").to_string());
-        let icon = if path.contains('\\') {
-            path.clone()
-        } else {
-            SERVICE_ICON.into()
-        };
-        app(naming::exe_name(&path), icon, None)
+        let path = members.first().and_then(|p| known(p)?.path.clone());
+        match path.filter(|p| p.contains('\\')) {
+            Some(path) => (app(naming::exe_name(&path), path.clone(), None), true),
+            // No file to read (System's children, a process gone): the key's image name.
+            None => {
+                let image = key.trim_start_matches("exe:");
+                let named = app(
+                    naming::program_name(image, None, None),
+                    SERVICE_ICON.into(),
+                    None,
+                );
+                (named, false)
+            }
+        }
     }
+}
+
+/// Whether the program at `path` is windowed, from its header; false where it can't be read.
+fn windowed(path: &str) -> bool {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(4096);
+    let read = std::fs::File::open(path).and_then(|f| f.take(4096).read_to_end(&mut head));
+    read.is_ok() && apps::windowed(&head) == Some(true)
 }
 
 fn unsupported() -> io::Error {
@@ -210,8 +246,10 @@ impl Host for Windows {
         if let Some(name) = self.names.get(group) {
             return name.clone();
         }
-        let name = self.name(group);
-        self.names.insert(group.clone(), name.clone());
+        let (name, keep) = self.name(group);
+        if keep {
+            self.names.insert(group.clone(), name.clone());
+        }
         name
     }
 
@@ -249,5 +287,72 @@ impl Host for Windows {
 
     fn scan(_root: &Path, _progress: &Progress) -> Option<(Folder, Space)> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process(pid: u32, name: &str) -> NtProcess {
+        NtProcess {
+            pid,
+            parent: 0,
+            session: 0,
+            create_time: u64::from(pid),
+            name: name.into(),
+            private_working_set: 0,
+            working_set: 0,
+            private_bytes: 0,
+            cpu_time: 0,
+            read_bytes: 0,
+            write_bytes: 0,
+            other_bytes: 0,
+        }
+    }
+
+    fn service(name: &str, display_name: &str) -> Service {
+        Service {
+            name: name.into(),
+            display_name: display_name.into(),
+        }
+    }
+
+    #[test]
+    fn names_follow_services_and_paths_learnt_later() {
+        let mut host = Windows::new();
+        let (svc, exe) = (GroupKey::from("svc:BITS"), GroupKey::from("exe:cmd.exe"));
+        host.table = vec![process(10, "svchost.exe"), process(20, "cmd.exe")];
+        host.groups = HashMap::from([(10, svc.clone()), (20, exe.clone())]);
+        host.services = HashMap::from([(
+            10,
+            vec![service("BITS", "Background Intelligent Transfer Service")],
+        )]);
+        let first = host.identify(&svc, None);
+        assert_eq!(first.detail, None);
+
+        // A service starts in the same process.
+        host.services
+            .get_mut(&10)
+            .unwrap()
+            .push(service("wuauserv", "Windows Update"));
+        assert_eq!(
+            host.identify(&svc, None).detail.as_deref(),
+            Some("+1 service")
+        );
+
+        // Named from the process's name until its path is known, then from its file.
+        assert_eq!(host.identify(&exe, None).name, "cmd");
+        host.known.insert(
+            (20, 20),
+            Known {
+                path: Some(r"C:\Windows\System32\cmd.exe".into()),
+                package: None,
+                windowed: false,
+            },
+        );
+        let named = host.identify(&exe, None);
+        assert_ne!(named.name, "cmd");
+        assert_eq!(named.icon, r"C:\Windows\System32\cmd.exe");
     }
 }

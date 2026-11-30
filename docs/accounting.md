@@ -71,17 +71,25 @@ process, cached by PID and `CreateTime`.
    app's terminal counts under that app. A parent created after the child is another process
    under a reused PID and doesn't count;
 4. where the parent is a shell (`explorer`, `svchost`, `services`, `wininit`, `winlogon`,
-   `userinit`, `smss`), has exited or is the kernel: `exe:<lowercased image path>`, which merges
-   every such process of one program (two Chrome windows, Chrome's re-parented children).
+   `userinit`, `smss`), has exited or is the kernel, or where the parent is a command shell
+   (`cmd`, `powershell`, `pwsh`, `bash`, a console host or Windows Terminal) and the process is
+   a windowed program (the GUI subsystem in its PE header: Chrome or Notepad started from cmd,
+   but not a compiler or the shell's own console window): `exe:<lowercased image path>`, or
+   `exe:<process name>` where its path can't be read. That merges every such process of one
+   program (two Chrome windows, Chrome's re-parented children).
 
-The idle process, System and what System starts that isn't a program (Registry, Memory
-Compression, Secure System) belong to no app. Names and icons (`naming.rs`): a service by its
-display name, with "+N services" for the others its process runs, and the generic icon; a Store
-app by its manifest's `DisplayName` (`ms-resource:` strings through `SHLoadIndirectString`),
-else the package's identity name, with its `Logo` at the largest scale; a program by its version
-info's `FileDescription`, else `ProductName`, else the file name without `.exe`, with the icon
-in its file, extracted at the row's size (`SHDefExtractIconW`) by the app's
-`platform/windows/icons.rs`. Names are cached per group.
+The idle process, System, Registry, Memory Compression and Secure System belong to no app; WSL's
+and Hyper-V's `vmmem`, which System starts too, are apps. Names and icons (`naming.rs`): a
+service by its display name, with "+N services" for the others its process runs, and the generic
+icon; a Store app by its manifest's `DisplayName` (`ms-resource:` strings through
+`SHLoadIndirectString`: a bare key in the package's `resources`, a path such as
+`Start/PkgDisplayName` as its own map), else the package's identity name, with its `Logo`: the
+manifest's file where it exists, else its variant of the largest scale, leaving out
+high-contrast ones; a program by its version info's `FileDescription`, else `ProductName`, else
+the file name without `.exe`, with the icon in its file, extracted at the row's size
+(`SHDefExtractIconW`) by the app's `platform/windows/icons.rs`. Programs' and packages' names
+are cached per group once read from their file or package; services' are worked out each time,
+as their "+N services" changes.
 
 ## Memory per app (`memory.stat`, bytes)
 

@@ -72,10 +72,14 @@ fn unescape(s: &str) -> String {
 /// package `full_name` (whose identity name is `name`); None for a plain value.
 pub fn resource_source(value: &str, full_name: &str, name: &str) -> Option<String> {
     let rest = value.strip_prefix("ms-resource:")?;
+    // A bare key is in the package's `resources`; a path (`Start/PkgDisplayName`) names its
+    // own resource map.
     let uri = if rest.starts_with("//") {
         format!("ms-resource:{rest}")
     } else if let Some(path) = rest.strip_prefix('/') {
         format!("ms-resource://{name}/{path}")
+    } else if rest.contains('/') {
+        format!("ms-resource://{name}/{rest}")
     } else {
         format!("ms-resource://{name}/resources/{rest}")
     };
@@ -157,20 +161,21 @@ mod native {
         )
     }
 
-    fn version_info(path: &str) -> Option<Vec<u8>> {
+    /// The version info block, in `u32`s so the `u16` strings in it are aligned.
+    fn version_info(path: &str) -> Option<Vec<u32>> {
         let name = wide(path);
         // SAFETY: `name` ends in NUL; the buffer holds the size the first call gave.
         let size = unsafe { GetFileVersionInfoSizeW(name.as_ptr(), std::ptr::null_mut()) };
         if size == 0 {
             return None;
         }
-        let mut info = vec![0u8; size as usize];
+        let mut info = vec![0u32; (size as usize).div_ceil(4)];
         let ok = unsafe { GetFileVersionInfoW(name.as_ptr(), 0, size, info.as_mut_ptr().cast()) };
         (ok != 0).then_some(info)
     }
 
     /// `key` in the version info's first language, else US English.
-    fn version_string(info: &[u8], key: &str) -> Option<String> {
+    fn version_string(info: &[u32], key: &str) -> Option<String> {
         let query = |sub: &str| -> Option<(*const c_void, u32)> {
             let sub = wide(sub);
             let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
@@ -308,9 +313,15 @@ mod native {
         // Icons without alpha take it from their mask: black in the mask is opaque.
         let (pixels, _) = bgra.as_chunks_mut::<4>();
         if pixels.iter().all(|p| p[3] == 0) {
-            let (_, _, mask) = mask?;
-            for (p, m) in pixels.iter_mut().zip(mask.as_chunks::<4>().0) {
-                p[3] = if m[0] == 0 { 255 } else { 0 };
+            // Opaque where the mask can't be read.
+            let mask = mask.map_or(Vec::new(), |(_, _, m)| m);
+            let (mask, _) = mask.as_chunks::<4>();
+            for (i, p) in pixels.iter_mut().enumerate() {
+                p[3] = if mask.get(i).is_some_and(|m| m[0] != 0) {
+                    0
+                } else {
+                    255
+                };
             }
         }
         for p in pixels {
@@ -413,6 +424,10 @@ mod tests {
         assert_eq!(
             resource_source("ms-resource:/Strings/Title", full, "MSTeams").unwrap(),
             format!("@{{{full}?ms-resource://MSTeams/Strings/Title}}")
+        );
+        assert_eq!(
+            resource_source("ms-resource:Start/PkgDisplayName", full, "MSTeams").unwrap(),
+            format!("@{{{full}?ms-resource://MSTeams/Start/PkgDisplayName}}")
         );
         assert_eq!(resource_source("WhatsApp", full, "MSTeams"), None);
     }

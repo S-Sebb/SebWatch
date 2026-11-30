@@ -7,12 +7,14 @@
 //! 3. else its parent's group, so a browser's renderers join the browser and a build started
 //!    in an app's terminal counts under that app;
 //! 4. else, where the parent is a shell (Explorer, the service host, the session starters), has
-//!    exited or is the kernel, its own image: `exe:<lowercased image path>`, which merges every
-//!    such process of one program into one app (two Chrome windows, Chrome's re-parented
-//!    children).
+//!    exited or is the kernel, or where the parent is a command shell (cmd, PowerShell, a
+//!    console host) and the process is a windowed program (Chrome or Notepad started from
+//!    cmd, unlike a compiler), its own image: `exe:<lowercased image path>`, or the process's
+//!    name where its path can't be read. That merges every such process of one program into
+//!    one app (two Chrome windows, Chrome's re-parented children).
 //!
-//! The kernel's own processes (the idle process, System and those System starts without an
-//! image: Registry, Memory Compression, Secure System) belong to no app.
+//! The kernel's own entries (the idle process, System, Registry, Memory Compression, Secure
+//! System) belong to no app.
 
 use std::collections::HashMap;
 
@@ -28,6 +30,8 @@ pub struct Extra {
     pub package: Option<String>,
     /// Its image's full path.
     pub path: Option<String>,
+    /// Its image is a windowed program rather than a console one.
+    pub windowed: bool,
 }
 
 /// Programs that start other programs for the user rather than as part of themselves: what
@@ -42,8 +46,23 @@ const SHELLS: [&str; 7] = [
     "smss.exe",
 ];
 
+/// Command shells: a windowed program they start is an app of its own, a console program (a
+/// compiler, a script) part of the shell's.
+const COMMAND_SHELLS: [&str; 7] = [
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "windowsterminal.exe",
+    "bash.exe",
+];
+
 /// System's PID.
 const SYSTEM: u32 = 4;
+
+/// What System starts that isn't a program.
+const KERNEL: [&str; 3] = ["Registry", "Memory Compression", "Secure System"];
 
 /// The group of every process in `table` but the kernel's, by PID.
 pub fn group(table: &[NtProcess], extra: &HashMap<u32, Extra>) -> HashMap<u32, GroupKey> {
@@ -79,11 +98,18 @@ fn resolve(
     } else if let Some(family) = &x.package {
         Some(GroupKey::from(format!("pkg:{family}")))
     } else {
+        // A windowed program a command shell started, but not the shell's own console window.
+        let own_app = x.windowed && !COMMAND_SHELLS.contains(&lower(&p.name).as_str());
         // A parent created after the child is another process under a reused PID.
         let parent = by_pid
             .get(&p.parent)
             .filter(|parent| parent.pid != p.pid && parent.create_time <= p.create_time)
-            .filter(|parent| !kernel(parent) && !SHELLS.contains(&lower(&parent.name).as_str()));
+            .filter(|parent| {
+                let name = lower(&parent.name);
+                !kernel(parent)
+                    && !SHELLS.contains(&name.as_str())
+                    && !(own_app && COMMAND_SHELLS.contains(&name.as_str()))
+            });
         parent
             .and_then(|parent| resolve(parent, by_pid, extra, groups))
             .or_else(|| {
@@ -95,10 +121,27 @@ fn resolve(
     group
 }
 
-/// The idle process, System, and what System starts that isn't a program (Registry, Memory
-/// Compression, Secure System; `smss.exe` is one).
+/// The idle process, System, and what System starts that isn't a program. Not WSL's and
+/// Hyper-V's `vmmem`, which System starts too but stand for a virtual machine's memory.
 fn kernel(p: &NtProcess) -> bool {
-    p.pid == 0 || p.pid == SYSTEM || (p.parent == SYSTEM && !lower(&p.name).ends_with(".exe"))
+    p.pid == 0 || p.pid == SYSTEM || (p.parent == SYSTEM && KERNEL.contains(&p.name.as_str()))
+}
+
+/// Whether a program file is windowed (the GUI subsystem), from its PE header's first bytes;
+/// None for what isn't a PE image.
+pub fn windowed(head: &[u8]) -> Option<bool> {
+    let u16_at = |o: usize| Some(u16::from_le_bytes(head.get(o..o + 2)?.try_into().ok()?));
+    if head.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if head.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    // The optional header follows the 20-byte file header; its subsystem is at 68 in both
+    // PE32 and PE32+.
+    const GUI: u16 = 2;
+    Some(u16_at(pe + 24 + 68)? == GUI)
 }
 
 fn lower(s: &str) -> String {
@@ -226,6 +269,27 @@ mod tests {
         }
     }
 
+    fn windowed(p: &str) -> Extra {
+        Extra {
+            windowed: true,
+            ..path(p)
+        }
+    }
+
+    #[test]
+    fn tells_windowed_programs_from_console_ones() {
+        let mut image = vec![0u8; 0x200];
+        image[..2].copy_from_slice(b"MZ");
+        image[0x3c] = 0x80;
+        image[0x80..0x84].copy_from_slice(b"PE\0\0");
+        image[0x80 + 24 + 68] = 2;
+        assert_eq!(super::windowed(&image), Some(true));
+        image[0x80 + 24 + 68] = 3;
+        assert_eq!(super::windowed(&image), Some(false));
+        assert_eq!(super::windowed(b"#!/bin/sh"), None);
+        assert_eq!(super::windowed(&image[..0x90]), None);
+    }
+
     #[test]
     fn groups_services_packages_and_process_trees() {
         let table = [
@@ -255,6 +319,15 @@ mod tests {
             // Teams, a Store app, and its WebView2.
             process(3000, 810, "ms-teams.exe", 30),
             process(3001, 3000, "msedgewebview2.exe", 31),
+            // WSL's memory, which System starts.
+            process(5000, 4, "vmmemWSL", 40),
+            // Chrome and a build from cmd: Chrome is its own app, the build cmd's.
+            process(6000, 900, "cmd.exe", 50),
+            process(6001, 6000, "chrome.exe", 51),
+            process(6002, 6000, "cargo.exe", 52),
+            process(6004, 6000, "conhost.exe", 54),
+            // Chrome from VS Code's terminal.
+            process(6003, 1002, "chrome.exe", 53),
         ];
         let mut extra = HashMap::new();
         extra.insert(
@@ -286,9 +359,11 @@ mod tests {
             1001,
             path(r"C:\Users\Seb\AppData\Local\Programs\Code\Code.exe"),
         );
-        extra.insert(2000, path(r"C:\Program Files\Google\Chrome\chrome.exe"));
-        extra.insert(2002, path(r"C:\Program Files\Google\Chrome\chrome.exe"));
-        extra.insert(4444, path(r"C:\Program Files\Google\Chrome\chrome.exe"));
+        for pid in [2000, 2001, 2002, 4444, 6001, 6003] {
+            extra.insert(pid, windowed(r"C:\Program Files\Google\Chrome\chrome.exe"));
+        }
+        extra.insert(6000, path(r"C:\Windows\System32\cmd.exe"));
+        extra.insert(6004, windowed(r"C:\Windows\System32\conhost.exe"));
         extra.insert(
             3000,
             Extra {
@@ -313,10 +388,15 @@ mod tests {
             assert_eq!(of(pid), Some(code), "{pid}");
         }
         let chrome = r"exe:c:\program files\google\chrome\chrome.exe";
-        for pid in [2000, 2001, 2002, 4444] {
+        for pid in [2000, 2001, 2002, 4444, 6001, 6003] {
             assert_eq!(of(pid), Some(chrome), "{pid}");
         }
         assert_eq!(of(2003), Some("exe:notepad.exe"));
+        assert_eq!(of(5000), Some("exe:vmmemwsl"));
+        let cmd = r"exe:c:\windows\system32\cmd.exe";
+        for pid in [6000, 6002, 6004] {
+            assert_eq!(of(pid), Some(cmd), "{pid}");
+        }
         assert_eq!(of(3000), Some("pkg:MSTeams_8wekyb3d8bbwe"));
         assert_eq!(of(3001), Some("pkg:MSTeams_8wekyb3d8bbwe"));
     }
