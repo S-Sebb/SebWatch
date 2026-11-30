@@ -13,9 +13,12 @@ Every release ships with patch notes.
    the `Release packages` workflow (`.github/workflows/release.yml`): it builds
    `sebwatch-X.Y.Z-1.x86_64.rpm` on Fedora and `SebWatch-X.Y.Z-x86_64.AppImage` on the oldest
    supported Ubuntu, tests both in clean Fedora and Ubuntu containers (`scripts/test-packages`)
-   and attaches them to the draft. Without a release for the tag it makes a draft with empty
-   notes; it never publishes.
-5. Once both packages are attached, publish it: `gh release edit vX.Y.Z --draft=false`.
+   and attaches them to the draft with `SHA256SUMS`, their SHA-256 checksums. Without a release
+   for the tag it makes a draft with empty notes; it never publishes.
+5. Once both packages and `SHA256SUMS` are attached, publish it:
+   `gh release edit vX.Y.Z --draft=false`. Running copies find it within a day: the menu's
+   Version section reads GitHub's latest release, shows its body as the patch notes and
+   installs its package by these names (see "Updates" below).
 
 ## Packages
 
@@ -35,7 +38,17 @@ Every release ships with patch notes.
   packages`, Run workflow): the packages stay as that run's artifacts. A PR that changes the
   packaging runs it too.
 
+## Updates
+
+The menu's Version section (#97) asks `repos/S-Sebb/SebWatch/releases/latest`, so only a
+published release reaches users, and a draft or a deleted one never does. Update downloads
+`SebWatch-X.Y.Z-x86_64.AppImage` or `sebwatch-X.Y.Z-1.x86_64.rpm` from that release and refuses
+it unless its SHA-256 matches the line for it in `SHA256SUMS`, so keep those names and the
+checksums file. Copies installed with `scripts/install` only point to the release page.
+
 ## Patch-note format
+
+The release body is what the Version section's Patch notes show, headings and lists included.
 
 - Three sections: **New**, **Improved**, **Fixes**.
 - For users only: leave out system changes (build, CI, refactors, internal docs).

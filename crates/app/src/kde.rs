@@ -54,6 +54,13 @@ pub fn first_instance() -> bool {
     })
 }
 
+/// Gives up being the running SebWatch, so the one an update starts doesn't find this one.
+pub fn release() {
+    if let Some(connection) = OWNER.get() {
+        let _ = connection.release_name(NAME);
+    }
+}
+
 /// Raises the running SebWatch's window with a KWin script: Wayland lets no app raise another's
 /// window, and KWin's script API activates it past focus-stealing prevention.
 fn raise(connection: &Connection) -> zbus::Result<()> {

@@ -71,3 +71,12 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   the whole row: its user (only when not you), "started <time>" and its command line with the
   home folder as `~`, cut off at the window edge; not a tooltip, so same-name processes tell
   apart at a glance (mockup approved, #71). Seb, 2026-11-30.
+- **Self-update (mockup approved, #97):** the menu's Version section sits under Theme, as in the
+  mockup; patch notes open in an in-app dialog with tabs for the new and the running version.
+  SebWatch checks at every start and once a day, with a menu switch (on by default) to turn
+  that off, and marks the menu button with a dot when an update is out. An rpm install updates
+  with `pkexec dnf install` (no Copr repo) and restarts on its own, like the AppImage. Every
+  release ships SHA-256 checksums, and Update refuses a package that doesn't match. Seb,
+  2026-11-26 and 2026-11-30.
+  Unlike the mockup, the status words ("0.3.0 is out", "Update failed") are in the text colour:
+  the accent and red were too faint for text; the accent stays on the dots (review of #106).

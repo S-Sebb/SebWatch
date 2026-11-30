@@ -1,6 +1,6 @@
-//! The chosen theme, table order and window size, kept in `$XDG_CONFIG_HOME/sebwatch/settings`
-//! as `theme=<name>`, `sort=<column>[ ascending]` and `size=<width>x<height>` lines (logical
-//! pixels).
+//! The chosen theme, table order, window size and update check, kept in
+//! `$XDG_CONFIG_HOME/sebwatch/settings` as `theme=<name>`, `sort=<column>[ ascending]`,
+//! `size=<width>x<height>` (logical pixels) and `update-check=off` lines.
 
 use std::path::PathBuf;
 
@@ -145,6 +145,20 @@ pub fn save_sort(sort: Sort) {
     save("sort", &format_sort(sort));
 }
 
+/// On unless turned off.
+fn parse_update_check(text: &str) -> bool {
+    get(text, "update-check") != "off"
+}
+
+/// Whether SebWatch checks for updates on its own.
+pub fn update_check() -> bool {
+    parse_update_check(&read())
+}
+
+pub fn save_update_check(on: bool) {
+    save("update-check", if on { "on" } else { "off" });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +200,21 @@ mod tests {
         assert_eq!(text.lines().count(), 3);
         assert_eq!(parse_size(""), None);
         assert_eq!(parse_size("size=wide\n"), None);
+    }
+
+    #[test]
+    fn update_check_defaults_to_on() {
+        assert!(parse_update_check(""));
+        assert!(parse_update_check("theme=dark\n"));
+        assert!(!parse_update_check(&set(
+            "theme=dark\n",
+            "update-check",
+            "off"
+        )));
+        assert!(parse_update_check(&set(
+            "update-check=off\n",
+            "update-check",
+            "on"
+        )));
     }
 }

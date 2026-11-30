@@ -1,7 +1,8 @@
 //! The window drawn offscreen by Slint's software renderer, in each theme, with the Android
 //! emulator's bar segment hovered and its row expanded, then with the NVIDIA GPU asleep, then
 //! sorted by swap both ways, then searched for "k" from the keyboard, then with memory pressure
-//! high and the swap popup open, plus Breeze Light with the menu open, and one of this PC's live
+//! high and the swap popup open, the menu's Version section in each state and the patch notes,
+//! plus Breeze Light with the menu open, and one of this PC's live
 //! reading. Also `bench_refresh`, the window side of `scripts/bench processes`.
 //! Nothing shows on the screen. Run with `scripts/screenshots <dir>`.
 
@@ -18,7 +19,7 @@ use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel};
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 
-use crate::{MainWindow, Theme, ThemeChoice, WindowFrame};
+use crate::{MainWindow, Theme, ThemeChoice, UpdateState, Updates, WindowFrame};
 
 struct Offscreen {
     window: Rc<MinimalSoftwareWindow>,
@@ -428,6 +429,114 @@ fn screenshots() {
             shot.pointer(1000.0 - 110.0, 15.0, true);
             shot.save(&shot.render(), &dir.join("app-light-menu.png"));
         }
+
+        // #97: the menu's Version section in each state, then the patch notes.
+        let updates = ui.global::<Updates>();
+        updates.set_running("0.2.1".into());
+        // The menu button's middle, wherever the title bar puts it in this theme.
+        let button = ElementHandle::find_by_accessible_label(&ui, "Menu")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .expect("the menu button");
+        let (at, size) = (button.absolute_position(), button.size());
+        let menu = (at.x + size.width / 2.0, at.y + size.height / 2.0);
+        // The first click after the shots above doesn't reach the button: open and close it once.
+        shot.pointer(menu.0, menu.1, true);
+        shot.tap(Key::Escape);
+        for (file, state, latest, status, detail, progress, source) in [
+            (
+                "uptodate",
+                UpdateState::Current,
+                "",
+                "Up to date",
+                "",
+                -1.0,
+                false,
+            ),
+            (
+                "available",
+                UpdateState::Available,
+                "0.3.0",
+                "0.3.0 is out",
+                "",
+                -1.0,
+                false,
+            ),
+            (
+                "updating",
+                UpdateState::Updating,
+                "0.3.0",
+                "42%",
+                "",
+                0.42,
+                false,
+            ),
+            (
+                "password",
+                UpdateState::Updating,
+                "0.3.0",
+                "",
+                "Waiting for your password…",
+                -1.0,
+                false,
+            ),
+            (
+                "failed",
+                UpdateState::Failed,
+                "0.3.0",
+                "Update failed",
+                "The download didn't match its checksum, so nothing was changed.",
+                -1.0,
+                false,
+            ),
+            (
+                "source",
+                UpdateState::Available,
+                "0.3.0",
+                "0.3.0 is out",
+                "",
+                -1.0,
+                true,
+            ),
+        ] {
+            updates.set_state(state);
+            updates.set_latest(latest.into());
+            updates.set_status(status.into());
+            updates.set_detail(detail.into());
+            updates.set_progress(progress);
+            updates.set_from_source(source);
+            shot.pointer(menu.0, menu.1, true);
+            shot.save(
+                &shot.render(),
+                &dir.join(format!("version-{file}-{name}.png")),
+            );
+            shot.tap(Key::Escape);
+        }
+        updates.set_state(UpdateState::Available);
+        updates.set_from_source(false);
+        updates.set_new_notes(crate::version::lines(
+            "## New\n\n- **SebWatch keeps itself up to date.** The menu shows the running version, \
+             checks for a new one at launch and once a day, and installs it with one click.\n\
+             - Patch notes for the new and the running version, right in the menu.\n\n\
+             ## Improved\n\n- The title bar matches the theme.\n\n\
+             ## Fixes\n\n- The RAM bar no longer flickers when an app starts.\n",
+        ));
+        updates.set_running_notes(crate::version::lines(
+            "## Fixes\n\n- Swap is counted once.\n",
+        ));
+        updates.set_notes_open(true);
+        shot.save(
+            &shot.render(),
+            &dir.join(format!("version-notes-{name}.png")),
+        );
+        shot.tap(Key::RightArrow);
+        shot.save(
+            &shot.render(),
+            &dir.join(format!("version-notes-running-{name}.png")),
+        );
+        shot.tap(Key::Escape);
+        assert!(!updates.get_notes_open());
+        updates.set_latest("".into());
+        updates.set_state(UpdateState::Idle);
         ui.hide().unwrap();
     }
 
