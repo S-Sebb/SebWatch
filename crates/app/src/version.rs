@@ -101,14 +101,6 @@ fn running() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// An item's bold lead and the rest: SebChat's font has no regular face to set the lead off
-/// from, so the dialog shows it on its own line there.
-fn lead(text: &str) -> (&str, &str) {
-    text.strip_prefix("**")
-        .and_then(|t| t.split_once("**"))
-        .map_or(("", text), |(lead, rest)| (lead.trim(), rest.trim()))
-}
-
 /// The patch notes, block by block, for the dialog.
 pub fn lines(markdown: &str) -> ModelRc<NoteLine> {
     let styled = |text: &str| {
@@ -119,20 +111,18 @@ pub fn lines(markdown: &str) -> ModelRc<NoteLine> {
         .map(|note| match note {
             update::Note::Heading(text) => NoteLine {
                 heading: true,
-                lead: text.into(),
-                ..Default::default()
+                item: false,
+                text: styled(&format!("**{text}**")),
             },
             update::Note::Item(text) => NoteLine {
+                heading: false,
                 item: true,
-                lead: lead(&text).0.into(),
-                rest: styled(lead(&text).1),
                 text: styled(&text),
-                ..Default::default()
             },
             update::Note::Paragraph(text) => NoteLine {
+                heading: false,
+                item: false,
                 text: styled(&text),
-                rest: styled(&text),
-                ..Default::default()
             },
         })
         .collect();
@@ -427,14 +417,5 @@ mod tests {
         assert_eq!(work.check_done(), Some(true));
         assert!(work.start_check(false));
         assert_eq!(work.check_done(), Some(false));
-    }
-
-    #[test]
-    fn lead_splits_off_the_bold_sentence() {
-        assert_eq!(
-            lead("**See your RAM.** The parts add up."),
-            ("See your RAM.", "The parts add up.")
-        );
-        assert_eq!(lead("Remembers its size."), ("", "Remembers its size."));
     }
 }

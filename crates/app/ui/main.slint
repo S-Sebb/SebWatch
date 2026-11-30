@@ -513,7 +513,7 @@ component SwapExplain {
                     Text {
                         text: "i";
                         font-size: 11px;
-                        font-weight: 700;
+                        font-weight: Theme.picnic ? Theme.weight : 700;
                         color: Theme.picnic ? Theme.fg : button.has-hover ? Theme.accent : Theme.muted;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -560,7 +560,7 @@ component SwapExplain {
                                     text: "!";
                                     color: #ffffff;
                                     font-size: 9px;
-                                    font-weight: 700;
+                                    font-weight: Theme.picnic ? Theme.weight : 700;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                 }
@@ -938,14 +938,10 @@ component TileStrip inherits FocusScope {
 // The Version section's state (#97); its words come from the app.
 export enum UpdateState { idle, checking, current, available, updating, failed, check-failed }
 
-// A block of patch notes: a section's heading (in `lead`), an item, or a paragraph. `text` is
-// the whole block; `lead` an item's bold first sentence and `rest` what follows it, for SebChat,
-// whose font has no regular face to set bold text off from.
+// A block of patch notes: a section's heading, an item, or a paragraph.
 export struct NoteLine {
     heading: bool,
     item: bool,
-    lead: string,
-    rest: styled-text,
     text: styled-text,
 }
 
@@ -1629,25 +1625,7 @@ component NoteList inherits VerticalLayout {
             text: "•";
             vertical-alignment: top;
         }
-        if line.heading: Label {
-            text: line.lead;
-            font-weight: Theme.picnic ? 800 : 700;
-        }
-        // SebChat: the lead in ExtraBold on its own line, the rest below.
-        if !line.heading && Theme.picnic && line.lead != "": VerticalLayout {
-            Label {
-                width: root.text-width(line.item);
-                text: line.lead;
-                font-weight: 800;
-                wrap: word-wrap;
-            }
-            StyledText {
-                width: root.text-width(line.item);
-                text: line.rest;
-                default-color: Theme.fg;
-            }
-        }
-        if !line.heading && !(Theme.picnic && line.lead != ""): StyledText {
+        StyledText {
             width: root.text-width(line.item);
             text: line.text;
             default-color: Theme.fg;
@@ -3204,7 +3182,7 @@ export component MainWindow inherits Window {
                                         text: "!";
                                         color: #ffffff;
                                         font-size: 11px;
-                                        font-weight: 700;
+                                        font-weight: Theme.picnic ? Theme.weight : 700;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
