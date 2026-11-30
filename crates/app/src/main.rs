@@ -2,6 +2,7 @@ mod art;
 mod clock;
 mod desktop;
 mod ending;
+mod frame;
 mod history;
 mod icons;
 mod kde;
@@ -403,19 +404,26 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let window = MainWindow::new()?;
+    frame::decorate(&window);
+    // The theme first: SebChat's shadow adds to the window's size.
+    let theme = window.global::<Theme>();
+    theme.set_choice(settings::theme());
+    // The size as seen, without the shadow, as 0.2.1 saved it: saved on closing, unless
+    // maximised or full screen.
     if let Some((width, height)) = settings::size() {
+        let drop = window.global::<WindowFrame>().get_drop();
         window
             .window()
-            .set_size(slint::LogicalSize::new(width, height));
+            .set_size(slint::LogicalSize::new(width + drop, height + drop));
     }
-    // The size is saved on closing, unless maximised or full screen.
     let weak = window.as_weak();
     window.window().on_close_requested(move || {
-        if let Some(window) = weak.upgrade() {
-            let window = window.window();
+        if let Some(component) = weak.upgrade() {
+            let window = component.window();
             if !window.is_maximized() && !window.is_fullscreen() {
                 let size = window.size().to_logical(window.scale_factor());
-                settings::save_size((size.width, size.height));
+                let drop = component.global::<WindowFrame>().get_drop();
+                settings::save_size((size.width - drop, size.height - drop));
             }
         }
         slint::CloseRequestResponse::HideWindow
@@ -423,8 +431,6 @@ fn main() -> Result<(), slint::PlatformError> {
     window.set_version(env!("CARGO_PKG_VERSION").into());
     // Wayland compositors pick the taskbar icon from the desktop entry whose name matches the app id.
     slint::set_xdg_app_id("sebwatch")?;
-    let theme = window.global::<Theme>();
-    theme.set_choice(settings::theme());
     theme.set_desktop_dark(desktop::dark());
     let weak = window.as_weak();
     desktop::watch(move |dark| {

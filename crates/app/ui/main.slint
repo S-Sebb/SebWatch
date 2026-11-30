@@ -1,5 +1,8 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, ThemeChoice, Art, SegmentKind, SegmentFill, Swatch, Dashed, Card, Chevron } from "theme.slint";
+import { WindowFrame, TitleBar, WindowBody, WindowEdges } from "frame.slint";
+// For frame.rs, which does what the system's frame would.
+export { WindowFrame, ResizeEdge } from "frame.slint";
 
 export { Theme, ThemeChoice, Art, SegmentKind }
 
@@ -695,12 +698,6 @@ component BarView {
                 horizontal-alignment: right;
                 vertical-alignment: bottom;
             }
-            // After the total: the menu button in the bars card's top-right corner. As high as the
-            // title, so a taller button hangs over the header instead of deepening it.
-            HorizontalLayout {
-                height: title.preferred-height;
-                @children
-            }
         }
         segments := SegmentBar {
             title: root.bar.title + ", " + root.bar.total;
@@ -943,13 +940,14 @@ component MenuButton {
         { choice: ThemeChoice.dark, name: "Dark", note: "" },
         { choice: ThemeChoice.sebchat, name: "SebChat", note: "" },
     ];
+    in property <bool> enabled: true;
     callback chosen(ThemeChoice);
     // The item the keyboard is on.
     property <int> current;
     // Focus frames only after a key, as in KDE apps.
     property <bool> keyboard;
-    width: 30px;
-    height: 30px;
+    width: 100%;
+    height: 100%;
     accessible-role: button;
     accessible-label: "Menu";
     accessible-description: "Theme";
@@ -958,6 +956,9 @@ component MenuButton {
     }
 
     function open(keyboard: bool) {
+        if !root.enabled {
+            return;
+        }
         root.keyboard = keyboard;
         root.current = Theme.choice == ThemeChoice.system ? 0 : Theme.choice == ThemeChoice.light ? 1 : Theme.choice == ThemeChoice.dark ? 2 : 3;
         menu.show();
@@ -1011,7 +1012,8 @@ component MenuButton {
 
     menu := PopupWindow {
         x: root.width - 230px;
-        y: root.height + 2px;
+        // Below the button's frame and shadow in SebChat (3 px each).
+        y: root.height + (Theme.picnic ? 8px : 2px);
         width: 230px;
         Rectangle {
             background: Theme.popup;
@@ -2529,30 +2531,25 @@ export component MainWindow inherits Window {
 
     title: "SebWatch " + root.version;
     icon: @image-url("../../../art/icons/hicolor/256x256/apps/sebwatch.png");
-    preferred-width: 1000px;
-    preferred-height: 850px;
-    min-width: 760px;
+    // Drawn without the system's frame (#98): the title bar, outline and SebChat's shadow are the
+    // window's own, and the window's size includes the shadow's room. See-through, for the shadow.
+    no-frame: true;
+    background: transparent;
+    maximized <=> WindowFrame.maximized;
+    preferred-width: 1000px + WindowFrame.drop;
+    preferred-height: 850px + WindowFrame.drop;
+    min-width: 760px + WindowFrame.drop;
     // A window wide enough for the tiles two by two beside one-line legends.
-    property <bool> wide: self.width >= 1400px;
+    property <bool> wide: body.visible-width >= 1400px;
     // Every card's outer margin is 16 px; the gap between cards is the tiles' gap.
     property <length> gap: Theme.picnic ? 14px : 8px;
     property <length> tiles-width: self.wide ? 2 * 180px + self.gap : 180px;
     property <length> bars-inset: Theme.picnic ? 14px : 12px;
-    min-height: 480px;
-    background: Theme.bg;
+    min-height: 480px + WindowFrame.drop;
     default-font-family: Theme.font;
     default-font-size: Theme.font-size;
     default-font-weight: Theme.weight;
     forward-focus: keys;
-
-    if Theme.picnic: Image {
-        width: 100%;
-        height: 100%;
-        source: Art.cloth;
-        horizontal-tiling: repeat;
-        vertical-tiling: repeat;
-        image-rendering: pixelated;
-    }
 
     // Ctrl+F finds an app from anywhere in the window; Escape clears the search.
     keys := FocusScope {
@@ -2573,8 +2570,29 @@ export component MainWindow inherits Window {
             }
             reject
         }
-        // A window too short for the bars and about 8 table rows scrolls as one page.
+        // The window's frame, inside the scope so the menu button is the first Tab stop and
+        // Ctrl+F works from it.
+        body := WindowBody {
+            width: 100%;
+            height: 100%;
+            title-bar := TitleBar {
+                version: root.version;
+                // Not over the End or Kill question.
+                MenuButton {
+                    enabled: root.asking == 0;
+                    chosen(choice) => {
+                        root.theme-chosen(choice);
+                    }
+                }
+            }
+        }
+        // The rest of the window lies below the title bar, in the body's room. A window too short
+        // for the bars and about 8 table rows scrolls as one page.
         page := ScrollView {
+            x: body.inner-x;
+            y: body.inner-y + title-bar.height;
+            width: body.inner-width;
+            height: body.inner-height - title-bar.height;
             content-width: self.visible-width;
             content-height: max(self.visible-height, content.min-height);
             content := VerticalLayout {
@@ -2652,17 +2670,6 @@ export component MainWindow inherits Window {
                                 bar: root.memory;
                                 picked(key) => {
                                     root.pick-section(key);
-                                }
-                                // Hangs 6 px into the card's inset.
-                                Rectangle {
-                                    width: 30px;
-                                    MenuButton {
-                                        x: 6px;
-                                        y: (parent.height - self.height) / 2;
-                                        chosen(choice) => {
-                                            root.theme-chosen(choice);
-                                        }
-                                    }
                                 }
                             }
                             Rectangle {
@@ -2759,15 +2766,19 @@ export component MainWindow inherits Window {
     // Over everything, so neither the cards nor the rows cover them.
     if tiles.tip.shown: FocusTip {
         tip: tiles.tip;
-        room: root.width;
+        room: body.inner-x + body.inner-width;
     }
     if table.tip.shown: FocusTip {
         tip: table.tip;
-        room: root.width;
+        room: body.inner-x + body.inner-width;
     }
 
     // Kill, or End on a desktop part, asks first. Cancel has the focus; Escape cancels.
     if root.asking != 0: Rectangle {
+        x: body.inner-x;
+        y: body.inner-y + title-bar.height;
+        width: body.inner-width;
+        height: body.inner-height - title-bar.height;
         background: Theme.picnic ? #5B331C55 : Theme.dark ? #00000077 : #00000044;
         TouchArea { }
         FocusScope {
@@ -2832,5 +2843,11 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+
+    // Last, so nothing covers them.
+    WindowEdges {
+        width: 100%;
+        height: 100%;
     }
 }

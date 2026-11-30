@@ -1,0 +1,362 @@
+// The window's own frame (#98): a title bar in the theme's look, SebChat's hard drop shadow in
+// its theme and resizing from the edges. frame.rs does what the system's frame would (move,
+// resize, minimise, maximise, the window menu).
+
+import { Theme, Art, Card } from "theme.slint";
+
+// The edge or corner pressed.
+export enum ResizeEdge { n, s, e, w, ne, nw, se, sw }
+
+export global WindowFrame {
+    // The window's own `maximized` (MainWindow binds it), which Slint keeps from the system's:
+    // maximised by any means, the window loses its shadow, outline and edges.
+    in-out property <bool> maximized;
+    // Room right of and below the window for SebChat's shadow; Breeze has none. Part of the
+    // window's size, so main.rs saves and restores the size without it.
+    out property <length> drop: !self.maximized && Theme.picnic ? 9px : 0;
+    callback drag();
+    callback resize(ResizeEdge);
+    callback minimize();
+    callback maximize();
+    callback close();
+    // The compositor's window menu, at a point in the window.
+    callback window-menu(length, length);
+}
+
+enum WindowAction { minimize, maximize, close }
+
+// KWin Breeze's round buttons, or SebChat's notched pixel buttons. Not in the Tab order, as a
+// system frame's buttons aren't; screen readers can press them.
+component WindowButton {
+    in property <WindowAction> action;
+    property <bool> danger: self.action == WindowAction.close;
+    property <bool> hovered: touch.has-hover;
+    property <bool> ink-white: self.danger && (self.hovered || touch.pressed);
+    width: Theme.picnic ? 34px : 24px;
+    height: Theme.picnic ? 28px : 24px;
+    accessible-role: button;
+    accessible-label: self.action == WindowAction.minimize ? "Minimise" : self.action == WindowAction.close ? "Close" : WindowFrame.maximized ? "Restore" : "Maximise";
+    accessible-action-default => {
+        root.act();
+    }
+
+    function act() {
+        if root.action == WindowAction.minimize {
+            WindowFrame.minimize();
+        } else if root.action == WindowAction.maximize {
+            WindowFrame.maximize();
+        } else {
+            WindowFrame.close();
+        }
+    }
+
+    if !Theme.picnic: Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: root.danger ? (touch.pressed ? Theme.negative.darker(20%) : root.hovered ? Theme.negative : transparent) : touch.pressed ? Theme.fg.with-alpha(0.3) : root.hovered ? Theme.fg.with-alpha(0.15) : transparent;
+        Path {
+            width: 18px;
+            height: 18px;
+            viewbox-width: 18;
+            viewbox-height: 18;
+            commands: root.action == WindowAction.minimize ? "M 4.5 7.5 L 9 12 L 13.5 7.5" : root.action == WindowAction.close ? "M 5 5 L 13 13 M 13 5 L 5 13" : WindowFrame.maximized ? "M 9 4.5 L 13.5 9 L 9 13.5 L 4.5 9 Z" : "M 4.5 11 L 9 6.5 L 13.5 11";
+            stroke: root.ink-white ? #ffffff : Theme.fg;
+            stroke-width: 1.3px;
+        }
+    }
+    if Theme.picnic: Card {
+        width: 100%;
+        height: 100%;
+        inset: 0;
+        fill: root.hovered || touch.pressed ? (root.danger ? Theme.negative : Theme.selection) : Theme.view;
+        high: touch.pressed ? #ECD0AE : #ffffff;
+        low: touch.pressed ? #ffffff : #ECD0AE;
+    }
+    // SebChat's 7 by 7 pixel art at 2 px a pixel.
+    if Theme.picnic: Path {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        viewbox-width: 7;
+        viewbox-height: 7;
+        commands: root.action == WindowAction.minimize ? "M 0 5 h 7 v 2 h -7 z" : root.action == WindowAction.close ? "M 0 0 h 2 v 1 h -2 z M 5 0 h 2 v 1 h -2 z M 0 1 h 3 v 1 h -3 z M 4 1 h 3 v 1 h -3 z M 1 2 h 5 v 1 h -5 z M 2 3 h 3 v 1 h -3 z M 1 4 h 5 v 1 h -5 z M 0 5 h 3 v 1 h -3 z M 4 5 h 3 v 1 h -3 z M 0 6 h 2 v 1 h -2 z M 5 6 h 2 v 1 h -2 z" : WindowFrame.maximized ? "M 2 0 h 5 v 1 h -5 z M 2 1 h 1 v 1 h -1 z M 6 1 h 1 v 1 h -1 z M 0 2 h 5 v 2 h -5 z M 6 2 h 1 v 2 h -1 z M 0 4 h 1 v 2 h -1 z M 4 4 h 3 v 1 h -3 z M 4 5 h 1 v 1 h -1 z M 0 6 h 5 v 1 h -5 z" : "M 0 0 h 7 v 2 h -7 z M 0 2 h 1 v 4 h -1 z M 6 2 h 1 v 4 h -1 z M 0 6 h 7 v 1 h -7 z";
+        fill: root.ink-white ? #ffffff : Theme.outline;
+    }
+    touch := TouchArea {
+        clicked => {
+            root.act();
+        }
+    }
+}
+
+// Breeze: 29 px in Breeze's header colour over a 1 px separator, the title centred. SebChat: 44 px
+// of cream like SebChat's own title bar, over its shaded base and a 3 px brown line. The children
+// (the menu button) go left of minimise; in SebChat they sit in a pixel button's frame.
+export component TitleBar inherits Rectangle {
+    in property <string> version;
+    property <length> base: Theme.picnic ? 3px : 1px;
+    height: (Theme.picnic ? 44px : 29px) + self.base;
+    background: Theme.picnic ? Theme.view : Theme.dark ? #292c30 : #dee0e2;
+
+    // Beneath the rest: dragging anywhere else on the bar moves the window. The move starts once
+    // the pointer has moved, as with KWin's own frame: started on the press, the compositor would
+    // take the pointer and a double click would never arrive.
+    TouchArea {
+        property <bool> left;
+        moved => {
+            if self.pressed && self.left && abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y) > 4px {
+                WindowFrame.drag();
+            }
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                self.left = event.button == PointerEventButton.left;
+            }
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                WindowFrame.window-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+        double-clicked => {
+            WindowFrame.maximize();
+        }
+    }
+
+    if !Theme.picnic: Text {
+        width: 100%;
+        height: root.height - root.base;
+        text: "SebWatch " + root.version;
+        color: Theme.fg;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    HorizontalLayout {
+        height: root.height - root.base - (Theme.picnic ? 3px : 0);
+        y: 0;
+        padding-left: 8px;
+        padding-right: Theme.picnic ? 8px : 4px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("../../../art/icons/hicolor/32x32/apps/sebwatch.png");
+                width: Theme.picnic ? 32px : 16px;
+                height: self.width;
+                image-rendering: Theme.picnic ? pixelated : smooth;
+            }
+        }
+        if Theme.picnic: Text {
+            text: "SebWatch";
+            font-family: Theme.title-font;
+            font-size: 28px;
+            font-weight: 400;
+            color: Theme.fg;
+            vertical-alignment: center;
+        }
+        if Theme.picnic: Text {
+            text: root.version;
+            color: Theme.muted;
+            vertical-alignment: center;
+            y: 3px;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: Theme.picnic ? 34px : 28px;
+                height: Theme.picnic ? 28px : 26px;
+                if Theme.picnic: Card {
+                    width: 100%;
+                    height: 100%;
+                    inset: 0;
+                }
+                Rectangle {
+                    x: Theme.picnic ? 3px : 0;
+                    y: self.x;
+                    width: parent.width - 2 * self.x;
+                    height: parent.height - 2 * self.y;
+                    @children
+                }
+            }
+        }
+        Rectangle {
+            width: Theme.picnic ? 0 : 2px;
+        }
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: Theme.picnic ? 6px : 0;
+                WindowButton {
+                    action: WindowAction.minimize;
+                }
+                WindowButton {
+                    action: WindowAction.maximize;
+                }
+                WindowButton {
+                    action: WindowAction.close;
+                }
+            }
+        }
+    }
+
+    if Theme.picnic: Rectangle {
+        y: root.height - 6px;
+        height: 3px;
+        background: Theme.line;
+    }
+    Rectangle {
+        y: root.height - root.base;
+        height: root.base;
+        background: Theme.picnic ? Theme.outline : Theme.line;
+    }
+}
+
+component Edge inherits TouchArea {
+    in property <ResizeEdge> direction;
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+            WindowFrame.resize(self.direction);
+        }
+    }
+}
+
+// The window with an outline: 1 px of Breeze's frame colour, or 3 px of SebChat's brown inside
+// SebChat's hard drop shadow (9 px right and below, as SebChat's window), on the window's colour
+// (SebChat's cloth). The children (the title bar) sit at the top of the inner room; maximised,
+// the inner room is the whole window.
+export component WindowBody {
+    property <bool> framed: !WindowFrame.maximized;
+    property <length> drop: WindowFrame.drop;
+    property <length> line: !self.framed ? 0 : Theme.picnic ? 3px : 1px;
+    // The window as seen: its size without the shadow.
+    out property <length> visible-width: self.width - self.drop;
+    out property <length> inner-x: self.line;
+    out property <length> inner-y: self.line;
+    out property <length> inner-width: self.width - self.drop - 2 * self.line;
+    out property <length> inner-height: self.height - self.drop - 2 * self.line;
+
+    if root.drop > 0: Rectangle {
+        x: root.width - root.drop;
+        y: root.drop;
+        width: root.drop;
+        height: root.height - root.drop;
+        background: #5B331C30;
+    }
+    if root.drop > 0: Rectangle {
+        x: root.drop;
+        y: root.height - root.drop;
+        width: root.width - 2 * root.drop;
+        height: root.drop;
+        background: #5B331C30;
+    }
+    if root.framed: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width - root.drop;
+        height: root.height - root.drop;
+        background: Theme.picnic ? Theme.outline : Theme.line;
+    }
+    Rectangle {
+        x: root.inner-x;
+        y: root.inner-y;
+        width: root.inner-width;
+        height: root.inner-height;
+        background: Theme.bg;
+        if Theme.picnic: Image {
+            width: 100%;
+            height: 100%;
+            source: Art.cloth;
+            horizontal-tiling: repeat;
+            vertical-tiling: repeat;
+            image-rendering: pixelated;
+        }
+        VerticalLayout {
+            alignment: start;
+            @children
+        }
+    }
+}
+
+// Resizing from the edges and corners, over everything else: the left and top edges lie on the
+// window, the right and bottom ones on SebChat's shadow, so they don't cover the scroll bar
+// (Breeze: 4 px of the window). Each corner stays within its two edges' strips: the top ones
+// short of the buttons, the bottom right one off the scroll bar's arrow.
+export component WindowEdges {
+    property <length> drop: WindowFrame.drop;
+    // The right and bottom edges' part inside the window.
+    property <length> inside: self.drop > 0 ? 2px : 4px;
+    property <length> w: self.width - self.drop;
+    property <length> h: self.height - self.drop;
+    property <length> edge: 6px;
+    property <bool> framed: !WindowFrame.maximized;
+
+    if root.framed: Edge {
+        x: 0;
+        y: 0;
+        direction: ResizeEdge.w;
+        width: root.edge;
+        height: root.h;
+        mouse-cursor: ew-resize;
+    }
+    if root.framed: Edge {
+        x: 0;
+        y: 0;
+        direction: ResizeEdge.n;
+        width: root.w;
+        height: root.edge;
+        mouse-cursor: ns-resize;
+    }
+    if root.framed: Edge {
+        y: 0;
+        direction: ResizeEdge.e;
+        x: root.w - root.inside;
+        width: root.drop + root.inside;
+        height: root.h;
+        mouse-cursor: ew-resize;
+    }
+    if root.framed: Edge {
+        x: 0;
+        direction: ResizeEdge.s;
+        y: root.h - root.inside;
+        width: root.w;
+        height: root.drop + root.inside;
+        mouse-cursor: ns-resize;
+    }
+    if root.framed: Edge {
+        x: 0;
+        y: 0;
+        direction: ResizeEdge.nw;
+        width: root.edge;
+        height: root.edge;
+        mouse-cursor: nwse-resize;
+    }
+    if root.framed: Edge {
+        y: 0;
+        direction: ResizeEdge.ne;
+        x: root.w - root.inside;
+        width: root.inside + root.drop;
+        height: root.edge;
+        mouse-cursor: nesw-resize;
+    }
+    if root.framed: Edge {
+        x: 0;
+        direction: ResizeEdge.sw;
+        y: root.h - root.inside;
+        width: root.edge;
+        height: root.inside + root.drop;
+        mouse-cursor: nesw-resize;
+    }
+    if root.framed: Edge {
+        direction: ResizeEdge.se;
+        x: root.w - root.inside;
+        y: root.h - root.inside;
+        width: root.inside + root.drop;
+        height: root.inside + root.drop;
+        mouse-cursor: nwse-resize;
+    }
+}

@@ -23,8 +23,11 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   with the RAM, swap and VRAM bars, headline tiles (CPU, GPU, VRAM, disk) to their left (two by
   two in a wide window, all four the same size; Seb, 2026-11-16, #58); the theme
   switcher (System, Light, Dark, SebChat; System follows the desktop's light/dark) in a menu
-  behind a menu button, remembered between runs; the SebChat theme keeps the desktop's own title
-  bar. Seb, 2026-11-15; summary removed and VRAM bar added by Seb, 2026-11-16. The app table
+  behind a menu button, remembered between runs. Seb, 2026-11-15; summary removed and VRAM bar
+  added by Seb, 2026-11-16; SebWatch draws its own title bar in each theme instead of the
+  desktop's (Breeze Light and Dark close to KWin's Breeze decoration with a 1 px outline and no
+  shadow, SebChat close to SebChat's own title bar at 44 px with SebChat's hard drop shadow),
+  the menu button moved into it (mockup approved, #98; Seb, 2026-11-30). The app table
   sorts by any numeric column (chevron on the sorted column, click again to reverse,
   remembered), and the swap and VRAM bars name their own top five, an app keeping one colour
   everywhere (mockup approved, #33). A search field above the table (Ctrl+F, Escape clears)
@@ -33,7 +36,8 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
 - **0.2 mockups (Seb, 2026-11-16):** the window is laid out as proper cards (#66): tiles, one card
   for the bars and one Apps card holding the search line and the table, all with the same outer
   margins; the top and bottom cards line up on both sides, so the menu button no longer takes
-  space to the right of the top card; it sits in the top-right corner inside the bars card. Selecting a row (a click; only the arrow expands it) shows
+  space to the right of the top card; it sits in the top-right corner inside the bars card (since
+  #98 in the title bar). Selecting a row (a click; only the arrow expands it) shows
   "End <name>" and "Kill <name>" buttons beside the search box, and the row's right-click menu
   has both too (#63, #42). Pause freezes the whole window (#42). Swap and memory pressure are
   explained in an ⓘ popup by the Swap title, with a "Memory pressure high" chip beside it (#11).
