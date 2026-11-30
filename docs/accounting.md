@@ -194,7 +194,11 @@ Apps plus Free, Zswap pool, system kernel caches and Kernel, drivers and unattri
 `MemFree` and the per-cgroup charges are read moments apart; where they claim more than
 `MemTotal`, the remainder and the system kernel caches are 0 and the excess comes off Free, then
 the running apps' file cache, the biggest first (Left by closed apps keeps its own, which its
-groups sum to), so the parts still sum to it, as on Windows (#147).
+groups sum to), so the parts still sum to it, as on Windows (#147). After such a cut, which
+cache survived is unknown, so File cache's tooltip names no kernel caches. Should the apps' RAM
+in use and the Zswap pool alone claim more than `MemTotal` (on Windows: the private working
+sets and compressed memory more than `PhysicalTotal`), nothing is left to cut: the sample is
+shown as read, its parts over the total, and the bar scales them to fit.
 
 | Row | Value |
 |---|---|
@@ -456,9 +460,10 @@ opened then and held, so a PID reused later is never touched.
   biggest apps in their own colours, Other apps (the rest's RAM in use), Left by closed apps
   (its RAM in use; solid, its own colour), Zswap pool, Kernel, drivers and unattributed, File
   cache (every app's file cache plus the system kernel caches, hatched) and Free; the shares
-  add up to `MemTotal`. In every bar a part at 0 is left out, bar and legend, and should the
-  parts still claim more than the bar's total, their shares shrink to fit, so a bar never runs
-  past its card. Each segment's tooltip is its name, size and share of the bar; an app's
+  add up to `MemTotal`. In every bar a part of 0 bytes is left out, bar and legend; a part
+  read on a bar whose total is 0 (no swap) stays in the legend, without width. Should the parts
+  still claim more than the bar's total, their shares shrink to fit, so a bar never runs past
+  its card; the legend keeps their sizes, the tooltips' % the share of the bar they fill. Each segment's tooltip is its name, size and share of the bar; an app's
   adds its zswap ("incl. zswap N") and swap, and File cache's how much of it is kernel caches of
   file names and details ("incl. kernel caches N": the apps' `slab_reclaimable` plus the system
   kernel caches, or `SReclaimable` on a system that can't split by app).

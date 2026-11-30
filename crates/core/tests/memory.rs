@@ -144,21 +144,32 @@ fn parts_that_claim_more_than_mem_total_take_it_off_free_then_file_cache() {
         let m = read(&fixtures.join("cgroup"), &fixtures.join("proc")).unwrap();
         let apps: u64 = m.apps.iter().map(|a| a.ram + a.file_cache).sum();
         let parts = apps + m.free + m.zswap_pool + m.system_caches + m.kernel_and_drivers;
-        assert_eq!(parts, m.total);
         assert_eq!((m.kernel_and_drivers, m.system_caches), (0, 0));
         let caches: Vec<u64> = m.apps.iter().map(|a| a.file_cache).collect();
-        (m.free, caches)
+        (parts, m.free, caches, m.kernel_caches)
     };
-    // Free covers the excess.
+    // Free covers the excess; the closed apps' 400 of kernel caches are still named.
     let excess = 80 * 1024 + 26_050 + 848 + 4_150 - 102_400;
     assert_eq!(
         over(100, 80),
-        (80 * 1024 - excess, vec![2_000, 0, 450, 1_700, 3_800])
+        (
+            102_400,
+            80 * 1024 - excess,
+            vec![2_000, 0, 450, 1_700, 3_800],
+            400
+        )
     );
-    // It doesn't: the rest comes off the biggest file cache; the closed apps keep theirs.
+    // It doesn't: the rest comes off the biggest file cache; the closed apps keep theirs. Which
+    // cache survived is unknown, so no kernel caches are named.
     let excess = 10 * 1024 + 26_050 + 848 + 4_150 - 30 * 1024;
     let cut = excess - 10 * 1024;
-    assert_eq!(over(30, 10), (0, vec![2_000 - cut, 0, 450, 1_700, 3_800]));
+    assert_eq!(
+        over(30, 10),
+        (30 * 1024, 0, vec![2_000 - cut, 0, 450, 1_700, 3_800], 0)
+    );
+    // RAM in use and zswap alone claim more than MemTotal: nothing left to cut, so the parts
+    // stay over it and the bar scales them to fit.
+    assert_eq!(over(20, 10), (26_050 + 848, 0, vec![0, 0, 0, 0, 3_800], 0));
 }
 
 #[test]

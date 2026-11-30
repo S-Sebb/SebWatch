@@ -8,7 +8,8 @@ use crate::model::{CpuIoSample, DrillDown, GroupKey, GroupRows, ProcessRow, Proc
 
 /// Memory parts read moments apart can claim more than `total`: the excess comes off `free`,
 /// then `cache`, so the parts sum to `total` again. Returns `free` and `cache` fitted, and the
-/// remainder of `total` after every part (0 where they claimed more).
+/// remainder of `total` after every part (0 where they claimed more). Should `rest` alone
+/// exceed `total`, the parts still do: the sample is shown as read, the bar scaling it to fit.
 pub fn fit_to_total(total: u64, free: u64, cache: u64, rest: u64) -> (u64, u64, u64) {
     let claimed = free + cache + rest;
     let excess = claimed.saturating_sub(total);

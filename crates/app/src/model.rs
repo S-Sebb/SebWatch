@@ -1250,8 +1250,9 @@ fn segment(kind: SegmentKind, name: &str, size: u64, total: u64, notes: &[String
         fraction: share(size, total),
         start: 0.0,
         size: bytes(size).into(),
-        labelled: share(size, total) >= LABELLED,
-        tip: format!("{} · {:.0}%", bytes(size), share(size, total) * 100.0).into(),
+        // Set by `stack`, from the share the bar shows.
+        labelled: false,
+        tip: "".into(),
         notes: strings(notes),
         parts: Default::default(),
         after: Default::default(),
@@ -1286,7 +1287,6 @@ fn app_segment(app: &App, series: usize, size: u64, total: u64, notes: Vec<Strin
         kind: SegmentKind::App,
         series: series as i32,
         detail: app.detail.as_str().into(),
-        tip: format!("{} · {:.0}%", bytes(size), share(size, total) * 100.0).into(),
         notes: strings(&notes),
         key: app.key.as_str().into(),
         ..segment(SegmentKind::App, &short(&app.name), size, total, &[])
@@ -1295,13 +1295,17 @@ fn app_segment(app: &App, series: usize, size: u64, total: u64, notes: Vec<Strin
 
 /// Each segment starts where the ones before it end; empty ones are left out, bar and legend.
 /// Parts read moments apart can claim more than the bar's total: their shares then shrink to
-/// fit, so the bar never runs past its card.
+/// fit, so the bar never runs past its card, and the tooltip's % is the share it shows.
 fn stack(segments: &mut Vec<Segment>) {
-    segments.retain(|s| s.fraction > 0.0);
+    // By size, not share: a total of 0 (no swap) gives every part a share of 0, and a part
+    // read anyway stays in the legend.
+    segments.retain(|s| s.size != "0");
     let scale = 1.0 / segments.iter().map(|s| s.fraction).sum::<f32>().max(1.0);
     let mut start = 0.0;
     for segment in segments {
         segment.fraction *= scale;
+        segment.labelled = segment.fraction >= LABELLED;
+        segment.tip = format!("{} · {:.0}%", segment.size, segment.fraction * 100.0).into();
         segment.start = start;
         segment.description = describe(segment);
         start += segment.fraction;
@@ -1871,6 +1875,25 @@ mod tests {
             (free.name.as_str(), free.size.as_str()),
             ("Free", "15.3 GB")
         );
+
+        // An app alone claims twice the total: its legend keeps its size, its tooltip the share
+        // of the bar it fills.
+        let mut s = crate::sample::snapshot();
+        s.apps[0].ram = 2 * s.ram_total;
+        let shown = View::default().update(s);
+        let first = slint::Model::row_data(&shown.memory.segments, 0).unwrap();
+        assert_eq!(first.size, "30.6 GB");
+        let percent = (first.fraction * 100.0).round();
+        assert!(percent < 100.0);
+        assert_eq!(first.tip, format!("30.6 GB · {percent}%"));
+
+        // No swap to share out, yet apps read with some: they stay in the legend, without width.
+        let mut s = crate::sample::snapshot();
+        s.swap = Some((0, 0));
+        let shown = View::default().update(s);
+        let swap: Vec<_> = slint::Model::iter(&shown.swap.segments).collect();
+        assert!(swap.iter().any(|seg| seg.kind == SegmentKind::App));
+        assert!(swap.iter().all(|seg| seg.fraction == 0.0));
     }
 
     #[test]

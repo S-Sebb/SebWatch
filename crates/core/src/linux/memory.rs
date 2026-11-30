@@ -178,8 +178,8 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
         .saturating_sub(kernel_caches)
         .min(unattributed);
     let kernel_and_drivers = unattributed - system_caches;
-    // Within File cache, should it have been cut above.
-    let kernel_caches = kernel_caches.min(apps.iter().map(|a| a.file_cache).sum());
+    // After a cut, which of the apps' cache survived is unknown: no kernel caches to name.
+    let kernel_caches = if cache < app_cache { 0 } else { kernel_caches };
 
     Ok(MemorySnapshot {
         total,

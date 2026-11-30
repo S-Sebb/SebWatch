@@ -1336,7 +1336,7 @@ fn bars_stay_inside_their_cards() {
     s.free = s.ram_total;
     let (swap, _) = s.swap.unwrap();
     s.apps[0].swap = 2 * swap;
-    let (vram, _) = s.vram.unwrap();
+    let (_, vram) = s.vram.unwrap();
     s.apps[0].vram = Some(2 * vram);
     crate::present(&ui, s);
     // The RAM page's bars, then the GPU page's.
