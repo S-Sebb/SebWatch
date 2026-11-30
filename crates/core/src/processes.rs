@@ -27,10 +27,14 @@ pub struct Process {
     pub swap: Option<u64>,
     /// Why `smaps_rollup` couldn't be read: `PermissionDenied` for another user's process.
     pub unreadable: Option<io::ErrorKind>,
+    /// See [`command_line`].
+    pub cmdline: String,
+    /// The real user ID, from `status`; `None` if that couldn't be read.
+    pub uid: Option<u32>,
     /// `utime + stime`, all threads, in ticks.
     cpu_ticks: u64,
     /// Start time in ticks since boot: tells a reused PID from the process seen before.
-    start_time: u64,
+    pub start_time: u64,
 }
 
 /// The processes of each group, keyed by the group's path relative to the cgroup root.
@@ -82,15 +86,61 @@ fn read_process(dir: &Path, pid: u32) -> Option<Process> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None, // exited mid-read
         Err(e) => (None, None, Some(e.kind())),
     };
+    let cmdline =
+        fs::read(dir.join("cmdline")).map_or_else(|_| String::new(), |c| command_line(&c));
+    let uid = fs::read_to_string(dir.join("status"))
+        .ok()
+        .and_then(|status| real_uid(&status));
     Some(Process {
         pid,
         name,
         ram,
         swap,
         unreadable,
+        cmdline,
+        uid,
         cpu_ticks,
         start_time,
     })
+}
+
+/// `/proc/<pid>/cmdline` for display: its NUL-separated arguments joined by spaces. Empty for a
+/// kernel thread or a zombie, which have none.
+pub fn command_line(raw: &[u8]) -> String {
+    let args: Vec<_> = raw
+        .split(|&b| b == 0)
+        .filter(|a| !a.is_empty())
+        .map(String::from_utf8_lossy)
+        .collect();
+    args.join(" ")
+}
+
+/// The real user ID: the first of the four on `status`'s `Uid:` line.
+fn real_uid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// When the system booted, in seconds since the Unix epoch: `btime` in `/proc/stat`. A process's
+/// [`Process::start_time`] counts from it.
+pub fn boot_time(proc_root: &Path) -> Option<u64> {
+    fs::read_to_string(proc_root.join("stat"))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// A process's start in seconds since the Unix epoch, from its start time in ticks since boot.
+pub fn started_at(boot_time: u64, start_time: u64) -> u64 {
+    boot_time + start_time / TICKS_PER_SEC as u64
 }
 
 /// `comm` is the kernel's process name cut to 15 bytes. A name that long may be cut, so it is
@@ -157,6 +207,10 @@ pub struct ProcessRow {
     pub swap: Option<u64>,
     /// See [`Process::unreadable`].
     pub unreadable: Option<io::ErrorKind>,
+    pub cmdline: String,
+    pub uid: Option<u32>,
+    /// See [`Process::start_time`]; [`started_at`] turns it into a time.
+    pub start_time: u64,
     /// 1.0 = one core busy for the whole interval.
     pub cpu_cores: f64,
 }
@@ -191,6 +245,9 @@ pub fn drill_down(app_ram: u64, prev: &Sample, cur: &Sample, elapsed: Duration) 
                         ram: p.ram,
                         swap: p.swap,
                         unreadable: p.unreadable,
+                        cmdline: p.cmdline.clone(),
+                        uid: p.uid,
+                        start_time: p.start_time,
                         cpu_cores,
                     }
                 })
@@ -271,6 +328,10 @@ mod tests {
                 // NotFound, as for another user's process.
                 None => fs::create_dir_all(rollup_path).unwrap(),
             }
+        }
+
+        fn path(&self, pid: u32, file: &str) -> PathBuf {
+            self.0.join("proc").join(pid.to_string()).join(file)
         }
 
         fn exit(&self, pid: u32) {
@@ -378,7 +439,7 @@ mod tests {
         ] {
             fx.process(pid, comm, 0, 1, Some((1, 0, 0)));
         }
-        let proc = |pid: u32, file: &str| fx.0.join("proc").join(pid.to_string()).join(file);
+        let proc = |pid, file| fx.path(pid, file);
         fs::write(
             proc(1, "cmdline"),
             "/usr/libexec/xdg-desktop-portal\0--verbose\0",
@@ -408,5 +469,37 @@ mod tests {
                 "unreadable-name"
             ]
         );
+    }
+
+    #[test]
+    fn command_line_user_and_start() {
+        let fx = Fixture::new("details");
+        let group = PathBuf::from("app.scope");
+        fx.group("app.scope", &[1, 2]);
+        fx.process(1, "python3", 0, 12_345, Some((1, 0, 0)));
+        fx.process(2, "kworker/0:1", 0, 7, Some((1, 0, 0)));
+        fs::write(fx.path(1, "cmdline"), "python3\0-m\0http.server\0\08372\0").unwrap();
+        fs::write(
+            fx.path(1, "status"),
+            "Name:\tpython3\nUmask:\t0022\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n",
+        )
+        .unwrap();
+        // A kernel thread: empty cmdline; no status read either.
+        fs::write(fx.path(2, "cmdline"), "").unwrap();
+
+        let sample = fx.sample(std::slice::from_ref(&group));
+        let p = &sample[&group];
+        // An empty argument is dropped rather than shown as a double space.
+        assert_eq!(p[0].cmdline, "python3 -m http.server 8372");
+        assert_eq!((p[0].uid, p[0].start_time), (Some(1000), 12_345));
+        assert_eq!((p[1].cmdline.as_str(), p[1].uid), ("", None));
+
+        fs::write(
+            fx.0.join("proc").join("stat"),
+            "cpu  1 2 3\nintr 9\nbtime 1764000000\nprocesses 5\n",
+        )
+        .unwrap();
+        let boot = boot_time(&fx.0.join("proc")).unwrap();
+        assert_eq!(started_at(boot, 12_345), 1_764_000_123);
     }
 }
