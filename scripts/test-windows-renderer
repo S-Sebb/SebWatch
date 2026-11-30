@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# The software renderer fallback and the minimised pause (#136) on TCSBackEnd (Windows Server, no
+# OpenGL 2.0 driver), in a throwaway test user's Remote Desktop session: FreeRDP inside headless
+# gamescope on yanglab16, so nothing shows anywhere. The game backend in the Administrator session
+# is never touched; the user, its profile and files are removed at the end.
+# Checks: the window opens (femtovg fails, Slint falls back); startup with the failed GL attempt
+# against SLINT_BACKEND=winit-software (no attempt), 3 starts each; readings stop while minimised
+# and resume after; no "refreshing even while hidden"; no console window. A capture of the session
+# in SebChat's theme over the wallpaper, as Remote Desktop sends it, shows the transparent margin
+# and the shadow (judged by eye).
+# Until #116 reads memory on Windows, the app ends at start, so the test build stubs the whole
+# system's totals and prints "sebwatch-test: read" per reading (applied to a copy, never committed).
+# Builds sebwatch.exe in a MinGW container (podman), then runs the rest under tcs-run (device lock,
+# VPN). Usage: scripts/test-windows-renderer   SCALE=125 sets the session's scaling.
+# One line per check; logs in target/logs/windows-renderer/. Exit 0 only if all pass.
+set -uo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+logs=$repo/target/logs/windows-renderer
+exe=$logs/sebwatch.exe
+
+if [ -z "${IN_TCS_RUN:-}" ]; then
+    mkdir -p "$logs"
+    command -v podman >/dev/null || { echo "MISSING: podman (to build sebwatch.exe)"; exit 1; }
+    command -v tcs-run >/dev/null || { echo "MISSING: tcs-run (yanglab16, for TCSBackEnd)"; exit 1; }
+    cache=$HOME/t3-apps/SebWatch/cache
+    [ -x "$cache/toolchain/rust/bin/cargo" ] || { echo "MISSING: $cache/toolchain"; exit 1; }
+    src=$cache/test-windows-renderer-src
+    rm -rf "$src" && mkdir -p "$src"
+    git -C "$repo" ls-files -z | (cd "$repo" && xargs -0 tar -c) | tar -x -C "$src"
+    python3 - "$src/crates/core/src/windows/mod.rs" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = """    fn totals(&mut self) -> io::Result<Totals> {
+        Err(unsupported())
+    }"""
+assert old in s, "totals() stub changed: update the test patch"
+s = s.replace(old, """    fn totals(&mut self) -> io::Result<Totals> {
+        eprintln!("sebwatch-test: read");
+        Ok(Totals { total: 8 << 30, free: 4 << 30, file_cache: 2 << 30, kernel_caches: 0, zswap_pool: 0 })
+    }""")
+open(p, "w").write(s)
+EOF
+    if ! podman image exists localhost/sebwatch-mingw; then
+        printf 'FROM docker.io/library/ubuntu:24.04\nRUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 ca-certificates && rm -rf /var/lib/apt/lists/*\n' |
+            timeout 900 podman build -t localhost/sebwatch-mingw - >"$logs/image.log" 2>&1 || { echo "FAIL build image (see $logs/image.log)"; exit 1; }
+    fi
+    if ! timeout 1200 podman run --rm --userns=keep-id -v "$cache:$cache" -w "$src" -e CARGO_HOME="$cache/cargo" \
+        -e CARGO_TARGET_DIR="$cache/target-windows-renderer" -e PATH="$cache/toolchain/rust/bin:/usr/bin:/bin" \
+        localhost/sebwatch-mingw cargo build --release --target x86_64-pc-windows-gnu -p sebwatch >"$logs/build.log" 2>&1; then
+        echo "FAIL build (see $logs/build.log)"; exit 1
+    fi
+    cp "$cache/target-windows-renderer/x86_64-pc-windows-gnu/release/sebwatch.exe" "$exe"
+    rm -rf "$src"
+    echo "PASS build"
+    cd "$repo" && exec tcs-run env IN_TCS_RUN=1 SCALE="${SCALE:-100}" bash "$0"
+fi
+
+# Under tcs-run: the lock is held, the VPN up.
+for tool in gamescope xfreerdp iconv; do
+    command -v $tool >/dev/null || { echo "MISSING: $tool (tcs-run's image)"; exit 1; }
+done
+timeout 60 ssh -o BatchMode=yes TCSBackEnd 'echo ok' >/dev/null 2>&1 || { echo "MISSING: ssh TCSBackEnd fails"; exit 1; }
+
+tps() { # Windows PowerShell on TCSBackEnd, script on stdin, UTF-8 out
+    local enc
+    enc=$( (echo '[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference="SilentlyContinue"'; cat) | iconv -t UTF-16LE | base64 -w0)
+    timeout "${T:-120}" ssh TCSBackEnd "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $enc" | tr -d '\r'
+}
+backend() { echo '(Get-Process TaikoLocalServer -ErrorAction SilentlyContinue | ForEach-Object { "pid $($_.Id)" }) -join ","' | tps; }
+
+before=$(backend)
+pw="Sw-$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')9!"
+cleanup() {
+    [ -n "${rdp:-}" ] && { pkill -P "$rdp" 2>/dev/null; kill "$rdp" 2>/dev/null; }
+    [ -n "${tunnel:-}" ] && kill "$tunnel" 2>/dev/null
+    T=300 tps >"$logs/cleanup.log" 2>&1 <<'EOF'
+Unregister-ScheduledTask sebwatch-test -Confirm:$false -ErrorAction SilentlyContinue
+Get-Process sebwatch -ErrorAction SilentlyContinue | Stop-Process -Force
+query user 2>$null | Select-String sebwatch-test | ForEach-Object { if ($_ -match '\s(\d+)\s+(Active|Disc|运行中|断开)') { logoff $Matches[1] } }
+if ($u = Get-LocalUser sebwatch-test -ErrorAction SilentlyContinue) {
+    for ($i = 0; $i -lt 60 -and (Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $u.SID.Value -and $_.Loaded }); $i++) { Start-Sleep 2 }
+    Get-CimInstance Win32_UserProfile | Where-Object SID -EQ $u.SID.Value | Remove-CimInstance
+    Remove-LocalUser sebwatch-test
+}
+Remove-Item -Recurse -Force C:\sebwatch-test -ErrorAction SilentlyContinue
+"left: user $([bool](Get-LocalUser sebwatch-test -ErrorAction SilentlyContinue)) folder $(Test-Path C:\sebwatch-test)"
+EOF
+}
+trap cleanup EXIT
+cleanup
+grep -q 'left: user False folder False' "$logs/cleanup.log" || { echo "MISSING: TCSBackEnd still has a sebwatch-test user or folder (see $logs/cleanup.log)"; exit 1; }
+
+tps >"$logs/setup.log" 2>&1 <<EOF
+New-LocalUser sebwatch-test -Password (ConvertTo-SecureString '$pw' -AsPlainText -Force) -PasswordNeverExpires | Out-Null
+Add-LocalGroupMember -SID S-1-5-32-555 -Member sebwatch-test
+New-Item -ItemType Directory C:\sebwatch-test\out -Force | Out-Null
+icacls C:\sebwatch-test /grant 'sebwatch-test:(OI)(CI)M' | Out-Null
+EOF
+scp -q "$exe" "$repo/scripts/test-windows-renderer.ps1" TCSBackEnd:C:/sebwatch-test/ 2>>"$logs/setup.log" || { echo "FAIL setup (see $logs/setup.log)"; exit 1; }
+
+# The test user's session, at the scale asked for.
+ssh -N -o ExitOnForwardFailure=yes -L 13389:127.0.0.1:3389 TCSBackEnd 2>"$logs/tunnel.log" & tunnel=$!
+for _ in $(seq 1 40); do ss -ltn | grep -q '127.0.0.1:13389 ' && break; sleep 0.5; done
+# The session as Remote Desktop sends it, after DWM composited it, captured when shot.req appears.
+# The root window of gamescope's Xwayland reads back nothing, so this reads FreeRDP's own window.
+capture='
+import sys
+from Xlib import X, display
+d = display.Display()
+def biggest(w):
+    best = (0, None)
+    for c in w.query_tree().children:
+        g = c.get_geometry()
+        if c.get_attributes().map_state == X.IsViewable and g.width * g.height > best[0]:
+            best = (g.width * g.height, c)
+    return best[1]
+w = biggest(d.screen().root)
+g = w.get_geometry()
+img = w.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xFFFFFFFF).data
+rgb = bytearray(g.width * g.height * 3)
+rgb[0::3], rgb[1::3], rgb[2::3] = img[2::4], img[1::4], img[0::4]
+open(sys.argv[1], "wb").write(b"P6 %d %d 255\n" % (g.width, g.height) + bytes(rgb))
+print(w.get_wm_name(), g.width, g.height)
+'
+rm -f "$logs/shot.req" "$logs/shot.png"
+gamescope --backend headless -W 1280 -H 800 -- bash -c '
+    (while [ ! -e "$0/shot.req" ]; do sleep 1; done; python3 -c "$1" "$0/shot.ppm" >"$0/shot.log" 2>&1 &&
+        magick "$0/shot.ppm" "$0/shot.png" 2>>"$0/shot.log"; rm -f "$0/shot.ppm") &
+    shift 2; exec xfreerdp "$@"' "$logs" "$capture" _ /v:127.0.0.1:13389 /u:sebwatch-test /p:"$pw" /cert:ignore /gdi:sw \
+    /size:1280x800 /scale-desktop:"${SCALE:-100}" /audio-mode:none -clipboard >"$logs/freerdp.log" 2>&1 & rdp=$!
+session=
+for _ in $(seq 1 60); do
+    session=$(echo 'query user 2>$null | Select-String sebwatch-test | ForEach-Object { "$_" }' | tps)
+    grep -qE 'Active|运行中' <<<"$session" && break
+    sleep 5
+done
+grep -qE 'Active|运行中' <<<"$session" || { echo "FAIL session: no logon in 5 min (see $logs/freerdp.log)"; exit 1; }
+echo "PASS session (scale ${SCALE:-100} %)"
+
+# The checks run in the test user's session, as that user.
+T=60 tps >>"$logs/setup.log" 2>&1 <<'EOF'
+$a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\sebwatch-test\test-windows-renderer.ps1'
+$p = New-ScheduledTaskPrincipal -UserId sebwatch-test -LogonType Interactive
+Register-ScheduledTask sebwatch-test -Action $a -Principal $p -Force | Out-Null
+Start-ScheduledTask sebwatch-test
+EOF
+shot=
+for _ in $(seq 1 120); do
+    ready=$(echo '"$(Test-Path C:\sebwatch-test\out\shot-ready.txt) $(Test-Path C:\sebwatch-test\out\done.txt)"' | tps)
+    if [ -z "$shot" ] && [[ $ready == True* ]]; then sleep 3; touch "$logs/shot.req"; shot=1; fi
+    [[ $ready == *" True" ]] && break
+    sleep 5
+done
+sleep 3
+if [ -s "$logs/shot.png" ] && [ "$(magick "$logs/shot.png" -format '%[fx:maxima.r+maxima.g+maxima.b]' info: 2>/dev/null)" != 0 ]; then
+    echo "INFO capture: $logs/shot.png (judge the shadow and margin by eye)"
+else
+    echo "SKIP capture: empty or none (see $logs/shot.log)"
+fi
+echo 'Get-Content C:\sebwatch-test\out\results.txt; Get-ChildItem C:\sebwatch-test\out\*.err | ForEach-Object { "== $($_.Name)"; Get-Content $_ -Tail 20 }' |
+    tps >"$logs/results.txt"
+grep -E '^(PASS|FAIL|SKIP|INFO) ' "$logs/results.txt" || echo "FAIL run: no results in 10 min (see $logs/results.txt)"
+status=0
+grep -qE '^PASS ' "$logs/results.txt" && ! grep -qE '^FAIL ' "$logs/results.txt" || status=1
+
+trap - EXIT
+cleanup
+after=$(backend)
+if [ "$before" = "$after" ] && grep -q 'left: user False folder False' "$logs/cleanup.log"; then
+    echo "PASS as found (backend $after)"
+else
+    echo "FAIL as found: backend '$before' -> '$after' (see $logs/cleanup.log)"; status=1
+fi
+exit $status

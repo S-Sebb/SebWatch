@@ -1,3 +1,7 @@
+// A window app on Windows: no console window beside it. Its messages still reach a redirected
+// stderr.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod art;
 mod clock;
 mod disk;

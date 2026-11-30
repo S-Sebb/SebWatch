@@ -156,7 +156,11 @@ the values only). A short one keeps about 8 table rows and scrolls the whole pag
 It refreshes every 2 s while visible and does nothing while minimised or hidden. On Linux a
 minimised or hidden window draws no frames, so no frame means no reading. Windows keeps drawing a
 minimised window and the software renderer reports no frames, so there it asks winit every
-half second whether the window is minimised (#136).
+half second whether the window is minimised (#136). `scripts/test-windows-renderer` checks the
+fallback, the pause, startup and the shadow in a Remote Desktop session on TCSBackEnd: no
+OpenGL there, startup 0.2–3.6 s with the failed GL attempt and the same without it (the first
+start after a copy takes 7–11 s either way), and SebChat's shadow and transparent margin
+composite over the wallpaper as on Linux.
 Readings that fail say so rather than showing 0: "unavailable" in a tile, "n/a" in a table
 cell, and a KDE-style inline warning above the bars when the figures stop updating, giving the
 cause and the time of the reading shown. A system that can't split memory by app shows a plain
@@ -214,7 +218,8 @@ minimised; CPU from `/proc/<pid>/stat`, PSS from `/proc/<pid>/smaps_rollup`.
 - About 65 MB of the PSS is the GL driver every GL window loads (NVIDIA's EGL libraries and
   device mappings, and Mesa's LLVM, which glvnd loads alongside). Slint's software renderer
   measured 57 MB and 1.9 % visible (#8), but it has no frame notifications, so it kept reading
-  while minimised (1.1 %); not used.
+  while minimised (1.1 %); not used on Linux. On Windows it is only the fallback without OpenGL 2.0,
+  and the minimised check there doesn't need frames (#136).
 - The optimisation pass in #30 kept what `scripts/bench` showed, run interleaved with main
   (main 2.42 / 2.52 %, after 2.32 / 2.27 %): one cgroup walk per refresh instead of two, and no
   NVML power reading (shown nowhere, 1.2 ms). Measured and dropped as no gain: `lto`,
