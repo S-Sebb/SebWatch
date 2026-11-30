@@ -249,7 +249,8 @@ component TipCard {
 // A tooltip in SebWatch's own popup (#134): half a second after the pointer comes to rest on
 // its area, 8 px below the pointer, kept 8 px inside the window as seen, clear of SebChat's
 // shadow. Slint's `Tooltip` draws a panel of its own round the card and keeps only to the whole
-// window, shadow included. Placed at its area's origin; the pointer in the same coordinates.
+// window, shadow included. Placed at its area's origin (a layout would place it elsewhere); the
+// pointer in the same coordinates.
 component HoverTip {
     in property <bool> hovered;
     in property <length> pointer-x;
@@ -265,6 +266,8 @@ component HoverTip {
             root.shown = false;
             popup.close();
         } else if !root.shown {
+            // Restart only restarts a running timer.
+            timer.start();
             timer.restart();
         }
     }
@@ -1001,6 +1004,8 @@ component TileView inherits Card {
             tile-touch := TouchArea { }
             // The focused tile's tooltip is already open.
             if !root.focused: HoverTip {
+                x: tile-touch.x;
+                y: tile-touch.y;
                 hovered: tile-touch.has-hover;
                 pointer-x: tile-touch.mouse-x;
                 pointer-y: tile-touch.mouse-y;
@@ -3125,6 +3130,8 @@ component RowView inherits Rectangle {
     // The Intel or AMD cell's tooltip over that cell, the row's anywhere else on the row.
     property <bool> on-igpu: row-touch.mouse-y < root.line && row-touch.mouse-x >= values.x + igpu-cell.x && row-touch.mouse-x < values.x + igpu-cell.x + igpu-cell.width;
     if root.entry.igpu-tip != "": HoverTip {
+        x: row-touch.x;
+        y: row-touch.y;
         hovered: row-touch.has-hover && root.on-igpu;
         pointer-x: row-touch.mouse-x;
         pointer-y: row-touch.mouse-y;
@@ -3138,6 +3145,8 @@ component RowView inherits Rectangle {
         }
     }
     if root.entry.tip != "": HoverTip {
+        x: row-touch.x;
+        y: row-touch.y;
         hovered: row-touch.has-hover && !(root.entry.igpu-tip != "" && root.on-igpu);
         pointer-x: row-touch.mouse-x;
         pointer-y: row-touch.mouse-y;
