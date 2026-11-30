@@ -1026,7 +1026,7 @@ fn bar_section_hover_and_click() {
     let processes = || {
         (0..200)
             .map(|pid| crate::model::Part {
-                group: false,
+                group: None,
                 name: "node".into(),
                 detail: pid.to_string(),
                 about: format!("started 09:12 · node worker.js --id {pid}"),

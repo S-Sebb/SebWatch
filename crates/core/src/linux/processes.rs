@@ -33,7 +33,8 @@ pub fn read_sample(
         .collect();
     let mut sample = ProcessSample::new();
     for group in groups {
-        let Ok(procs) = fs::read_to_string(cgroup_root.join(group.as_str()).join("cgroup.procs"))
+        let Ok(procs) =
+            fs::read_to_string(cgroup_root.join(group.as_os_str()).join("cgroup.procs"))
         else {
             continue;
         };
@@ -76,7 +77,7 @@ fn read_process(dir: &Path, pid: u32, known: &HashMap<(u32, u64), &Process>) -> 
         Err(e) => (None, None, Some(e.kind())),
     };
     let (name, args, uid) = match known.get(&(pid, start_time)) {
-        Some(p) if p.short_name == comm => (p.name.clone(), p.args.clone(), p.uid),
+        Some(p) if p.short_name == comm => (p.name.clone(), p.args.clone(), p.owner),
         _ => {
             let cmdline = fs::read(dir.join("cmdline")).ok();
             let uid = fs::read_to_string(dir.join("status"))
@@ -96,7 +97,7 @@ fn read_process(dir: &Path, pid: u32, known: &HashMap<(u32, u64), &Process>) -> 
         swap,
         unreadable,
         args,
-        uid,
+        owner: uid,
         short_name: comm.to_owned(),
         cpu_time: Duration::from_millis(cpu_ticks * 1000 / TICKS_PER_SEC),
         start: start_time,
@@ -404,8 +405,8 @@ mod tests {
         let p = &drill_down(0, &ProcessSample::new(), &sample, Duration::ZERO).groups[0].processes;
         // An empty argument is left out, not shown as a double space.
         assert_eq!(p[0].args, ["python3", "-m", "http.server", "8372"]);
-        assert_eq!(p[0].uid, Some(1000));
-        assert_eq!((p[1].args.len(), p[1].uid), (0, None));
+        assert_eq!(p[0].owner, Some(1000));
+        assert_eq!((p[1].args.len(), p[1].owner), (0, None));
 
         fs::write(
             fx.0.join("proc").join("stat"),
@@ -435,7 +436,7 @@ mod tests {
         fs::write(fx.path(1, "cmdline"), "python3\0train.py\0").unwrap();
         fs::write(fx.path(1, "status"), "Uid:\t1001\t1001\t1001\t1001\n").unwrap();
         let exec = &fx.sample_after(std::slice::from_ref(&group), &bash)[&group][0];
-        assert_eq!((exec.name.as_str(), exec.uid), ("python3", Some(1001)));
+        assert_eq!((exec.name.as_str(), exec.owner), ("python3", Some(1001)));
         assert_eq!(exec.args, ["python3", "train.py"]);
     }
 }

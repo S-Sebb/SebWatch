@@ -34,7 +34,7 @@ fn fixture_sums_exactly_to_mem_total() {
         .exited
         .iter()
         .map(|e| {
-            let g = e.group.as_str();
+            let g = e.group.as_os_str().to_str().unwrap();
             (g, [e.ram, e.shmem, e.kernel, e.zswap, e.file_cache, e.swap])
         })
         .collect();

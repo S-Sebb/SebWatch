@@ -290,7 +290,7 @@ impl Reader {
                 for group in &drill.groups {
                     if several {
                         parts.push(Part {
-                            group: true,
+                            group: Some(group.group.clone()),
                             name: group.group.name().into(),
                             detail: String::new(),
                             about: String::new(),
@@ -303,7 +303,7 @@ impl Reader {
                     }
                     parts.extend(group.processes.iter().map(|p| {
                         Part {
-                            group: false,
+                            group: None,
                             name: p.name.clone(),
                             detail: p.pid.to_string(),
                             about: self.about(p),

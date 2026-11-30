@@ -12,8 +12,10 @@ pub mod nvidia;
 pub mod processes;
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -33,16 +35,16 @@ pub const PROC_ROOT: &str = "/proc";
 
 /// The key of a cgroup at `path`, relative to the cgroup root.
 pub(crate) fn key(path: &Path) -> GroupKey {
-    GroupKey::new(path.to_string_lossy())
+    GroupKey::new(path.as_os_str())
 }
 
 /// The cgroup of the process whose procfs directory is `dir`, from its `cgroup` file
 /// (`0::/user.slice/x.scope`).
 pub(crate) fn cgroup_of(dir: &Path) -> Option<GroupKey> {
-    let text = fs::read_to_string(dir.join("cgroup")).ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("0::/"))
-        .map(GroupKey::from)
+    let text = fs::read(dir.join("cgroup")).ok()?;
+    text.split(|&b| b == b'\n')
+        .find_map(|l| l.strip_prefix(b"0::/"))
+        .map(|path| GroupKey::new(OsStr::from_bytes(path)))
 }
 
 pub struct Linux {
@@ -78,9 +80,6 @@ impl Host for Linux {
             naming: Naming::from_env(),
             capabilities: Capabilities {
                 splits_by_app: memory::splits_by_app(cgroup_root()),
-                app_swap: true,
-                app_file_cache: true,
-                pressure: true,
             },
             igpu: IgpuReader::new(),
             boot_time: processes::boot_time(proc_root()),
@@ -128,7 +127,7 @@ impl Host for Linux {
     }
 
     fn pids(&self, group: &GroupKey) -> Vec<u32> {
-        fs::read_to_string(cgroup_root().join(group.as_str()).join("cgroup.procs"))
+        fs::read_to_string(cgroup_root().join(group.as_os_str()).join("cgroup.procs"))
             .unwrap_or_default()
             .lines()
             .filter_map(|line| line.parse().ok())
@@ -143,7 +142,7 @@ impl Host for Linux {
 
     fn identify(&mut self, group: &GroupKey, main_process: Option<&str>) -> AppName {
         self.naming
-            .name(Path::new(group.as_str()), main_process)
+            .name(Path::new(group.as_os_str()), main_process)
             .clone()
     }
 
@@ -156,7 +155,7 @@ impl Host for Linux {
     }
 
     fn owner(&mut self, process: &ProcessRow) -> Option<String> {
-        let uid = process.uid.filter(|&u| u != self.uid)?;
+        let uid = process.owner.filter(|&u| u != self.uid)?;
         Some(
             self.users
                 .entry(uid)
@@ -178,7 +177,7 @@ impl Host for Linux {
     }
 
     fn net_id(&self, group: &GroupKey) -> Option<u64> {
-        net::cgroup_id(&cgroup_root().join(group.as_str()))
+        net::cgroup_id(&cgroup_root().join(group.as_os_str()))
     }
 
     fn mounts() -> Vec<Mount> {

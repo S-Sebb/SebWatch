@@ -43,7 +43,7 @@ fn main() {
             "{:5.1}% {:>8} KiB {}{mark}",
             app.busy_percent,
             app.memory_bytes / 1024,
-            group.as_str()
+            group.as_os_str().display()
         );
     }
     for group in second
@@ -51,6 +51,6 @@ fn main() {
         .iter()
         .filter(|g| !u.apps.contains_key(*g))
     {
-        println!("  n/a              {}", group.as_str());
+        println!("  n/a              {}", group.as_os_str().display());
     }
 }

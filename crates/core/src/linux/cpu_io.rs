@@ -12,7 +12,7 @@ use crate::model::{CpuIo, CpuIoSample, GroupKey};
 pub fn read_sample<'a>(root: &Path, groups: impl IntoIterator<Item = &'a GroupKey>) -> CpuIoSample {
     let mut sample = CpuIoSample::new();
     for group in groups {
-        let dir = root.join(group.as_str());
+        let dir = root.join(group.as_os_str());
         let Some(usage_usec) = fs::read_to_string(dir.join("cpu.stat"))
             .ok()
             .and_then(|s| parse_usage_usec(&s))
@@ -134,7 +134,7 @@ mod tests {
         let second = read_sample(&fx.0, &keys(&fx.0));
 
         let r = rates(&first, &second, Duration::from_secs(2));
-        let keys: Vec<_> = r.keys().map(GroupKey::as_str).collect();
+        let keys: Vec<_> = r.keys().map(|k| k.as_os_str().to_str().unwrap()).collect();
         assert_eq!(keys, ["system.slice/new.service", app]);
         assert_eq!(
             r[&GroupKey::from(app)],
@@ -148,6 +148,23 @@ mod tests {
             io: Some((0.0, 0.0)),
         };
         assert_eq!(r[&GroupKey::from("system.slice/new.service")], new);
+    }
+
+    #[test]
+    fn groups_whose_names_show_alike_keep_their_own_counters() {
+        use std::os::unix::ffi::OsStrExt;
+        let fx = Fixture::new("alike");
+        fx.group("app-\u{fffd}.scope", "1\n", 1_000, None);
+        let raw = std::ffi::OsStr::from_bytes(b"app-\xff.scope");
+        fs::create_dir_all(fx.0.join(raw)).unwrap();
+        fs::write(fx.0.join(raw).join("cgroup.procs"), "2\n").unwrap();
+        fs::write(fx.0.join(raw).join("cpu.stat"), "usage_usec 2000\n").unwrap();
+        let sample = read_sample(&fx.0, &keys(&fx.0));
+        assert_eq!(sample[&GroupKey::new(raw)].usage_usec, 2_000);
+        assert_eq!(
+            sample[&GroupKey::from("app-\u{fffd}.scope")].usage_usec,
+            1_000
+        );
     }
 
     #[test]

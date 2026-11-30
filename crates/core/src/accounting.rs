@@ -72,7 +72,7 @@ pub fn drill_down(
                         swap: p.swap,
                         unreadable: p.unreadable,
                         args: p.args.clone(),
-                        uid: p.uid,
+                        owner: p.owner,
                         start: p.start,
                         cpu_cores,
                     }

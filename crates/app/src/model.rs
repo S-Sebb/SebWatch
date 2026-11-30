@@ -170,7 +170,8 @@ pub struct Exited {
 
 /// A row under an expanded app: one of its groups (when it has several), or a process.
 pub struct Part {
-    pub group: bool,
+    /// Some for one of the app's groups: its key, for End and Kill. None for a process.
+    pub group: Option<GroupKey>,
     pub name: String,
     /// The PID, for a process.
     pub detail: String,
@@ -949,37 +950,45 @@ impl View {
         if !expanded {
             return;
         }
-        let grouped = app.parts.iter().any(|p| p.group);
+        let grouped = app.parts.iter().any(|p| p.group.is_some());
         // A process under a group steps back to its group, else to the app.
         let mut group: Option<String> = None;
         for part in &app.parts {
-            let key = format!("{}\u{1}{}\u{1}{}", app.key, part.name, part.detail);
-            if part.group {
+            // A group by its key: two groups' names can show alike.
+            let id = match &part.group {
+                Some(group) => format!("{group:?}"),
+                None => part.name.clone(),
+            };
+            let key = format!("{}\u{1}{id}\u{1}{}", app.key, part.detail);
+            if part.group.is_some() {
                 group = Some(key.clone());
             }
             let parent = match &group {
-                Some(group) if !part.group => group.clone(),
+                Some(group) if part.group.is_none() => group.clone(),
                 _ => app.key.clone(),
             };
-            let endable = if part.group {
-                match app.group_keys.iter().find(|g| g.name() == part.name) {
-                    Some(group) => Endable::Groups(vec![group.clone()]),
-                    None => Endable::Nothing("Nothing to end: no process runs in it.".into()),
+            let endable = match &part.group {
+                Some(group) if app.group_keys.contains(group) => {
+                    Endable::Groups(vec![group.clone()])
                 }
-            } else {
-                match part.detail.parse() {
+                Some(_) => Endable::Nothing("Nothing to end: no process runs in it.".into()),
+                None => match part.detail.parse() {
                     Ok(pid) => Endable::Process(pid),
                     Err(_) => Endable::Nothing("Nothing to end: it has exited.".into()),
-                }
+                },
             };
             self.node(&key, Some(&parent), false, &part.name, endable);
             rows.push(Row {
-                kind: if part.group {
+                kind: if part.group.is_some() {
                     RowKind::Group
                 } else {
                     RowKind::Process
                 },
-                depth: if grouped && !part.group { 2 } else { 1 },
+                depth: if grouped && part.group.is_none() {
+                    2
+                } else {
+                    1
+                },
                 key: key.into(),
                 name: part.name.as_str().into(),
                 detail: part.detail.as_str().into(),
@@ -989,7 +998,7 @@ impl View {
                 cpu: cores(part.cpu).into(),
                 disk: part
                     .disk_per_s
-                    .map_or(if part.group { NA } else { NONE }.into(), rate)
+                    .map_or(if part.group.is_some() { NA } else { NONE }.into(), rate)
                     .into(),
                 down: part.net_per_s.map_or(NONE.into(), |n| rate(n.0)).into(),
                 up: part.net_per_s.map_or(NONE.into(), |n| rate(n.1)).into(),
@@ -1020,7 +1029,7 @@ fn unattributed_net(app: &App) -> Option<(u64, u64)> {
     let (prx, ptx) = app
         .parts
         .iter()
-        .filter(|p| !p.group)
+        .filter(|p| p.group.is_none())
         .filter_map(|p| p.net_per_s)
         .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
     Some((rx.saturating_sub(prx), tx.saturating_sub(ptx)))
@@ -2398,6 +2407,43 @@ mod tests {
     }
 
     #[test]
+    fn groups_whose_names_show_alike_are_rows_of_their_own_and_end_apart() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = GroupKey::new(std::ffi::OsStr::from_bytes(b"app.slice/app-\xff.scope"));
+        let shown = GroupKey::from("app.slice/app-\u{fffd}.scope");
+        let mut s = crate::sample::snapshot();
+        let emulator = &mut s.apps[1];
+        emulator.group_keys = vec![raw.clone(), shown.clone()];
+        let group = |key: &GroupKey| Part {
+            group: Some(key.clone()),
+            name: key.name().into(),
+            detail: String::new(),
+            about: String::new(),
+            ram: Some(1),
+            swap: Some(0),
+            cpu: 0.0,
+            disk_per_s: None,
+            net_per_s: None,
+        };
+        emulator.parts = vec![group(&raw), group(&shown)];
+        let mut view = View::default();
+        view.update(s);
+        view.expand(1);
+        view.render();
+        let mut ended = Vec::new();
+        for row in [2, 3] {
+            view.pick(row);
+            let picked = view.render().selected.unwrap();
+            assert_eq!(picked.name, "app-\u{fffd}.scope");
+            ended.push(picked.endable);
+        }
+        assert_eq!(
+            ended,
+            [Endable::Groups(vec![raw]), Endable::Groups(vec![shown])]
+        );
+    }
+
+    #[test]
     fn selection_names_what_end_acts_on_and_an_ended_row_takes_it_away() {
         let mut view = View::default();
         view.update(crate::sample::snapshot());
@@ -2646,7 +2692,7 @@ mod tests {
             let zen = s.apps.iter_mut().find(|a| a.name == "Zen Browser").unwrap();
             zen.unattributed_ram = unattributed_ram;
             zen.parts = vec![Part {
-                group: false,
+                group: None,
                 name: "zen".into(),
                 detail: "100".into(),
                 about: String::new(),
@@ -2721,7 +2767,7 @@ mod tests {
         emulator.parts.insert(
             0,
             Part {
-                group: true,
+                group: Some("app-guide35.scope".into()),
                 name: "app-guide35.scope".into(),
                 detail: String::new(),
                 about: String::new(),

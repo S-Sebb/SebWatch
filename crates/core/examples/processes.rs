@@ -22,7 +22,7 @@ fn main() -> std::io::Result<()> {
         for g in &d.groups {
             println!(
                 "  {}: {:.1} MiB, swap {:.1} MiB, {:.2} cores",
-                g.group.as_str(),
+                g.group.as_os_str().display(),
                 mib(g.ram),
                 mib(g.swap),
                 g.cpu_cores

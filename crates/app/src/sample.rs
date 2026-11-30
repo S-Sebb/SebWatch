@@ -60,7 +60,7 @@ fn unit(leaf: &str) -> sebwatch_core::model::GroupKey {
 
 fn part(name: &str, pid: u32, about: &str, ram: u64, swap: u64, cpu: f32) -> Part {
     Part {
-        group: false,
+        group: None,
         name: name.into(),
         detail: pid.to_string(),
         about: about.into(),

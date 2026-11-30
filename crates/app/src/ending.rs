@@ -72,7 +72,7 @@ impl System {
             Endable::Groups(groups) => {
                 let mut targets = Vec::new();
                 let mut others = None;
-                for group in groups.iter().map(|g| Path::new(g.as_str())) {
+                for group in groups.iter().map(|g| Path::new(g.as_os_str())) {
                     if group.ends_with(format!("{}/init.scope", self.manager())) {
                         return Err(
                             "Nothing to end: this is the systemd that runs your session.".into(),
@@ -101,7 +101,9 @@ impl System {
                 }
                 Ok(Plan {
                     targets,
-                    desktop: groups.iter().any(|g| self.desktop(Path::new(g.as_str()))),
+                    desktop: groups
+                        .iter()
+                        .any(|g| self.desktop(Path::new(g.as_os_str()))),
                 })
             }
         }
@@ -283,6 +285,23 @@ mod tests {
         System::new().uid
     }
 
+    #[test]
+    fn groups_whose_names_show_alike_end_apart() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let shown = "other.slice/app-\u{fffd}.scope";
+        let system = system("alike", me(), &[(shown, &[31])]);
+        let raw = OsStr::from_bytes(b"other.slice/app-\xff.scope");
+        let dir = system.cgroup_root.join(raw);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cgroup.procs"), "30\n").unwrap();
+        std::fs::create_dir_all(system.proc_root.join("30")).unwrap();
+        let targets = |key: GroupKey| system.plan(&Endable::Groups(vec![key])).unwrap().targets;
+        assert_eq!(targets(GroupKey::new(raw)), [Target::Process(30)]);
+        assert_eq!(targets(shown.into()), [Target::Process(31)]);
+        clean(system);
+    }
+
     const APP: &str =
         "user.slice/user-1000.slice/user@1000.service/app.slice/app-steam@autostart.service";
     const KWIN: &str =
@@ -442,9 +461,7 @@ mod tests {
             "sleep 600 & sleep 600 & wait",
         );
         let plan = system
-            .plan(&Endable::Groups(vec![GroupKey::new(
-                group.to_string_lossy(),
-            )]))
+            .plan(&Endable::Groups(vec![GroupKey::new(group)]))
             .unwrap();
         assert!(
             matches!(plan.targets[..], [Target::Unit { .. }]),
@@ -460,9 +477,7 @@ mod tests {
             "trap '' TERM; sleep 600 & wait",
         );
         let plan = system
-            .plan(&Endable::Groups(vec![GroupKey::new(
-                group.to_string_lossy(),
-            )]))
+            .plan(&Endable::Groups(vec![GroupKey::new(group)]))
             .unwrap();
         system.kill(&plan).unwrap();
         assert!(gone(child, &system, &plan), "the scope survived Kill");

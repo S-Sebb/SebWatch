@@ -1,31 +1,39 @@
 //! What every platform's readings are made of: apps keyed by [`GroupKey`], memory, CPU and disk
 //! counters, processes and GPUs. Nothing here reads the system; see [`crate::host::Host`].
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::time::Duration;
 
 /// One group of processes the system keeps together, the unit apps are made of. On Linux the
 /// cgroup's path relative to the cgroup root (`user.slice/…/app-firefox-1.scope`); the empty key
-/// is the root, the whole system.
+/// is the root, the whole system. It keeps the system's own bytes, which needn't be UTF-8: two
+/// groups are never mistaken for each other, however their names display.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
-pub struct GroupKey(String);
+pub struct GroupKey(OsString);
 
 impl GroupKey {
-    pub fn new(key: impl Into<String>) -> Self {
+    pub fn new(key: impl Into<OsString>) -> Self {
         Self(key.into())
     }
 
-    pub fn as_str(&self) -> &str {
+    pub fn as_os_str(&self) -> &OsStr {
         &self.0
     }
 
-    /// The last part of the key, `app-firefox-1.scope` for the scope above: what a search finds
-    /// the group by.
-    pub fn name(&self) -> &str {
-        self.0.rsplit('/').next().unwrap_or_default()
+    /// The last part of the key, `app-firefox-1.scope` for the scope above, as text to show and
+    /// search; not unique.
+    pub fn name(&self) -> Cow<'_, str> {
+        let last = self.parts().next_back().unwrap_or_default();
+        String::from_utf8_lossy(last)
+    }
+
+    fn parts(&self) -> std::slice::Split<'_, u8, impl FnMut(&u8) -> bool> {
+        self.0.as_encoded_bytes().split(|&b| b == b'/')
     }
 }
 
@@ -33,7 +41,7 @@ impl GroupKey {
 /// siblings' children whatever their names (`a/b` before `a-b`).
 impl Ord for GroupKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0.split('/').cmp(other.0.split('/'))
+        self.parts().cmp(other.parts())
     }
 }
 
@@ -57,7 +65,7 @@ impl From<&str> for GroupKey {
 
 impl From<String> for GroupKey {
     fn from(key: String) -> Self {
-        Self(key)
+        Self::new(key)
     }
 }
 
@@ -79,12 +87,6 @@ pub struct Labels {
 pub struct Capabilities {
     /// Memory can be split by app; else only the whole system's figures show.
     pub splits_by_app: bool,
-    /// Each app's swap.
-    pub app_swap: bool,
-    /// Each app's file cache.
-    pub app_file_cache: bool,
-    /// Memory pressure (the chip and its popup).
-    pub pressure: bool,
 }
 
 /// The entry for memory still charged to groups whose processes all exited, outside any
@@ -210,8 +212,9 @@ pub struct Process {
     pub unreadable: Option<io::ErrorKind>,
     /// Its command line, empty for a kernel thread or a zombie.
     pub args: Vec<String>,
-    /// The real user ID; `None` if that couldn't be read.
-    pub uid: Option<u32>,
+    /// Who runs it, in the platform's own terms (Linux: the real user ID), for
+    /// [`crate::host::Host::owner`] to name; `None` if that couldn't be read.
+    pub(crate) owner: Option<u32>,
     /// The system's short name, which `name` was made from: a new one under the same PID and
     /// start means the process now runs another program.
     pub(crate) short_name: String,
@@ -261,7 +264,8 @@ pub struct ProcessRow {
     /// See [`Process::unreadable`].
     pub unreadable: Option<io::ErrorKind>,
     pub args: Vec<String>,
-    pub uid: Option<u32>,
+    /// See [`Process::owner`].
+    pub(crate) owner: Option<u32>,
     /// See [`Process::start`]; [`crate::host::Host::started_at`] turns it into a time.
     pub(crate) start: u64,
     /// 1.0 = one core busy for the whole interval.
@@ -350,5 +354,16 @@ mod tests {
         assert_eq!(keys, ["", "a", "a/b", "a-b"].map(GroupKey::from));
         assert_eq!(GroupKey::from("user.slice/x.scope").name(), "x.scope");
         assert_eq!(GroupKey::from("x.scope").name(), "x.scope");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_isnt_utf8_keeps_its_own_key() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = GroupKey::new(OsStr::from_bytes(b"app.slice/app-\xff.scope"));
+        let shown = GroupKey::from("app.slice/app-\u{fffd}.scope");
+        assert_eq!(raw.name(), shown.name());
+        assert_ne!(raw, shown);
+        assert_eq!(raw.as_os_str().as_bytes(), b"app.slice/app-\xff.scope");
     }
 }
