@@ -220,6 +220,7 @@ impl Reader {
             unavailable,
         } = self.read_gpu(interval);
         let igpu = self.host.igpu();
+        let igpu_vram = vram_of_igpu(gpu.is_some() || asleep || unavailable, igpu.as_ref());
         let traffic = self.read_net();
 
         let rate = |group: &GroupKey| rates.get(group).copied().unwrap_or_default();
@@ -256,26 +257,26 @@ impl Reader {
             // Its clients' busy % on the Intel or AMD GPU and their memory, summed over its
             // groups. Busy is unknown when some process couldn't be read and none read was busy
             // (KWin, whose own fds are closed).
-            let (igpu_percent, igpu_unreadable, igpu_memory) = match &igpu {
-                Some(r) => {
-                    let used: Vec<_> = app
-                        .groups
-                        .iter()
-                        .filter_map(|g| r.usage.apps.get(g))
-                        .collect();
-                    let busy: f64 = used.iter().map(|u| u.busy_percent).sum();
-                    let memory =
-                        (!used.is_empty()).then(|| used.iter().map(|u| u.memory_bytes).sum());
-                    igpu_dedicated += used.iter().map(|u| u.dedicated_bytes).sum::<u64>();
-                    let unreadable = app.groups.iter().any(|g| r.unreadable.contains(g));
-                    match (used.is_empty(), unreadable && busy == 0.0) {
-                        (_, true) => (None, true, memory),
-                        (true, false) => (None, false, memory),
-                        (false, false) => (Some(busy.min(100.0) as f32), false, memory),
-                    }
+            let (mut igpu_percent, mut igpu_unreadable, mut igpu_memory, mut igpu_own) =
+                (None, false, None, None);
+            if let Some(r) = &igpu {
+                let used: Vec<_> = app
+                    .groups
+                    .iter()
+                    .filter_map(|g| r.usage.apps.get(g))
+                    .collect();
+                let busy: f64 = used.iter().map(|u| u.busy_percent).sum();
+                igpu_memory = (!used.is_empty()).then(|| used.iter().map(|u| u.memory_bytes).sum());
+                let own: u64 = used.iter().map(|u| u.dedicated_bytes).sum();
+                igpu_own = (!used.is_empty()).then_some(own);
+                igpu_dedicated += own;
+                let unreadable = app.groups.iter().any(|g| r.unreadable.contains(g));
+                match (used.is_empty(), unreadable && busy == 0.0) {
+                    (_, true) => igpu_unreadable = true,
+                    (true, false) => {}
+                    (false, false) => igpu_percent = Some(busy.min(100.0) as f32),
                 }
-                None => (None, false, None),
-            };
+            }
             let (mut parts, mut unattributed_ram, mut unattributed_swap) = (Vec::new(), 0, 0);
             let (mut over_charge, mut unreadable) = (0, Vec::new());
             if expanded.contains(&app.name) {
@@ -369,7 +370,10 @@ impl Reader {
                 igpu_percent,
                 igpu_unreadable,
                 igpu_memory,
-                vram: usage(|u| u.vram_bytes as f64).map(|b| b as u64),
+                vram: match igpu_vram {
+                    Some(_) => igpu_own,
+                    None => usage(|u| u.vram_bytes as f64).map(|b| b as u64),
+                },
                 parts,
                 unattributed_ram,
                 unattributed_swap,
@@ -398,10 +402,11 @@ impl Reader {
                 Some(g) => Some(g.utilization_percent.unwrap_or(0) as f32),
                 None => asleep.then_some(0.0),
             },
-            igpu: igpu.map(|r| igpu_total(r, igpu_dedicated)),
+            igpu: igpu.map(|r| igpu_total(r, igpu_dedicated, igpu_vram.is_some())),
             vram: gpu
                 .as_ref()
-                .map(|g| (g.vram_used_bytes, g.vram_total_bytes)),
+                .map(|g| (g.vram_used_bytes, g.vram_total_bytes))
+                .or(igpu_vram),
             gpu_asleep: asleep,
             nvidia_unavailable: unavailable,
             disk_per_s,
@@ -424,6 +429,7 @@ impl Reader {
             unavailable,
         } = self.read_gpu(interval);
         let igpu = self.host.igpu();
+        let igpu_vram = vram_of_igpu(gpu.is_some() || asleep || unavailable, igpu.as_ref());
         Ok(Snapshot {
             taken,
             ram_total: totals.total,
@@ -446,10 +452,11 @@ impl Reader {
                 Some(g) => Some(g.utilization_percent.unwrap_or(0) as f32),
                 None => asleep.then_some(0.0),
             },
-            igpu: igpu.map(|r| igpu_total(r, 0)),
+            igpu: igpu.map(|r| igpu_total(r, 0, igpu_vram.is_some())),
             vram: gpu
                 .as_ref()
-                .map(|g| (g.vram_used_bytes, g.vram_total_bytes)),
+                .map(|g| (g.vram_used_bytes, g.vram_total_bytes))
+                .or(igpu_vram),
             gpu_asleep: asleep,
             nvidia_unavailable: unavailable,
             disk_per_s,
@@ -500,13 +507,20 @@ impl Reader {
     }
 }
 
-fn igpu_total(r: IgpuReading, dedicated: u64) -> Igpu {
+fn igpu_total(r: IgpuReading, dedicated: u64, vram: bool) -> Igpu {
     Igpu {
         vendor: r.vendor.into(),
         percent: r.usage.busy_percent as f32,
         whole_device: r.usage.whole_device,
         dedicated,
+        vram,
     }
+}
+
+/// The Intel or AMD card's memory in use and size for the VRAM bar, when it has one and there is
+/// no NVIDIA GPU to take the bar.
+fn vram_of_igpu(nvidia: bool, igpu: Option<&IgpuReading>) -> Option<(u64, u64)> {
+    igpu.filter(|_| !nvidia)?.vram
 }
 
 /// The arguments joined by spaces, each one in the folder `home` starting with `~` instead.

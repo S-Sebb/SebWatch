@@ -4,20 +4,23 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::disk::{Folder, Mount, Progress, Space};
 use crate::host::Host;
 use crate::model::{
-    AppName, CLOSED_APPS, Capabilities, CpuIoSample, GroupKey, Igpu, Labels, MemorySnapshot,
-    Nvidia, ProcessRow, ProcessSample, SERVICE_ICON, Totals, Zswap,
+    AppName, CLOSED_APPS, Capabilities, CpuIoSample, GroupKey, Igpu, IgpuAppUsage, IgpuUsage,
+    Labels, MemorySnapshot, Nvidia, NvidiaGpu, NvidiaUsage, ProcessRow, ProcessSample,
+    SERVICE_ICON, Totals, Zswap,
 };
 use crate::net;
 
 use super::apps::{self, Extra, Service};
+use super::gpu::{self, Adapter, Card, GpuQuery};
 use super::memory::{self, Counters, Performance};
 use super::naming;
 use super::ntprocess::{self, NtProcess};
+use super::pdh::Lazy;
 
 pub struct Windows {
     /// Drive letters and their devices, for image paths.
@@ -29,18 +32,38 @@ pub struct Windows {
     groups: HashMap<u32, GroupKey>,
     /// Names and icons read from programs' files and packages, which don't change.
     names: HashMap<GroupKey, AppName>,
-    pdh: Pdh,
+    /// The page lists: without them memory isn't split by app.
+    pdh: Lazy<Counters>,
+    gpu: Lazy<Gpu>,
     /// `GetPerformanceInfo` as the last memory reading read it, for the page file and commit.
     perf: Option<Performance>,
 }
 
-/// The PDH query of the page lists, built on the first reading: building it takes up to a
-/// second, so a failed build isn't tried again and memory isn't split by app.
-enum Pdh {
-    NotBuilt,
-    Built(Counters),
-    Failed,
+/// The GPUs and their counters; never built on a machine without a hardware GPU.
+struct Gpu {
+    adapters: Vec<Adapter>,
+    query: GpuQuery,
+    /// The last reading and when it was taken, shared by the NVIDIA and the other card's.
+    last: Option<(Instant, Vec<Card>)>,
 }
+
+impl Gpu {
+    fn new() -> io::Result<Self> {
+        // DXGI's list doesn't change while the app runs, short of a card plugged in.
+        let adapters = gpu::adapters()?;
+        if adapters.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no GPU"));
+        }
+        Ok(Self {
+            adapters,
+            query: GpuQuery::new()?,
+            last: None,
+        })
+    }
+}
+
+/// How long a GPU reading serves both of a refresh's calls.
+const GPU_FRESH: Duration = Duration::from_millis(500);
 
 /// What doesn't change while a process runs.
 struct Known {
@@ -101,6 +124,26 @@ impl Windows {
         }
         self.groups = apps::group(&self.table, &extra);
         Ok(())
+    }
+
+    /// Every card's use, read anew unless the last reading is from this refresh.
+    fn cards(&mut self) -> Vec<Card> {
+        let Ok(g) = self.gpu.get(Gpu::new) else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        match &g.last {
+            Some((at, cards)) if now - *at < GPU_FRESH => cards.clone(),
+            _ => {
+                let cards = g
+                    .query
+                    .read()
+                    .map(|c| gpu::cards(&g.adapters, &c, &self.groups))
+                    .unwrap_or_default();
+                g.last = Some((now, cards.clone()));
+                cards
+            }
+        }
     }
 
     /// The last table read.
@@ -212,14 +255,15 @@ impl Host for Windows {
             table: Vec::new(),
             groups: HashMap::new(),
             names: HashMap::new(),
-            pdh: Pdh::NotBuilt,
+            pdh: Lazy::NotBuilt,
+            gpu: Lazy::NotBuilt,
             perf: None,
         }
     }
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            splits_by_app: !matches!(self.pdh, Pdh::Failed),
+            splits_by_app: !self.pdh.failed(),
             app_swap_and_cache: false,
             // Until their readers land (#117).
             cpu_io: false,
@@ -230,19 +274,7 @@ impl Host for Windows {
     fn memory(&mut self) -> io::Result<MemorySnapshot> {
         self.refresh()?;
         let perf = *self.perf.insert(memory::performance()?);
-        if let Pdh::NotBuilt = self.pdh {
-            match Counters::new() {
-                Ok(counters) => self.pdh = Pdh::Built(counters),
-                Err(e) => {
-                    self.pdh = Pdh::Failed;
-                    return Err(e);
-                }
-            }
-        }
-        let Pdh::Built(counters) = &mut self.pdh else {
-            return Err(io::Error::other("memory isn't split by app"));
-        };
-        let system = counters.system(&perf)?;
+        let system = self.pdh.get(Counters::new)?.system(&perf)?;
         Ok(memory::snapshot(&self.table, &self.groups, &system))
     }
 
@@ -312,12 +344,60 @@ impl Host for Windows {
         None
     }
 
+    /// Never asleep: the counters don't wake it, so they are read whatever its state.
     fn nvidia(&mut self, _window: Duration) -> Option<Nvidia> {
-        None
+        let card = self
+            .cards()
+            .into_iter()
+            .find(|c| c.adapter.vendor == gpu::NVIDIA)?;
+        Some(Nvidia::Awake(NvidiaGpu {
+            vram_used_bytes: card.dedicated_used,
+            vram_total_bytes: card.adapter.dedicated,
+            utilization_percent: Some(card.busy_percent.round() as u32),
+            apps: card
+                .apps
+                .into_iter()
+                .map(|(group, u)| {
+                    let usage = NvidiaUsage {
+                        vram_bytes: u.dedicated,
+                        sm_percent: u.busy_percent,
+                    };
+                    (group, usage)
+                })
+                .collect(),
+        }))
     }
 
+    /// The Intel or AMD card with the most memory of its own: a discrete one over the
+    /// integrated.
     fn igpu(&mut self) -> Option<Igpu> {
-        None
+        let card = self
+            .cards()
+            .into_iter()
+            .filter(|c| c.adapter.other_vendor().is_some())
+            .max_by_key(|c| c.adapter.dedicated)?;
+        let size = card.adapter.dedicated;
+        Some(Igpu {
+            vendor: card.adapter.other_vendor()?,
+            usage: IgpuUsage {
+                busy_percent: card.busy_percent,
+                whole_device: true,
+                apps: card
+                    .apps
+                    .into_iter()
+                    .map(|(group, u)| {
+                        let usage = IgpuAppUsage {
+                            busy_percent: u.busy_percent,
+                            memory_bytes: u.dedicated + u.shared,
+                            dedicated_bytes: u.dedicated,
+                        };
+                        (group, usage)
+                    })
+                    .collect(),
+            },
+            unreadable: Default::default(),
+            vram: (size >= gpu::VRAM_BAR_MIN).then_some((card.dedicated_used, size)),
+        })
     }
 
     fn net(&mut self) -> io::Result<net::Counters> {

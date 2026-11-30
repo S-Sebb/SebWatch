@@ -43,6 +43,9 @@ jobs:
       # The memory split on a real Windows: the parts sum to total RAM.
       - name: Memory accounting
         run: cargo run -p sebwatch-core --example windows_memory
+      # The GPU reader on a machine without a GPU: the Basic Render Driver is skipped, nothing fails.
+      - name: GPU reading
+        run: cargo run -p sebwatch-core --example windows_gpu 3
       - name: Logs
         if: failure()
         shell: bash

@@ -351,6 +351,44 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
     processes, and every process every 15th refresh (30 s), so a running process that opens the
     GPU late shows within 30 s; a refresh otherwise takes about 3 ms.
 
+### GPU on Windows (`crates/core/src/windows/gpu.rs`)
+
+Every vendor is read the same way, from the counters Task Manager shows, through one PDH query
+of four wildcard counters (`windows/pdh.rs`, shared with memory). DXGI `EnumAdapters1` lists the
+cards once: vendor (`VendorId`: 0x10DE NVIDIA, 0x8086 Intel, 0x1002 AMD), `DedicatedVideoMemory`
+and the LUID, which joins each counter instance (`pid_<pid>_luid_0x<high>_0x<low>_phys_<n>…`) to
+its card. Microsoft's Basic Render Driver (the software flag, vendor 0x1414) is skipped. The
+NVIDIA card fills the NVIDIA column, tile and VRAM bar; the Intel or AMD card with the most
+dedicated memory fills the Intel (or AMD) column and tile.
+
+| Figure | Windows (Linux: see above) |
+|---|---|
+| GPU % per app | PDH `GPU Engine(*)\Utilization Percentage`, summed over the app's processes per engine (physical adapter and engine number); the busiest engine, as on Linux |
+| GPU tile | the same over every process on the card, kernel's included: its busiest engine, as Task Manager's GPU graph |
+| VRAM per app | PDH `GPU Process Memory(*)\Dedicated Usage` summed over the app's processes. NVML under WDDM gives no per-process memory (`n/a` for every process, #110), so it isn't used |
+| Intel or AMD memory per app | `Dedicated Usage` plus `Shared Usage` (RAM the card reaches) of the same counter set |
+| VRAM used / total | PDH `GPU Adapter Memory(*)\Dedicated Usage` of the card; DXGI `DedicatedVideoMemory`, which leaves out what the driver reserves (5955 MiB on a 6 GB RTX 2060) |
+
+- **VRAM bar from 1 GB.** The NVIDIA card's dedicated memory is the VRAM bar, as on Linux.
+  Without an NVIDIA card, an Intel or AMD card with at least 1 GB of dedicated memory takes the
+  VRAM bar instead of its own memory bar, titled "AMD GPU" (or "Intel GPU"), its apps' VRAM their
+  dedicated usage. An integrated GPU's few hundred MB of "dedicated" memory (128 MB on an Intel
+  UHD) is a carve-out of RAM and gets no VRAM bar (Seb's decision, #64).
+- **A sleeping GPU.** These counters don't wake a card: an Intel UHD in D3 stayed in D3 through
+  30 reads 600 ms apart, power state sampled every 200 ms (YukaROG, 2026-11-30;
+  `scripts/test-windows-gpu.ps1`). So every card is read each refresh and the window never says
+  "asleep" on Windows. Whether they wake a sleeping NVIDIA dGPU isn't measured: YukaROG's RTX
+  2060 drives the display and stayed in D0. NVML isn't loaded at all: nothing shown needs it
+  (power is shown nowhere), and its init can wake a dGPU.
+- **Checked** on YukaROG (Windows 11, RTX 2060 and Intel UHD, 2026-11-30) against Windows' own
+  counters read just after: VRAM in use 861 MiB against Windows' 861, the apps' VRAM 1302 MiB
+  against 1306 for every process on every card (the kernel's processes are in no app), busy %
+  equal (idle). `scripts/test-windows-gpu.ps1` runs these checks.
+- **Cost**: building the query and listing the cards takes about 130 ms once, on the first
+  reading; with 534 engine instances a reading then takes about 9 ms (PDH re-expands the
+  wildcards at each collect, so processes started since show up at once) and 1.5 MB. A card
+  without counters, or no hardware GPU, isn't tried again.
+
 ## Disk space by folder (`crates/core/src/linux/disk.rs`, `crates/app/src/disk.rs`)
 
 The Disk page (#96).
@@ -487,7 +525,8 @@ opened then and held, so a PID reused later is never touched.
 
   The lines above "Most in swap" are a list of key and value rows (`InfoRow`), so another
   platform can give its own.
-- **VRAM bar** (NVIDIA only, from NVML, `nvidia.rs`): the five biggest apps by VRAM (each app's
+- **VRAM bar** (NVIDIA, from NVML, `nvidia.rs`; on Windows also an Intel or AMD card of at least
+  1 GB, from PDH, see GPU on Windows): the five biggest apps by VRAM (each app's
   processes summed over its groups), Other apps, Driver and other (used VRAM minus every app's:
   the driver, contexts and processes NVML doesn't list) and Free (total minus used). Apps without
   VRAM are left out. A sleeping GPU isn't read, so its bar shows empty with "GPU asleep"; without
