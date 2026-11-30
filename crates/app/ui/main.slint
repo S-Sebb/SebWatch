@@ -4015,7 +4015,8 @@ export component MainWindow inherits Window {
     // A page that scrolls starts its cards lower in SebChat than in Breeze, 9 px (7 px maximised):
     // its outline and 44 px title bar take more than the 10 px less padding gives back. Then the
     // top card is that much shorter, from the tiles' graphs and the bars' pages (their gaps and
-    // 270 px floor), so the Apps card's search line sits where Breeze's does (#134). Set on
+    // 270 px floor; the GPU page's gap closes and its bars take 28 px, room for Nunito's taller
+    // legend lines), so the Apps card's search line sits where Breeze's does (#134). Set on
     // changes, not bound: the page's height decides it and it decides the page's height.
     property <length> short-by: Theme.picnic ? body.inner-y + title-bar.height - 40px - (WindowFrame.maximized ? 0 : 1px) : 0;
     property <length> squeeze;
@@ -4233,18 +4234,18 @@ export component MainWindow inherits Window {
                                         accessible-label: "GPU";
                                         if root.has-vram: BarView {
                                             bar: root.vram;
-                                            bar-height: 34px;
+                                            bar-height: root.squeeze > 0 ? 28px : 34px;
                                             picked(key) => {
                                                 root.pick-section(key);
                                             }
                                         }
                                         if root.has-vram && root.has-igpu: Rectangle {
-                                            min-height: 18px - root.squeeze;
+                                            min-height: root.squeeze > 0 ? 0 : 18px;
                                             vertical-stretch: 1;
                                         }
                                         if root.has-igpu: BarView {
                                             bar: root.igpu-memory;
-                                            bar-height: 34px;
+                                            bar-height: root.squeeze > 0 ? 28px : 34px;
                                             picked(key) => {
                                                 root.pick-section(key);
                                             }
