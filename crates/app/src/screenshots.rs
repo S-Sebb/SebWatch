@@ -204,7 +204,7 @@ fn screenshots() {
         shot.save(&shot.render(), &dir.join(format!("app-{name}.png")));
 
         // The RAM bar's leftover, then the expanded app's leftover row: five rows below the
-        // app's row, found by its swatch (the lowest pixel of its colour near the left edge).
+        // app's row (the four processes with their details lines), found by its swatch (the lowest pixel of its colour near the left edge).
         let kernel = ui.global::<Theme>().get_kernel();
         shot.pointer(4.0, 4.0, false);
         let (start, end) = run_in_row(&first, shot.width, kernel, y);
@@ -226,7 +226,7 @@ fn screenshots() {
         shot.pointer(4.0, 4.0, false);
         shot.pointer(
             300.0,
-            (swatch as u32 / shot.width) as f32 + 5.0 * row,
+            (swatch as u32 / shot.width) as f32 + 5.0 * row + 4.0 * 16.0,
             false,
         );
         shot.wait(Duration::from_millis(800));

@@ -27,6 +27,12 @@ pub struct Reader {
     gpu: Option<(Instant, Nvidia)>,
     /// The Intel or AMD GPU, if there is one.
     igpu: Option<IgpuReader>,
+    /// Process details: when the system booted (`processes::boot_time`), this user's ID and home
+    /// folder, and the names of the users seen.
+    boot_time: Option<u64>,
+    uid: u32,
+    home: String,
+    users: HashMap<u32, String>,
 }
 
 struct IgpuReader {
@@ -142,6 +148,11 @@ impl Reader {
             split: memory::splits_by_app(Path::new(CGROUP_ROOT)),
             gpu: None,
             igpu: IgpuReader::new(),
+            boot_time: processes::boot_time(Path::new(PROC_ROOT)),
+            // SAFETY: getuid has no preconditions and cannot fail.
+            uid: unsafe { libc::getuid() },
+            home: std::env::var("HOME").unwrap_or_default(),
+            users: HashMap::new(),
         }
     }
 
@@ -181,6 +192,28 @@ impl Reader {
     }
 
     /// `expanded` holds the keys of the apps whose processes are shown.
+    /// A process's details line: "<user> · started <when> · <command line>", the user only when
+    /// not this one, the home folder as `~`. A kernel thread has no command line.
+    fn details(&mut self, p: &processes::ProcessRow) -> String {
+        let mut parts = Vec::new();
+        if let Some(uid) = p.uid.filter(|&u| u != self.uid) {
+            parts.push(
+                self.users
+                    .entry(uid)
+                    .or_insert_with(|| user_name(uid))
+                    .clone(),
+            );
+        }
+        if let Some(boot) = self.boot_time {
+            let at = processes::started_at(boot, p.start_time);
+            parts.push(format!("started {}", crate::clock::started(at as i64)));
+        }
+        if !p.cmdline.is_empty() {
+            parts.push(home_as_tilde(&p.cmdline, &self.home));
+        }
+        parts.join(" · ")
+    }
+
     pub fn read(&mut self, interval: Duration, expanded: &HashSet<String>) -> io::Result<Snapshot> {
         if !self.split {
             return self.read_unsplit(interval);
@@ -253,6 +286,7 @@ impl Reader {
                             group: true,
                             name: leaf_name(&group.path),
                             detail: String::new(),
+                            details: String::new(),
                             ram: Some(group.ram),
                             swap: Some(group.swap),
                             cpu: group.cpu_cores as f32,
@@ -263,6 +297,7 @@ impl Reader {
                         group: false,
                         name: p.name.clone(),
                         detail: p.pid.to_string(),
+                        details: self.details(p),
                         ram: p.ram,
                         swap: p.swap,
                         cpu: p.cpu_cores as f32,
@@ -453,6 +488,37 @@ fn pids(group: &Path) -> Vec<u32> {
         .collect()
 }
 
+/// `command` with every argument that starts with the folder `home` starting with `~` instead.
+fn home_as_tilde(command: &str, home: &str) -> String {
+    if home.is_empty() {
+        return command.to_owned();
+    }
+    command
+        .split(' ')
+        .map(|arg| match arg.strip_prefix(home) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+            _ => arg.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The name of user `uid`, or the number when it has none.
+fn user_name(uid: u32) -> String {
+    let mut buf = vec![0 as libc::c_char; 1024];
+    // SAFETY: zeroed is a valid `passwd`; `getpwuid_r` writes only to it, `buf` (of the length
+    // given) and `found`, and the name it points to lives in `buf`.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    let ok = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
+    if ok != 0 || found.is_null() {
+        return uid.to_string();
+    }
+    unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Full name of a group's first process, for naming emulators and `systemd-run` units.
 fn main_process(pid: u32) -> Option<String> {
     let dir = Path::new(PROC_ROOT).join(pid.to_string());
@@ -494,7 +560,7 @@ mod tests {
 
     use sebwatch_core::nvidia::{AppUsage, Gpu, Nvidia};
 
-    use super::{nvml_due, sum_known};
+    use super::{home_as_tilde, nvml_due, sum_known};
 
     #[test]
     fn an_idle_gpu_is_read_every_10_s_and_a_used_or_asleep_one_every_refresh() {
@@ -526,5 +592,16 @@ mod tests {
         assert_eq!(sum_known([Some(1), None, Some(2)].into_iter()), Some(3));
         assert_eq!(sum_known([None, None].into_iter()), None);
         assert_eq!(sum_known([Some(0)].into_iter()), Some(0));
+    }
+
+    #[test]
+    fn only_arguments_in_the_home_folder_start_with_a_tilde() {
+        assert_eq!(
+            home_as_tilde(
+                "python3 /home/seb/x.py /home/sebastian/y /tmp/home/seb --dir=/home/seb /home/seb",
+                "/home/seb"
+            ),
+            "python3 ~/x.py /home/sebastian/y /tmp/home/seb --dir=/home/seb ~"
+        );
     }
 }

@@ -105,6 +105,10 @@ export struct Row {
     key: string,
     name: string,
     detail: string,
+    // A process's second line, under its name: user, start and command line. Empty for none.
+    details: string,
+    // How many rows above it have a details line, for the rows' heights.
+    taller-before: int,
     // The app's colour in the bars, or -1 when it has none.
     series: int,
     icon: image,
@@ -1497,19 +1501,21 @@ component RowView inherits Rectangle {
     // The focused remainder row holds its explanation as a second line, below the figures.
     property <bool> show-tip: self.focused && self.entry.tip != "";
     property <length> line: Theme.picnic ? 31px : 28px;
+    // The details line under a process's name adds the table's `details-extra`.
+    property <length> lines: self.entry.details == "" ? self.line : self.line + 16px;
     // Where the list shows the row: from `pin` (its sideways scroll), `visible-width` wide.
     in property <length> pin;
     in property <length> visible-width;
     // The name column with the row's left padding; the values and the right padding take the rest.
     property <length> name-width: self.width - Columns.total - 8px;
-    height: self.show-tip ? self.line + tip.preferred-height + 6px : self.line;
+    height: self.show-tip ? self.lines + tip.preferred-height + 6px : self.lines;
     opacity: self.entry.ended ? 0.55 : 1;
     background: self.selected ? Theme.selection : Math.mod(self.index, 2) == 1 && !Theme.picnic ? Theme.alt : transparent;
     accessible-role: list-item;
     accessible-label: self.entry.detail == "" ? self.entry.name : self.entry.name + " " + self.entry.detail;
     // AT-SPI (AccessKit 0.24) passes on neither text values nor the expanded state, so the
     // description says both, then the tooltip.
-    accessible-description: (!self.top ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + Columns.titles[0] + " " + self.entry.ram + ", " + Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " + Columns.titles[3] + " " + self.entry.cpu + ", " + Columns.titles[4] + " " + self.entry.disk + ", " + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[7] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
+    accessible-description: (!self.top ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + (self.entry.details == "" ? "" : self.entry.details + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " + Columns.titles[3] + " " + self.entry.cpu + ", " + Columns.titles[4] + " " + self.entry.disk + ", " + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[7] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
     accessible-expandable: self.top;
     accessible-expanded: self.entry.expanded;
     accessible-item-selectable: true;
@@ -1663,9 +1669,24 @@ component RowView inherits Rectangle {
         background: Theme.line;
     }
 
+    // Spans the whole visible row, under the values too.
+    Muted {
+        x: root.pin + 8px + 74px + (root.entry.depth - 1) * 16px;
+        y: root.line - 6px;
+        width: root.visible-width - (8px + 74px + (root.entry.depth - 1) * 16px) - 16px;
+        height: 18px;
+        visible: root.entry.details != "";
+        text: root.entry.details;
+        color: root.muted;
+        font-size: Theme.small;
+        overflow: elide;
+        // Already in the row's description.
+        accessible-role: none;
+    }
+
     tip := Label {
         x: root.pin + 8px + 74px;
-        y: root.line - 2px;
+        y: root.lines - 2px;
         width: root.visible-width - 8px - 74px - 16px;
         visible: root.show-tip;
         text: root.show-tip ? root.entry.tip : "";
@@ -1910,6 +1931,8 @@ component Table {
         about: self.column == 0 ? Columns.name-about : Columns.abouts[self.column - 1],
     };
     property <length> row-height: Theme.picnic ? 31px : 28px;
+    // What a process's details line adds to its row (`RowView.lines`).
+    property <length> details-extra: 16px;
 
     // Scrolls the focused row into view.
     function reveal() {
@@ -1934,15 +1957,16 @@ component Table {
         view.absolute-position.y + root.row-y(i) + view.content-y
     }
 
-    // Every row is `row-height` high but the focused remainder row, `tall`, which shows its
-    // explanation below (`RowView.show-tip`) and reports the extra height.
+    // Every row is `row-height` high but a process with a details line (`details-extra` more) and
+    // the focused remainder row, `tall`, which shows its explanation below (`RowView.show-tip`)
+    // and reports the extra height.
     property <int> tall: root.current >= 0 && scope.has-focus && root.keyboard && root.rows[root.current].tip != "" ? root.current : -1;
     property <length> tall-extra;
     pure function row-y(i: int) -> length {
-        i * root.row-height + (root.tall >= 0 && root.tall < i ? root.tall-extra : 0)
+        i * root.row-height + root.rows[i].taller-before * root.details-extra + (root.tall >= 0 && root.tall < i ? root.tall-extra : 0)
     }
     public pure function row-h(i: int) -> length {
-        root.row-height + (i == root.tall ? root.tall-extra : 0)
+        root.row-height + (root.rows[i].details == "" ? 0 : root.details-extra) + (i == root.tall ? root.tall-extra : 0)
     }
 
     function press(key: TableKey) {
@@ -2283,7 +2307,7 @@ component Table {
                 if (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) && root.current >= 0 {
                     root.keyboard = true;
                     root.reveal();
-                    root.open-menu(root.current, 120px, self.y + (root.current + 1) * root.row-height + view.content-y);
+                    root.open-menu(root.current, 120px, self.y + root.row-y(root.current) + root.row-h(root.current) + view.content-y);
                     return accept;
                 }
                 if event.text == Key.UpArrow {
@@ -2322,7 +2346,7 @@ component Table {
                     focused: i == root.current && scope.has-focus && root.keyboard;
                     changed height => {
                         if self.focused {
-                            root.tall-extra = self.height - root.row-height;
+                            root.tall-extra = self.height - root.row-height - (row.details == "" ? 0 : root.details-extra);
                         }
                     }
                     clicked => {
@@ -2411,7 +2435,7 @@ component Table {
             }
             NameEdge {
                 x: root.name-width;
-                height: min(parent.height, root.rows.length * root.row-height + view.content-y);
+                height: min(parent.height, (root.rows.length == 0 ? 0 : root.row-y(root.rows.length - 1) + root.row-h(root.rows.length - 1)) + view.content-y);
                 visible: root.overflows;
                 scrolled: root.scrolled;
             }
