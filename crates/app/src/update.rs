@@ -291,11 +291,7 @@ fn unique(stem: &str) -> String {
 
 /// A file only this process made: fails if `path` exists, so nobody else's file or link is used.
 fn create_new(path: &Path) -> Result<std::fs::File, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    crate::platform::files::private_file(std::fs::OpenOptions::new().write(true).create_new(true))
         .open(path)
         .map_err(|e| format!("Can't create {}: {e}.", path.display()))
 }
@@ -303,9 +299,7 @@ fn create_new(path: &Path) -> Result<std::fs::File, String> {
 /// A folder only this user can enter, made new: fails if `path` exists, so a folder another user
 /// made first is never used to hold what root installs.
 fn create_private(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
+    crate::platform::files::private_dir(&mut std::fs::DirBuilder::new())
         .create(path)
         .map_err(|e| format!("Can't create {}: {e}.", path.display()))
 }
@@ -314,14 +308,10 @@ fn create_private(path: &Path) -> Result<(), String> {
 /// Made if missing: a fresh user cache has no folder yet.
 fn staging_root() -> Result<PathBuf, String> {
     // An empty variable counts as unset, as the XDG spec says.
-    let var = |name| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let root = var("XDG_RUNTIME_DIR")
-        .or_else(|| var("XDG_CACHE_HOME"))
-        .or_else(|| var("HOME").map(|home| home.join(".cache")))
+    let root = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(crate::platform::files::cache_dir)
         .ok_or("No runtime or cache folder to download into.")?;
     std::fs::create_dir_all(&root).map_err(|e| format!("Can't create {}: {e}.", root.display()))?;
     Ok(root)
@@ -375,8 +365,7 @@ pub fn install(
             let swapped = download(asset, &mut file, &downloading)
                 .and_then(|sha256| verify(&sha256, &sums, &name))
                 .and_then(|()| {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(std::fs::Permissions::from_mode(0o755))
+                    crate::platform::files::make_executable(&file)
                         .and_then(|()| std::fs::rename(&part, running))
                         .map_err(|e| format!("Can't replace {}: {e}.", running.display()))
                 });
@@ -511,7 +500,6 @@ pub fn open_release_page() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn newer_compares_numbers_not_text() {
@@ -576,241 +564,249 @@ mod tests {
         assert_eq!(listed(sums, "other"), None);
     }
 
-    /// A release in a folder, served to curl as file:// URLs: `releases/latest` and its assets.
-    struct Fake {
-        dir: PathBuf,
-    }
+    /// Installing an rpm through pkexec and dnf, or swapping an AppImage: Linux's.
+    #[cfg(target_os = "linux")]
+    mod installs {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
 
-    impl Fake {
-        fn new(test: &str, version: &str, assets: &[(&str, &[u8])], sums: &str) -> Fake {
-            let dir = std::env::temp_dir().join(format!("sebwatch-{test}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(dir.join("releases/tags")).unwrap();
-            std::fs::create_dir_all(dir.join("assets")).unwrap();
-            let mut listed = Vec::new();
-            for (name, bytes) in assets.iter().chain([&(SUMS, sums.as_bytes())]) {
-                let file = dir.join("assets").join(name);
-                std::fs::write(&file, bytes).unwrap();
-                listed.push(serde_json::json!({
-                    "name": name,
-                    "browser_download_url": format!("file://{}", file.display()),
-                    "size": bytes.len(),
-                }));
+        /// A release in a folder, served to curl as file:// URLs: `releases/latest` and its assets.
+        struct Fake {
+            dir: PathBuf,
+        }
+
+        impl Fake {
+            fn new(test: &str, version: &str, assets: &[(&str, &[u8])], sums: &str) -> Fake {
+                let dir =
+                    std::env::temp_dir().join(format!("sebwatch-{test}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(dir.join("releases/tags")).unwrap();
+                std::fs::create_dir_all(dir.join("assets")).unwrap();
+                let mut listed = Vec::new();
+                for (name, bytes) in assets.iter().chain([&(SUMS, sums.as_bytes())]) {
+                    let file = dir.join("assets").join(name);
+                    std::fs::write(&file, bytes).unwrap();
+                    listed.push(serde_json::json!({
+                        "name": name,
+                        "browser_download_url": format!("file://{}", file.display()),
+                        "size": bytes.len(),
+                    }));
+                }
+                let json = serde_json::json!({
+                    "tag_name": format!("v{version}"),
+                    "body": "## New\r\n\r\n- **Updates.** One click.\r\n",
+                    "assets": listed,
+                });
+                std::fs::write(dir.join("releases/latest"), json.to_string()).unwrap();
+                std::fs::write(
+                    dir.join(format!("releases/tags/v{version}")),
+                    json.to_string(),
+                )
+                .unwrap();
+                Fake { dir }
             }
-            let json = serde_json::json!({
-                "tag_name": format!("v{version}"),
-                "body": "## New\r\n\r\n- **Updates.** One click.\r\n",
-                "assets": listed,
-            });
-            std::fs::write(dir.join("releases/latest"), json.to_string()).unwrap();
+
+            fn api(&self) -> String {
+                format!("file://{}", self.dir.display())
+            }
+        }
+
+        impl Drop for Fake {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        fn sum(bytes: &[u8]) -> String {
+            hex(&Sha256::digest(bytes))
+        }
+
+        const NEW: &[u8] = b"#!/bin/sh\necho 0.3.0\n";
+
+        /// The running AppImage, `old` inside, in a folder of its own.
+        fn running(fake: &Fake) -> PathBuf {
+            let folder = fake.dir.join("Apps");
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join("SebWatch-0.2.1-x86_64.AppImage");
+            std::fs::write(&file, b"#!/bin/sh\necho 0.2.1\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file
+        }
+
+        #[test]
+        fn appimage_update_swaps_in_the_new_release() {
+            let name = "SebWatch-0.3.0-x86_64.AppImage";
+            let fake = Fake::new(
+                "swap",
+                "0.3.0",
+                &[(name, NEW)],
+                &format!("{}  {name}\n", sum(NEW)),
+            );
+            let release = latest(&fake.api()).unwrap();
+            assert_eq!(release.version, "0.3.0");
+            assert_eq!(release.notes, "## New\n\n- **Updates.** One click.\n");
+            assert!(newer(&release.version, "0.2.1"));
+            assert_eq!(tagged(&fake.api(), "0.3.0").unwrap(), release);
+
+            let file = running(&fake);
+            let steps = std::cell::RefCell::new(Vec::new());
+            let at = Install::AppImage(file.clone());
+            install(&release, &at, PKEXEC, &|step| steps.borrow_mut().push(step)).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), NEW);
+            let output = Command::new("sh").arg(&file).output().unwrap();
+            assert_eq!(output.stdout, b"0.3.0\n");
+            // Only the swapped-in file is left in its folder.
+            assert_eq!(
+                std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+                1
+            );
+            assert!(
+                steps
+                    .borrow()
+                    .iter()
+                    .all(|s| matches!(s, Step::Downloading(_)))
+            );
+            assert_eq!(at.program(), Some(file));
+        }
+
+        #[test]
+        fn checksum_mismatch_changes_nothing() {
+            let name = "SebWatch-0.3.0-x86_64.AppImage";
+            let fake = Fake::new(
+                "mismatch",
+                "0.3.0",
+                &[(name, NEW)],
+                &format!("{}  {name}\n", sum(b"other")),
+            );
+            let release = latest(&fake.api()).unwrap();
+            let file = running(&fake);
+            let failed = install(&release, &Install::AppImage(file.clone()), PKEXEC, &|_| {});
+            assert_eq!(
+                failed,
+                Err(Failure::Failed(
+                    "The download didn't match its checksum, so nothing was changed.".into()
+                ))
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"#!/bin/sh\necho 0.2.1\n");
+            assert_eq!(
+                std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+                1
+            );
+        }
+
+        /// The rpm path with a stub in place of pkexec, which records what it was asked to run.
+        #[test]
+        fn rpm_update_runs_dnf_through_pkexec() {
+            let name = "sebwatch-0.3.0-1.x86_64.rpm";
+            let rpm = b"not really an rpm";
+            let fake = Fake::new(
+                "rpm",
+                "0.3.0",
+                &[(name, rpm)],
+                &format!("{}  {name}\n", sum(rpm)),
+            );
+            let release = latest(&fake.api()).unwrap();
+            let log = fake.dir.join("pkexec.log");
+            let stub = fake.dir.join("pkexec");
+            // Records its arguments and a copy of the package, then answers as dnf would.
             std::fs::write(
-                dir.join(format!("releases/tags/v{version}")),
-                json.to_string(),
+                &stub,
+                format!(
+                    "#!/bin/sh\necho \"$@\" > {log}\ncp \"$4\" {log}.rpm\n\
+                 stat -c %a \"$(dirname \"$4\")\" > {log}.mode\necho Installing\n",
+                    log = log.display()
+                ),
             )
             .unwrap();
-            Fake { dir }
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Run by sh rather than executed: a file just written can't be run while another test's
+            // fork still holds it open for writing (ETXTBSY).
+            let stub = ["sh", stub.to_str().unwrap()];
+
+            let steps = std::cell::RefCell::new(Vec::new());
+            install(&release, &Install::Rpm, &stub, &|step| {
+                steps.borrow_mut().push(step)
+            })
+            .unwrap();
+            let args = std::fs::read_to_string(&log).unwrap();
+            assert!(args.starts_with("dnf install -y /"), "{args}");
+            assert!(args.trim_end().ends_with(name), "{args}");
+            assert_eq!(
+                std::fs::read(format!("{}.rpm", log.display())).unwrap(),
+                rpm
+            );
+            // Staged in a private folder of the user's own, not in /tmp.
+            assert!(!args.contains(" /tmp/"), "{args}");
+            let mode = std::fs::read_to_string(format!("{}.mode", log.display())).unwrap();
+            assert_eq!(mode.trim(), "700");
+            let steps = steps.borrow();
+            assert_eq!(steps[steps.len() - 2..], [Step::Password, Step::Installing]);
+            // The downloaded package doesn't stay behind.
+            assert!(!Path::new(args.trim_end().split(' ').nth(3).unwrap()).exists());
+
+            // The prompt dismissed: pkexec exits with 126.
+            std::fs::write(fake.dir.join("pkexec"), "#!/bin/sh\nexit 126\n").unwrap();
+            assert_eq!(
+                install(&release, &Install::Rpm, &stub, &|_| {}),
+                Err(Failure::Cancelled)
+            );
+            // 127 from pkexec says so; dnf's own 127 is dnf's failure.
+            let pkexec =
+                "echo 'Error executing command as another user: Not authorized' >&2\nexit 127";
+            std::fs::write(fake.dir.join("pkexec"), pkexec).unwrap();
+            assert_eq!(
+                install(&release, &Install::Rpm, &stub, &|_| {}),
+                Err(Failure::Failed(
+                    "The password wasn't accepted, so nothing was changed.".into()
+                ))
+            );
+            std::fs::write(fake.dir.join("pkexec"), "echo 'No match' >&2\nexit 127").unwrap();
+            assert_eq!(
+                install(&release, &Install::Rpm, &stub, &|_| {}),
+                Err(Failure::Failed("dnf couldn't install it: No match.".into()))
+            );
         }
 
-        fn api(&self) -> String {
-            format!("file://{}", self.dir.display())
+        #[test]
+        fn staging_refuses_what_exists_already() {
+            let dir = std::env::temp_dir().join(unique("sebwatch-staging-test"));
+            // Another user's folder made first, or a file or link planted at the name.
+            create_private(&dir).unwrap();
+            assert!(create_private(&dir).is_err());
+            let file = dir.join("sebwatch.rpm");
+            create_new(&file).unwrap();
+            assert!(create_new(&file).is_err());
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
         }
-    }
 
-    impl Drop for Fake {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    fn sum(bytes: &[u8]) -> String {
-        hex(&Sha256::digest(bytes))
-    }
-
-    const NEW: &[u8] = b"#!/bin/sh\necho 0.3.0\n";
-
-    /// The running AppImage, `old` inside, in a folder of its own.
-    fn running(fake: &Fake) -> PathBuf {
-        let folder = fake.dir.join("Apps");
-        std::fs::create_dir_all(&folder).unwrap();
-        let file = folder.join("SebWatch-0.2.1-x86_64.AppImage");
-        std::fs::write(&file, b"#!/bin/sh\necho 0.2.1\n").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        file
-    }
-
-    #[test]
-    fn appimage_update_swaps_in_the_new_release() {
-        let name = "SebWatch-0.3.0-x86_64.AppImage";
-        let fake = Fake::new(
-            "swap",
-            "0.3.0",
-            &[(name, NEW)],
-            &format!("{}  {name}\n", sum(NEW)),
-        );
-        let release = latest(&fake.api()).unwrap();
-        assert_eq!(release.version, "0.3.0");
-        assert_eq!(release.notes, "## New\n\n- **Updates.** One click.\n");
-        assert!(newer(&release.version, "0.2.1"));
-        assert_eq!(tagged(&fake.api(), "0.3.0").unwrap(), release);
-
-        let file = running(&fake);
-        let steps = std::cell::RefCell::new(Vec::new());
-        let at = Install::AppImage(file.clone());
-        install(&release, &at, PKEXEC, &|step| steps.borrow_mut().push(step)).unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(), NEW);
-        let output = Command::new("sh").arg(&file).output().unwrap();
-        assert_eq!(output.stdout, b"0.3.0\n");
-        // Only the swapped-in file is left in its folder.
-        assert_eq!(
-            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
-            1
-        );
-        assert!(
-            steps
-                .borrow()
-                .iter()
-                .all(|s| matches!(s, Step::Downloading(_)))
-        );
-        assert_eq!(at.program(), Some(file));
-    }
-
-    #[test]
-    fn checksum_mismatch_changes_nothing() {
-        let name = "SebWatch-0.3.0-x86_64.AppImage";
-        let fake = Fake::new(
-            "mismatch",
-            "0.3.0",
-            &[(name, NEW)],
-            &format!("{}  {name}\n", sum(b"other")),
-        );
-        let release = latest(&fake.api()).unwrap();
-        let file = running(&fake);
-        let failed = install(&release, &Install::AppImage(file.clone()), PKEXEC, &|_| {});
-        assert_eq!(
-            failed,
-            Err(Failure::Failed(
-                "The download didn't match its checksum, so nothing was changed.".into()
-            ))
-        );
-        assert_eq!(std::fs::read(&file).unwrap(), b"#!/bin/sh\necho 0.2.1\n");
-        assert_eq!(
-            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
-            1
-        );
-    }
-
-    /// The rpm path with a stub in place of pkexec, which records what it was asked to run.
-    #[test]
-    fn rpm_update_runs_dnf_through_pkexec() {
-        let name = "sebwatch-0.3.0-1.x86_64.rpm";
-        let rpm = b"not really an rpm";
-        let fake = Fake::new(
-            "rpm",
-            "0.3.0",
-            &[(name, rpm)],
-            &format!("{}  {name}\n", sum(rpm)),
-        );
-        let release = latest(&fake.api()).unwrap();
-        let log = fake.dir.join("pkexec.log");
-        let stub = fake.dir.join("pkexec");
-        // Records its arguments and a copy of the package, then answers as dnf would.
-        std::fs::write(
-            &stub,
-            format!(
-                "#!/bin/sh\necho \"$@\" > {log}\ncp \"$4\" {log}.rpm\n\
-                 stat -c %a \"$(dirname \"$4\")\" > {log}.mode\necho Installing\n",
-                log = log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Run by sh rather than executed: a file just written can't be run while another test's
-        // fork still holds it open for writing (ETXTBSY).
-        let stub = ["sh", stub.to_str().unwrap()];
-
-        let steps = std::cell::RefCell::new(Vec::new());
-        install(&release, &Install::Rpm, &stub, &|step| {
-            steps.borrow_mut().push(step)
-        })
-        .unwrap();
-        let args = std::fs::read_to_string(&log).unwrap();
-        assert!(args.starts_with("dnf install -y /"), "{args}");
-        assert!(args.trim_end().ends_with(name), "{args}");
-        assert_eq!(
-            std::fs::read(format!("{}.rpm", log.display())).unwrap(),
-            rpm
-        );
-        // Staged in a private folder of the user's own, not in /tmp.
-        assert!(!args.contains(" /tmp/"), "{args}");
-        let mode = std::fs::read_to_string(format!("{}.mode", log.display())).unwrap();
-        assert_eq!(mode.trim(), "700");
-        let steps = steps.borrow();
-        assert_eq!(steps[steps.len() - 2..], [Step::Password, Step::Installing]);
-        // The downloaded package doesn't stay behind.
-        assert!(!Path::new(args.trim_end().split(' ').nth(3).unwrap()).exists());
-
-        // The prompt dismissed: pkexec exits with 126.
-        std::fs::write(fake.dir.join("pkexec"), "#!/bin/sh\nexit 126\n").unwrap();
-        assert_eq!(
-            install(&release, &Install::Rpm, &stub, &|_| {}),
-            Err(Failure::Cancelled)
-        );
-        // 127 from pkexec says so; dnf's own 127 is dnf's failure.
-        let pkexec = "echo 'Error executing command as another user: Not authorized' >&2\nexit 127";
-        std::fs::write(fake.dir.join("pkexec"), pkexec).unwrap();
-        assert_eq!(
-            install(&release, &Install::Rpm, &stub, &|_| {}),
-            Err(Failure::Failed(
-                "The password wasn't accepted, so nothing was changed.".into()
-            ))
-        );
-        std::fs::write(fake.dir.join("pkexec"), "echo 'No match' >&2\nexit 127").unwrap();
-        assert_eq!(
-            install(&release, &Install::Rpm, &stub, &|_| {}),
-            Err(Failure::Failed("dnf couldn't install it: No match.".into()))
-        );
-    }
-
-    #[test]
-    fn staging_refuses_what_exists_already() {
-        let dir = std::env::temp_dir().join(unique("sebwatch-staging-test"));
-        // Another user's folder made first, or a file or link planted at the name.
-        create_private(&dir).unwrap();
-        assert!(create_private(&dir).is_err());
-        let file = dir.join("sebwatch.rpm");
-        create_new(&file).unwrap();
-        assert!(create_new(&file).is_err());
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A dnf that fills stderr past the pipe's 64 KiB before it ends doesn't stall the update.
-    #[test]
-    fn dnf_flooding_stderr_ends() {
-        let dir = std::env::temp_dir().join(unique("sebwatch-flood-test"));
-        create_private(&dir).unwrap();
-        let stub = dir.join("pkexec");
-        std::fs::write(
+        /// A dnf that fills stderr past the pipe's 64 KiB before it ends doesn't stall the update.
+        #[test]
+        fn dnf_flooding_stderr_ends() {
+            let dir = std::env::temp_dir().join(unique("sebwatch-flood-test"));
+            create_private(&dir).unwrap();
+            let stub = dir.join("pkexec");
+            std::fs::write(
             &stub,
             "#!/bin/sh\nhead -c 1000000 /dev/zero | tr '\\0' x >&2\necho >&2\necho done >&2\nexit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (sent, got) = std::sync::mpsc::channel();
-        let program = stub.to_str().unwrap().to_string();
-        let file = dir.join("x.rpm");
-        std::thread::spawn(move || sent.send(dnf(&file, &["sh", &program], &|_| {})));
-        let result = got
-            .recv_timeout(Duration::from_secs(30))
-            .expect("dnf stalled");
-        assert_eq!(
-            result,
-            Err(Failure::Failed("dnf couldn't install it: done.".into()))
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let (sent, got) = std::sync::mpsc::channel();
+            let program = stub.to_str().unwrap().to_string();
+            let file = dir.join("x.rpm");
+            std::thread::spawn(move || sent.send(dnf(&file, &["sh", &program], &|_| {})));
+            let result = got
+                .recv_timeout(Duration::from_secs(30))
+                .expect("dnf stalled");
+            assert_eq!(
+                result,
+                Err(Failure::Failed("dnf couldn't install it: done.".into()))
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

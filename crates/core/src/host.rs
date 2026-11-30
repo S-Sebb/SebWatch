@@ -81,3 +81,6 @@ pub trait Host {
 
 #[cfg(target_os = "linux")]
 pub type Native = crate::linux::Linux;
+
+#[cfg(windows)]
+pub type Native = crate::windows::Windows;

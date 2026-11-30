@@ -177,7 +177,7 @@ fn add_appimage_launcher(appimage: &str, appdir: &Path) -> std::io::Result<()> {
         icon,
     )?;
     std::fs::create_dir_all(launcher.parent().expect("a folder"))?;
-    let entry = include_str!("../../../packaging/sebwatch.desktop").replace(
+    let entry = include_str!("../../../../../packaging/sebwatch.desktop").replace(
         "Exec=sebwatch",
         &format!("Exec=\"{appimage}\"\n{APPIMAGE_MARK}"),
     );

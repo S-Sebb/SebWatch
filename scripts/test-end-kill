@@ -30,7 +30,7 @@ step end-kill-build 900 cargo test -p sebwatch --no-run
 step end-kill-unit 300 cargo test -p sebwatch --bin sebwatch -- ending:: model::
 step end-kill-pointer 120 cargo test -p sebwatch --bin sebwatch -- --exact screenshots::one_click_acts
 step end-kill-e2e 120 cargo test -p sebwatch --bin sebwatch -- --ignored --exact \
-    ending::tests::ends_and_kills_throwaway_processes
+    platform::linux::ending::tests::ends_and_kills_throwaway_processes
 if timeout 400 scripts/a11y >"$logs/end-kill-a11y.log" 2>&1; then
     echo "PASS a11y"
 else

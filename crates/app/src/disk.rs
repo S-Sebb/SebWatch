@@ -144,27 +144,22 @@ impl Scan {
     }
 
     fn write(&self, file: &Path) -> std::io::Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        use crate::platform::files::{make_private, private_dir, private_file};
         let temporary = file.with_extension("new");
         let dir = file.parent().expect("in the cache folder");
         // Only this user may read it: a scan as admin names folders in private ones. The folder
         // made private even if it was there, and the file always made anew: a mode applies only
         // to what is created. Written aside and renamed over the last, so a crash never leaves
         // half a scan.
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
+        private_dir(std::fs::DirBuilder::new().recursive(true))
             .create(dir)
-            .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
+            .and_then(|()| make_private(dir))
             .and_then(|()| match std::fs::remove_file(&temporary) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             })
             .and_then(|()| {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
+                private_file(std::fs::OpenOptions::new().write(true).create_new(true))
                     .open(&temporary)
             })
             .and_then(|mut f| std::io::Write::write_all(&mut f, self.to_text().as_bytes()))
@@ -172,18 +167,25 @@ impl Scan {
     }
 }
 
-/// Where a drive's scan is kept: `$XDG_CACHE_HOME/sebwatch/disk/<mount point>`, its slashes
-/// written as `%2F`.
+/// Where a drive's scan is kept: `sebwatch/disk/<mount point>` in the user's cache folder
+/// (`$XDG_CACHE_HOME`).
 fn saved(drive: &Path) -> Option<PathBuf> {
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    let name = drive
+    Some(
+        crate::platform::files::cache_dir()?
+            .join("sebwatch/disk")
+            .join(file_name(drive)),
+    )
+}
+
+/// The mount point as one file name: `/`, `\` and `:` (Windows' `C:\`) written as `%2F`, `%5C`
+/// and `%3A`.
+fn file_name(drive: &Path) -> String {
+    drive
         .to_string_lossy()
         .replace('%', "%25")
-        .replace('/', "%2F");
-    Some(cache.join("sebwatch/disk").join(name))
+        .replace('/', "%2F")
+        .replace('\\', "%5C")
+        .replace(':', "%3A")
 }
 
 /// How a scan ended.
@@ -1387,6 +1389,13 @@ pub mod tests {
     }
 
     #[test]
+    fn a_drive_is_one_file_name() {
+        assert_eq!(file_name(Path::new("/")), "%2F");
+        assert_eq!(file_name(Path::new("/media/50%")), "%2Fmedia%2F50%25");
+        assert_eq!(file_name(Path::new(r"C:\")), "C%3A%5C");
+    }
+
+    #[test]
     fn a_scan_saves_as_text_and_comes_back_the_same() {
         let (_, mut scan) = sample();
         scan.at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
@@ -1407,19 +1416,24 @@ pub mod tests {
 
         // Saved for this user only, even over a folder and a half-written file left open to
         // others, and kept only for the filesystem it scanned.
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("disk/%2F");
         std::fs::create_dir(dir.path().join("disk")).unwrap();
-        let open = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(dir.path().join("disk"), open.clone()).unwrap();
         std::fs::write(file.with_extension("new"), "").unwrap();
-        std::fs::set_permissions(file.with_extension("new"), open).unwrap();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            let open = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(dir.path().join("disk"), open.clone()).unwrap();
+            std::fs::set_permissions(file.with_extension("new"), open).unwrap();
+            |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
         scan.write(&file).unwrap();
-        let folder = std::fs::metadata(dir.path().join("disk")).unwrap();
-        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&dir.path().join("disk")), 0o700);
+            assert_eq!(mode(&file), 0o600);
+        }
         let (mut mount, _) = sample();
         assert_eq!(Scan::read(&file, &mount), Some(scan));
         mount.id = 8;
@@ -1427,6 +1441,8 @@ pub mod tests {
     }
 
     /// pkexec stands in as a script: what it prints, and how it exits.
+    // pkexec is Linux's.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_scan_as_admin_reads_progress_then_the_scan_and_maps_pkexec_exits() {
         let dir = tempfile::tempdir().unwrap();
@@ -1468,6 +1484,8 @@ pub mod tests {
     }
 
     /// Cancel while pkexec still waits for the password ends the wait.
+    // pkexec is Linux's.
+    #[cfg(target_os = "linux")]
     #[test]
     fn cancel_ends_a_scan_as_admin_waiting_for_the_password() {
         let dir = tempfile::tempdir().unwrap();
@@ -1489,6 +1507,8 @@ pub mod tests {
     }
 
     /// The root half writes what the app half reads.
+    // Windows' scanner is a stub so far.
+    #[cfg(target_os = "linux")]
     #[test]
     fn serve_writes_progress_lines_then_the_scan() {
         let root = tempfile::tempdir().unwrap();
@@ -1532,7 +1552,9 @@ pub mod tests {
         // The centre names the folder it goes back from, for a chart too small to show it.
         disk.point(0.5, 0.5);
         let view = disk.render(SystemTime::now());
-        assert_eq!(view.tip_title, "/home/tony · 266.0 GB");
+        // Joined with the platform's separator, as a real drive's path is.
+        let tony = Path::new("/").join("home").join("tony");
+        assert_eq!(view.tip_title, format!("{} · 266.0 GB", tony.display()));
         assert!(disk.click());
         assert_eq!(disk.render(SystemTime::now()).centre_name, "home");
         assert!(disk.crumb(0));

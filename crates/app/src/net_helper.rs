@@ -1,27 +1,15 @@
-//! Installing the network helper from the window (the ☰ menu's Network section, #70). The rpm
-//! installs and starts it itself; elsewhere `sebwatch-net` sits beside the `sebwatch` binary.
+//! Installing the network helper from the window (the ☰ menu's Network section, #70); how it
+//! is found and installed is the platform's (`platform::net_helper`).
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
-use sebwatch_core::linux::net;
 use slint::ComponentHandle;
 
+use crate::platform::net_helper::{bundled, install, version};
 use crate::{MainWindow, NetHelper};
 
 /// How long the menu waits for a helper it just installed to answer.
 const WAIT: Duration = Duration::from_secs(10);
-
-/// The helper beside this binary, when there is one to install: not where the rpm owns the
-/// helper (its `--install` refuses).
-pub fn bundled() -> Option<PathBuf> {
-    if Path::new(net::PACKAGED).exists() {
-        return None;
-    }
-    let helper = std::env::current_exe().ok()?.with_file_name("sebwatch-net");
-    helper.is_file().then_some(helper)
-}
 
 /// Offers the bundled helper (built with this app, so of its version) and installs it on Enable,
 /// Try again or Update.
@@ -40,7 +28,7 @@ pub fn setup(window: &MainWindow) {
         // Installs, then waits for the new helper itself: the table's refreshes stop while
         // SebWatch is paused.
         std::thread::spawn(move || {
-            let result = enable().and_then(|installed| match installed {
+            let result = install().and_then(|installed| match installed {
                 true => answering(env!("CARGO_PKG_VERSION")).map(Some),
                 false => Ok(None),
             });
@@ -89,45 +77,18 @@ pub fn older(a: &str, b: &str) -> bool {
     parts(a) < parts(b)
 }
 
-/// The version of the helper answering once it is `version` or newer, within `WAIT`.
-fn answering(version: &str) -> Result<String, String> {
+/// The version of the helper answering once it is `wanted` or newer, within `WAIT`.
+fn answering(wanted: &str) -> Result<String, String> {
     let start = Instant::now();
     while start.elapsed() < WAIT {
-        if let Ok(counters) = net::read(Path::new(net::SOCKET))
-            && !older(&counters.version, version)
+        if let Some(running) = version()
+            && !older(&running, wanted)
         {
-            return Ok(counters.version);
+            return Ok(running);
         }
         std::thread::sleep(Duration::from_millis(500));
     }
     Err("Not answering".into())
-}
-
-/// Asks for the admin password (polkit) and installs the helper as a system service: true when
-/// installed, false when the dialog was dismissed. Blocks until the dialog closes. An error is
-/// a few words for the menu's status line; the details go to stderr.
-fn enable() -> Result<bool, String> {
-    let helper = bundled().ok_or("Helper missing")?;
-    // Root can't read the AppImage's FUSE mount: it runs a copy in this user's runtime folder.
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("No runtime folder")?;
-    let copy = PathBuf::from(dir).join("sebwatch-net-install");
-    std::fs::copy(&helper, &copy).map_err(|e| {
-        eprintln!("sebwatch: copying the network helper: {e}");
-        "Copy failed"
-    })?;
-    let status = Command::new("pkexec").arg(&copy).arg("--install").status();
-    let _ = std::fs::remove_file(&copy);
-    let status = status.map_err(|e| {
-        eprintln!("sebwatch: pkexec: {e}");
-        "No pkexec"
-    })?;
-    match status.code() {
-        Some(0) => Ok(true),
-        // pkexec: 126 for a dismissed dialog, 127 for refused authorisation or its own error.
-        Some(126) => Ok(false),
-        Some(127) => Err("Not authorised".into()),
-        _ => Err("Install failed".into()),
-    }
 }
 
 #[cfg(test)]

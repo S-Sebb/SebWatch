@@ -16,10 +16,14 @@ Android emulators never appear.
 - **One platform seam** (#64, #112): `sebwatch-core` keeps what every platform shares in
   `model.rs` (apps keyed by an opaque `GroupKey`; on Linux the cgroup path) and `accounting.rs`
   (rates, drill-down), and reads the system only through the `Host` trait (`host.rs`). Each
-  platform implements it once, `linux::Linux` today, and `host::Native` names this build's, so
-  the app calls it without `dyn` or `cfg`. `Labels` (row names) and `Capabilities` (figures the
-  platform has) are plain data the window reads instead of asking which OS it runs on. Ending
-  apps, the desktop integration and their `libc`/`zbus` stay in the app crate, Linux-only.
+  platform implements it once, `linux::Linux` and `windows::Windows` (#113: a stub reading
+  nothing yet), and `host::Native` names this build's, so the app calls it without `dyn` or
+  `cfg`. `Labels` (row names) and `Capabilities` (figures the platform has) are plain data the
+  window reads instead of asking which OS it runs on. Ending apps, one instance and the global
+  shortcut, the light/dark preference, file locations, icon lookup, the local time and the
+  network helper's install are the app crate's `platform/` modules: the same modules and
+  functions for each OS, `libc`/`zbus` only in Linux's. CI builds, lints and tests on
+  `windows-latest` too, and the Linux job lints the Windows build (`scripts/check`).
 - **Three themes** drawn in Slint: Breeze Light and Breeze Dark, which reproduce the look of
   the KDE apps beside it (colors, spacing, controls), and one close to SebChat's theme. SebChat
   changes only colours, fonts and frames: every element has Breeze's component, shape, size and

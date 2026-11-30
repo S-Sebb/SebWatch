@@ -13,6 +13,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
       # Slint's winit backend and femtovg renderer: fonts and keyboard layouts. Noto Sans, Plasma's
       # font, for the SebChat test's vertical checks.
@@ -24,4 +25,22 @@ jobs:
         run: scripts/test-install
       - name: Logs
         if: failure()
+        run: tail -n 100 target/logs/*.log
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      # The files as on Linux: tests compare texts with Unix line endings.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check
+        shell: bash
+        run: scripts/check
+      - name: Logs
+        if: failure()
+        shell: bash
         run: tail -n 100 target/logs/*.log

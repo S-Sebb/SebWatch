@@ -285,6 +285,9 @@ pub struct AppName {
     pub icon: String,
     /// One agent per group: the window counts the app's groups as agents.
     pub agents: bool,
+    /// Muted text after the name, in place of the window's count of groups or agents: a
+    /// platform's own detail, such as how many more services a shared host process runs.
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

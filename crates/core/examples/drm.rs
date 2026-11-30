@@ -1,14 +1,20 @@
 //! Prints the Intel or AMD GPU's busy % per app over 2 s, headless, and how long a read takes:
 //! `cargo run --release -p sebwatch-core --example drm`.
 
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-use std::time::{Duration, Instant};
-
-use sebwatch_core::linux::PROC_ROOT;
-use sebwatch_core::linux::drm::{Scanner, find_device, usage};
-
+#[cfg(not(target_os = "linux"))]
 fn main() {
+    eprintln!("drm: Linux only");
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use sebwatch_core::linux::PROC_ROOT;
+    use sebwatch_core::linux::drm::{Scanner, find_device, usage};
+
     let Some(device) = find_device(Path::new("/sys/class/drm")) else {
         println!("no Intel or AMD GPU");
         return;
