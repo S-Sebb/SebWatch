@@ -217,7 +217,7 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
   |---|---|
   | Busy % per app | each engine's `drm-engine-<name>` ns increase over the refresh, divided by the interval and by `drm-engine-capacity-<name>` (default 1), summed over the app's clients; the busiest engine (usually render), as `intel_gpu_top` shows a client |
   | GPU tile | the whole GPU from the driver: 100 % less the share of the refresh it spent idle in RC6 (i915 `/sys/class/drm/card<N>/gt/gt0/rc6_residency_ms`, else `power/rc6_residency_ms`; xe `device/tile0/gt0/gtidle/idle_residency_ms`), or amdgpu's `device/gpu_busy_percent`; without either, the busiest engine summed over every client read |
-  | GPU memory per app | `drm-resident-<region>` summed, else the older `drm-memory-<region>`; read but not shown |
+  | GPU memory per app | `drm-resident-<region>` summed, else `drm-total-<region>`, else the older `drm-memory-<region>`, summed over the app's clients; the GPU page's Intel (or AMD) bar (#96). An integrated GPU keeps this memory in RAM, so it is already in the app's RAM in use and the RAM bar; the bar's total is the apps' sum and it has no free part. Clients that can't be read (KWin's) are left out. The bar names every app among its five biggest that has a colour; its biggest always gets one |
 
   - **Clients**: a client is counted once by `drm-client-id`, for the lowest PID holding it (fds
     passed to a child or duplicated); its PID maps to the app through `/proc/<pid>/cgroup` as
@@ -242,14 +242,68 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
   - **Memory** on i915 is charged to the app's cgroup: buffers are shmem pages, charged to the
     process that allocates them, so they are already in its RAM in use (`shmem`). Checked
     2026-11-17: `glxgears` alone in a scope held 59 MB `drm-resident-system0` and its scope's
-    `memory.stat` had 74 MB `shmem` beside 9 MB `anon`. That is why the window doesn't add it
-    anywhere and the VRAM bar, tile and column stay NVIDIA's. `xe` and `amdgpu` keep system
-    memory in TTM pages, which (unverified here, no such GPU) count in Kernel, drivers and
-    unattributed instead.
+    `memory.stat` had 74 MB `shmem` beside 9 MB `anon`. That is why the GPU page shows it in its
+    own bar and the window adds it to no RAM total. `xe` and `amdgpu` keep system memory in TTM
+    pages, which (unverified here, no such GPU) count in Kernel, drivers and unattributed
+    instead. A discrete card's own memory is its regions named `vram*` (amdgpu, xe) or with
+    `local` (i915's `local0` and `stolen-local0`), summed over the same apps as the bar's
+    total, which then says how much is dedicated and how much is shared from RAM. An AMD APU's
+    `vram` is a carve-out of RAM, not dedicated: an APU is a card whose driver sets
+    `AMDGPU_IDS_FLAGS_FUSION`, asked on its render node (`DRM_IOCTL_AMDGPU_INFO`,
+    `AMDGPU_INFO_DEV_INFO`). KFD's topology no longer tells: since 6.7 an APU's GPU node lists
+    no CPU cores. Only the card shown is asked (opening a render node can wake a suspended
+    card). The check needs the render node opened read-write: a user who can't (not in the
+    `render` group and without the seat's access) gets the card counted as not an APU, and an
+    APU's carve-out shows as its apps' dedicated memory. No file anyone can
+    read tells an APU reliably (sysfs has no such flag, and KFD's topology stopped), so there is
+    no fallback.
   - **Cost**: finding a process's DRM files means a `readlink` of every open fd, about 13 000 on
     a desktop (27 ms). `drm::Scanner` remembers each process's DRM fds and searches only new
     processes, and every process every 15th refresh (30 s), so a running process that opens the
     GPU late shows within 30 s; a refresh otherwise takes about 3 ms.
+
+## Disk space by folder (`crates/core/src/disk.rs`, `crates/app/src/disk.rs`)
+
+The Disk page (#96).
+
+| Figure | Source |
+|---|---|
+| Drives | `/proc/self/mounts` lines on a `/dev/` device other than `/dev/loop*` (snaps), each device and btrfs subvolume (`subvol=`) once at its first mount point (bind mounts share one), of at least 1 GB; the label is the drive's `device/model` in sysfs (the partition's parent for a partition), else the filesystem type |
+| Used, total | `statvfs`: total `f_blocks × f_frsize`, used `(f_blocks − f_bfree) × f_frsize`, the same as `df` |
+| Folder size | every file under it on the same filesystem (`st_dev` equal to the drive's top folder; other mounts are left out), as the space it takes on disk (`st_blocks × 512`, so sparse files count what they hold); a file with several hard links counts once, where it is met first; each folder's own entries count too. Symlinks are not followed: each folder is opened from its parent's handle (`openat`, `O_NOFOLLOW`) and its filesystem checked on the open handle, so a folder swapped for a link mid-scan can't lead a scan as root elsewhere. Folders that can't be read count as empty |
+| Other used space | the drive's used space at the scan less the scan's total: folders this user can't open (root's, other users'), other btrfs subvolumes (each its own `st_dev`), and what the filesystem keeps for itself (journal, metadata). Scanned as admin, only the last two are left |
+| Free | total less used, at the scan; the line beside the chart shows used and total now |
+| Other folders | per parent, its size less the folders shown: folders under 5% of the centre (the drive's used space at the top, or the folder zoomed into) and the files directly in it |
+| Row % | the row's share of what the ring shows: the whole drive (total at the scan) at the top, Free included; zoomed in, the folder zoomed into. Each figure matches its arc |
+
+Folders under 1 MB are kept only in their parent's size, so a scan of a system disk keeps a few
+thousand folders in memory instead of every one. The scan runs on its own thread when the page
+shows a drive without a scan or with one over a day old, and on Rescan; its progress (files and
+bytes so far, against the drive's used space) updates the page four times a second. Scans
+asked for while another drive's runs wait, one per drive, until they run, are cancelled (the
+waiting drive shows "Waiting for <drive> to finish" and Cancel) or their drive goes: the drive
+shown first, then Rescans and scans as admin in the order asked; one that waited only because
+its drive showed is dropped once another drive shows. A drive whose last scan was cancelled or
+failed isn't scanned again until Rescan, however often it shows; each drive's failure shows on
+it until its next scan. The scan opens the mount point itself without following a link, and
+takes the used and total space and the filesystem's id (`f_fsid`, from its UUID and on btrfs
+its subvolume) from that open handle; a scan whose id isn't the one mounted when it was asked
+for, or isn't the one mounted when it ends, fails ("Another drive was mounted here"), and a
+drive's chart shows only a scan of the filesystem mounted there now. Each scan is saved,
+readable by this user only (a fresh 0600 file in a 0700 folder, both set even when they were
+there before) in
+`$XDG_CACHE_HOME/sebwatch/disk/<mount point, / as %2F>` (a line per folder, `<depth> <size>
+<name>`), and loaded at start only for the filesystem with that id, so another drive mounted at
+the same path starts unscanned.
+
+**Scan as admin** runs `pkexec <sebwatch> --scan-disk <drive>` (from an AppImage, the AppImage
+file: root can't open this user's FUSE mount): the same scan as root, writing `progress <files>
+<bytes>` every 250 ms and then the scan to its stdout, which the window reads while draining its
+stderr. Cancel kills pkexec while it still asks for the password; once the scan runs as root,
+this user can't signal it, so Cancel closes the pipe and the root process ends at its next
+progress line. pkexec's 126 (prompt dismissed) leaves the last scan; its 127 with "Not
+authorized" shows "Not allowed to scan as admin.", any other failure "The scan as admin failed:"
+and pkexec's last line.
 
 ## End and Kill (`crates/app/src/ending.rs`)
 

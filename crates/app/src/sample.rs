@@ -42,6 +42,7 @@ fn app(
         gpu_percent: None,
         igpu_percent: None,
         igpu_unreadable: false,
+        igpu_memory: None,
         vram: None,
         parts: Vec::new(),
         unattributed_ram: 0,
@@ -159,6 +160,7 @@ pub fn snapshot() -> Snapshot {
         App {
             gpu_percent: Some(2.0),
             igpu_percent: Some(4.0),
+            igpu_memory: Some(b(450.0, M)),
             vram: Some(b(118.0, M)),
             ..app(
                 "Zen Browser",
@@ -174,6 +176,7 @@ pub fn snapshot() -> Snapshot {
         App {
             gpu_percent: Some(1.0),
             igpu_percent: Some(1.0),
+            igpu_memory: Some(b(150.0, M)),
             vram: Some(b(64.0, M)),
             ..app(
                 "T3 Code",
@@ -188,6 +191,7 @@ pub fn snapshot() -> Snapshot {
         },
         App {
             igpu_percent: Some(0.0),
+            igpu_memory: Some(b(40.0, M)),
             ..app(
                 "Steam",
                 "",
@@ -211,6 +215,7 @@ pub fn snapshot() -> Snapshot {
         ),
         App {
             igpu_percent: Some(3.0),
+            igpu_memory: Some(b(240.0, M)),
             ..app(
                 "Plasma Workspace",
                 "",
@@ -224,6 +229,7 @@ pub fn snapshot() -> Snapshot {
         },
         App {
             igpu_percent: Some(1.0),
+            igpu_memory: Some(b(96.0, M)),
             ..app(
                 "WeChat",
                 "",
@@ -380,6 +386,7 @@ pub fn snapshot() -> Snapshot {
             vendor: "Intel".into(),
             percent: 14.0,
             whole_device: true,
+            dedicated: 0,
         }),
         vram: Some((b(0.3, G), b(8.0, G))),
         gpu_asleep: false,

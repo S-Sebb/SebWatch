@@ -299,6 +299,8 @@ impl Reader {
         // Processes are read only for expanded apps; one that folds up forgets its last sample.
         self.drills.retain(|key, _| expanded.contains(key));
         let mut apps = Vec::new();
+        // The apps' memory in the Intel or AMD card's own, over the same apps as the bar's total.
+        let mut igpu_dedicated = 0;
         let mut closed = Closed::default();
         for app in &mem.apps {
             if app.name == memory::CLOSED_APPS {
@@ -324,9 +326,10 @@ impl Reader {
                 let used: Vec<_> = app.cgroups.iter().filter_map(|g| gpu.apps.get(g)).collect();
                 (!used.is_empty()).then(|| used.into_iter().map(f).sum::<f64>())
             };
-            // Its clients' busy % on the Intel or AMD GPU, summed over its groups. Unknown when
-            // some process couldn't be read and none read was busy (KWin, whose own fds are closed).
-            let (igpu_percent, igpu_unreadable) = match &igpu {
+            // Its clients' busy % on the Intel or AMD GPU and their memory, summed over its
+            // groups. Busy is unknown when some process couldn't be read and none read was busy
+            // (KWin, whose own fds are closed).
+            let (igpu_percent, igpu_unreadable, igpu_memory) = match &igpu {
                 Some(r) => {
                     let used: Vec<_> = app
                         .cgroups
@@ -334,14 +337,17 @@ impl Reader {
                         .filter_map(|g| r.usage.apps.get(g))
                         .collect();
                     let busy: f64 = used.iter().map(|u| u.busy_percent).sum();
+                    let memory =
+                        (!used.is_empty()).then(|| used.iter().map(|u| u.memory_bytes).sum());
+                    igpu_dedicated += used.iter().map(|u| u.dedicated_bytes).sum::<u64>();
                     let unreadable = app.cgroups.iter().any(|g| r.unreadable.contains(g));
                     match (used.is_empty(), unreadable && busy == 0.0) {
-                        (_, true) => (None, true),
-                        (true, false) => (None, false),
-                        (false, false) => (Some(busy.min(100.0) as f32), false),
+                        (_, true) => (None, true, memory),
+                        (true, false) => (None, false, memory),
+                        (false, false) => (Some(busy.min(100.0) as f32), false, memory),
                     }
                 }
-                None => (None, false),
+                None => (None, false, None),
             };
             let (mut parts, mut unattributed_ram, mut unattributed_swap) = (Vec::new(), 0, 0);
             let (mut over_charge, mut unreadable) = (0, Vec::new());
@@ -432,6 +438,7 @@ impl Reader {
                 gpu_percent: usage(|u| u.sm_percent).map(|p| p as f32),
                 igpu_percent,
                 igpu_unreadable,
+                igpu_memory,
                 vram: usage(|u| u.vram_bytes as f64).map(|b| b as u64),
                 parts,
                 unattributed_ram,
@@ -458,7 +465,7 @@ impl Reader {
                 Some(g) => Some(g.utilization_percent.unwrap_or(0) as f32),
                 None => asleep.then_some(0.0),
             },
-            igpu: igpu.map(igpu_total),
+            igpu: igpu.map(|r| igpu_total(r, igpu_dedicated)),
             vram: gpu
                 .as_ref()
                 .map(|g| (g.vram_used_bytes, g.vram_total_bytes)),
@@ -503,7 +510,7 @@ impl Reader {
                 Some(g) => Some(g.utilization_percent.unwrap_or(0) as f32),
                 None => asleep.then_some(0.0),
             },
-            igpu: igpu.map(igpu_total),
+            igpu: igpu.map(|r| igpu_total(r, 0)),
             vram: gpu
                 .as_ref()
                 .map(|g| (g.vram_used_bytes, g.vram_total_bytes)),
@@ -553,11 +560,12 @@ impl Reader {
     }
 }
 
-fn igpu_total(r: IgpuReading) -> Igpu {
+fn igpu_total(r: IgpuReading, dedicated: u64) -> Igpu {
     Igpu {
         vendor: r.vendor.into(),
         percent: r.usage.busy_percent as f32,
         whole_device: r.usage.whole_device,
+        dedicated,
     }
 }
 

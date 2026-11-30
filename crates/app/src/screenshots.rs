@@ -426,6 +426,80 @@ fn screenshots() {
         shot.tap(Key::Escape);
         assert_eq!(ui.get_search(), "");
 
+        // #96: the GPU page, then the Disk page with a folder hovered, zoomed into it, and (in
+        // Breeze Light) a drive's first scan running.
+        shot.pointer(4.0, 4.0, false);
+        ui.set_page(1);
+        shot.save(&shot.render(), &dir.join(format!("page-gpu-{name}.png")));
+        // 140 GB in folders this account can't open: Scan as admin shows.
+        let (mut mount, mut scan) = crate::disk::tests::sample();
+        (mount.used, scan.used) = (552 << 30, 552 << 30);
+        crate::DISK.set(Default::default());
+        crate::DISK.with_borrow_mut(|d| {
+            d.set_drives(vec![mount.clone()]);
+            d.add("/".into(), scan);
+        });
+        crate::setup_pages(&ui, 2, vec![mount.clone()], None, |_| {});
+        shot.render();
+        let chart = ElementHandle::find_by_accessible_label(&ui, "Disk space by folder")
+            .next()
+            .expect("the sunburst");
+        let (at, size) = (chart.absolute_position(), chart.size());
+        let side = size.width;
+        // The same chart, and the same column beside it, in every theme.
+        assert_eq!(side, 270.0, "the sunburst's size in {name}");
+        let top = at.y + (size.height - side) / 2.0;
+        // The second ring, a little clockwise from the top: /home/tony.
+        let (angle, radius) = (0.3f32, side * 0.39);
+        shot.pointer(
+            at.x + side / 2.0 + radius * angle.sin(),
+            top + side / 2.0 - radius * angle.cos(),
+            false,
+        );
+        shot.wait(Duration::from_millis(100));
+        shot.save(&shot.render(), &dir.join(format!("page-disk-{name}.png")));
+        shot.pointer(
+            at.x + side / 2.0 + radius * angle.sin(),
+            top + side / 2.0 - radius * angle.cos(),
+            true,
+        );
+        // Over the first ring of the zoomed-in folder.
+        shot.pointer(at.x + side / 2.0 + side * 0.2, top + side / 2.0, false);
+        shot.save(
+            &shot.render(),
+            &dir.join(format!("page-disk-zoomed-{name}.png")),
+        );
+        if choice == ThemeChoice::Light {
+            // Back out, over the Other used space row: what it holds.
+            ui.invoke_disk_crumb(0);
+            shot.render();
+            let admin = ElementHandle::find_by_accessible_label(&ui, "Scan as admin")
+                .next()
+                .expect("Scan as admin on the Other used space row");
+            let (at, size) = (admin.absolute_position(), admin.size());
+            shot.pointer(at.x - 30.0, at.y + size.height / 2.0, false);
+            shot.wait(Duration::from_millis(1200));
+            shot.save(&shot.render(), &dir.join("page-disk-admin-light.png"));
+            // A click on the button is the button's, not its row's.
+            let asked = Rc::new(Cell::new(false));
+            ui.on_scan_as_admin({
+                let asked = asked.clone();
+                move || asked.set(true)
+            });
+            let (x, y) = (at.x + size.width / 2.0, at.y + size.height / 2.0);
+            shot.pointer(x, y, true);
+            assert!(asked.get(), "a click on Scan as admin reaches it");
+            crate::DISK.set(Default::default());
+            crate::DISK.with_borrow_mut(|d| {
+                d.set_drives(vec![mount]);
+                d.start(crate::disk::Ask::IfOld, std::time::SystemTime::now());
+            });
+            crate::show_disk(&ui);
+            shot.save(&shot.render(), &dir.join("page-disk-scanning-light.png"));
+        }
+        shot.pointer(4.0, 4.0, false);
+        ui.set_page(0);
+
         if choice == ThemeChoice::Light {
             // The menu button, left of the title bar's three 24 px buttons.
             shot.pointer(1000.0 - 110.0, 15.0, true);
@@ -1175,6 +1249,101 @@ fn sebchat_lines_up_with_breeze() {
             "CI needs Noto Sans; the sans font is {sans:?}"
         );
         eprintln!("down not compared: the sans font is {sans:?}, not Noto Sans");
+    }
+
+    // #96: the bars card's pages, in the default window, the shortest and the narrowest. Each
+    // page's panel and what it holds across, the same in both themes, and inside its panel:
+    // the Disk page's chart gives way to its column only when the width runs out, so Rescan,
+    // the sizes and the shares stay in the card.
+    let (mut mount, mut scan) = crate::disk::tests::sample();
+    (mount.used, scan.used) = (552 << 30, 552 << 30);
+    crate::DISK.set(Default::default());
+    crate::DISK.with_borrow_mut(|d| {
+        d.set_drives(vec![mount.clone()]);
+        d.add("/".into(), scan);
+    });
+    crate::setup_pages(&ui, 0, vec![mount], None, |_| {});
+    let pages = |ui: &MainWindow, at: &Shot| {
+        let (mut across, mut chart) = (Vec::new(), 0.0);
+        // The Disk page a second time zoomed into home, with the path beside the picker.
+        for (page, name, zoomed) in [
+            (0, "RAM", false),
+            (1, "GPU", false),
+            (2, "Disk", false),
+            (2, "Disk", true),
+        ] {
+            ui.set_page(page);
+            if zoomed {
+                ui.invoke_disk_row(0);
+            }
+            crate::show_disk(ui);
+            at.render();
+            let panel = ElementHandle::find_by_accessible_label(ui, name)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::TabPanel))
+                .unwrap_or_else(|| panic!("the {name} page"));
+            let (start, size) = (panel.absolute_position(), panel.size());
+            across.extend([start.x, size.width]);
+            for e in panel
+                .query_descendants()
+                .match_predicate(|e| {
+                    matches!(
+                        e.accessible_role(),
+                        Some(
+                            AccessibleRole::List
+                                | AccessibleRole::ListItem
+                                | AccessibleRole::Button
+                        )
+                    )
+                })
+                .find_all()
+            {
+                let (p, s) = (e.absolute_position(), e.size());
+                let label = e.accessible_label().unwrap_or_default();
+                assert!(
+                    p.x + s.width <= start.x + size.width + 0.5,
+                    "{label:?} runs past the {name} page at {} px wide",
+                    at.width
+                );
+                if label == "Disk space by folder" && !zoomed {
+                    chart = s.width;
+                }
+                // A button's width is its text's, in each theme's font.
+                if e.accessible_role() != Some(AccessibleRole::Button) {
+                    across.extend([p.x, s.width]);
+                }
+            }
+        }
+        ui.invoke_disk_crumb(0);
+        ui.set_page(0);
+        (across, chart)
+    };
+    for (width, height) in [(1000, 844), (1000, 480), (760, 480)] {
+        ui.global::<Theme>().set_choice(ThemeChoice::Light);
+        let light = Shot {
+            width,
+            height,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        light.window.set_size(PhysicalSize::new(width, height));
+        let breeze = pages(&ui, &light);
+        ui.global::<Theme>().set_choice(ThemeChoice::Sebchat);
+        let sebchat = Shot {
+            width: width + drop,
+            height: height + drop,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        sebchat
+            .window
+            .set_size(PhysicalSize::new(sebchat.width, sebchat.height));
+        let (across, chart) = pages(&ui, &sebchat);
+        assert_eq!(across, breeze.0, "the pages across at {width}×{height}");
+        // Breeze's size wherever the width allows it.
+        eprintln!("the sunburst at {width}×{height}: {chart} px");
+        if width == 1000 {
+            assert_eq!(chart, 270.0, "the sunburst at {width}×{height}");
+        }
     }
 }
 

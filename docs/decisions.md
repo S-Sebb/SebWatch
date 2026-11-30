@@ -20,7 +20,7 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   concise explanatory sentences in regular text; other items just concise sentences. Format
   and steps in `docs/release.md`. Seb, 2026-11-15.
 - **Main window layout (mockup approved, issue #5):** no summary sentences; the window starts
-  with the RAM, swap and VRAM bars, headline tiles (CPU, GPU, VRAM, disk) to their left (two by
+  with the bars card (pages since #96, below), headline tiles (CPU, GPU, VRAM, disk) to their left (two by
   two in a wide window, all four the same size; Seb, 2026-11-16, #58); the theme
   switcher (System, Light, Dark, SebChat; System follows the desktop's light/dark) in a menu
   behind a menu button, remembered between runs. Seb, 2026-11-15; summary removed and VRAM bar
@@ -127,3 +127,25 @@ Settled; don't ask again. One line each with the reason. Add a line when Seb set
   `process <pid> <group id> <received> <sent>`, then `end`, and closes; the app turns two answers
   into rates (`crates/core/src/net.rs`) and drops an answer without `end`. A group's id is
   whatever the OS groups an app by (Linux: the cgroup's inode). Seb, 2026-11-30.
+- **The bars card is three pages, RAM, GPU and Disk (mockups approved, #96):** a segmented
+  control in the card's header switches them, remembered between runs. RAM: the RAM and swap
+  bars with more room. GPU: a bar per GPU, the NVIDIA one's dedicated memory and the Intel or
+  AMD one's memory per app from DRM fdinfo. Disk: a sunburst of a drive's space by folder,
+  centred with clear room above and below; folders under 5% of the centre fold into "Other
+  folders"; a click zooms in, the centre ("←") and the path go back out; a drive picker. Each
+  drive is scanned off the UI thread, staying on one filesystem; its last scan is saved and shown
+  at once with "scanned N ago", and scanned again only on Rescan or when the saved one is over a
+  day old, never at every start. The chart is a fixed 270 px rather than as big as the page's
+  height allows: SebChat's title bar leaves its page less room in the same window, so a
+  height-bound size could never match Breeze's, and the page is never shorter than 270 px. Only
+  the width shrinks it, when the window is too narrow for 270 px beside the list's fixed 352 px
+  minimum, the same in both themes and at every zoom. Seb, 2026-11-30.
+- **Scan as admin (mockup approved, #96):** a small "🔒 Scan as admin" button on the Disk page's
+  Other used space row, shown while that space is at least 1% of the drive and the scan wasn't
+  already made as admin. A click asks for the admin password with pkexec and rescans the drive
+  as root: SebWatch runs itself with `--scan-disk <drive>` under pkexec, which sends its
+  progress and then the scan back over a pipe; no daemon, nothing else runs as root. A
+  dismissed password prompt changes nothing; a refusal says so. Seb, 2026-11-30.
+- **No tutorial or hint text in the UI:** controls must be clear from their design (pointer
+  cursor, hover outline, a back arrow), never from a line explaining how to use them. Seb,
+  2026-11-30.

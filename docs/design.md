@@ -37,21 +37,52 @@ Android emulators never appear.
 
 From the top:
 
-1. **RAM bar** that sums to total RAM, read as used, then freed by the kernel on its own, then
-   free (#100): the top apps in fixed colors, then other apps, left by closed apps (solid: it
-   doesn't free itself), zswap pool, kernel and drivers, file cache (hatched: freed on demand),
-   free. Hovering a segment names it.
-2. **Swap bar**: how much of each app sits in swap, naming the five biggest by swap.
-3. **VRAM bar** (NVIDIA only): each app's VRAM, naming the five biggest by VRAM, driver and
-   other, free. Empty with "GPU asleep"
-   while the GPU sleeps.
+The bars card has three pages, RAM, GPU and Disk (#96), switched by a segmented control in its
+header (a recessed track with the shown page raised; Left and Right move it from the keyboard);
+the page shown is remembered in the settings file. The card is as deep as its tallest page, so
+switching moves nothing below it.
+
+1. **RAM page**: the RAM and swap bars, 34 px tall.
+   - **RAM bar** that sums to total RAM, read as used, then freed by the kernel on its own, then
+     free (#100): the top apps in fixed colors, then other apps, left by closed apps (solid: it
+     doesn't free itself), zswap pool, kernel and drivers, file cache (hatched: freed on demand),
+     free. Hovering a segment names it.
+   - **Swap bar**: how much of each app sits in swap, naming the five biggest by swap.
+2. **GPU page**: a bar per GPU. "NVIDIA GPU": each app's dedicated memory (VRAM), naming the
+   five biggest, driver and other, free; empty with "GPU asleep" while the GPU sleeps. "Intel
+   GPU" (or "AMD"): each app's GPU memory, which an integrated GPU keeps in RAM, so the bar has
+   no free part and its total is "… of RAM in use" (a discrete card's: "… in use: … dedicated,
+   … shared from RAM"); it names its five biggest apps that have a colour, its biggest always
+   among them.
+3. **Disk page**: a sunburst of a drive's space by folder. The inner ring is the drive's top
+   folders, then "Other folders", "Other used space" (used space no folder scanned holds; its
+   row says what on hover) and free; each
+   ring further out splits the folder inside it, three rings in all. Folders under 5% of the
+   centre (the drive's used space, or the folder zoomed into) fold into one "Other folders" arc
+   per parent, with the files directly in it. A folder takes its colour from its top folder,
+   lighter on each ring out. Hovering an arc outlines it, names its path and size, and marks its
+   top folder's row in the list beside the chart; clicking a folder that holds folders zooms into
+   it; zoomed in, the centre shows "←" and the folder and goes back out, and the path beside the
+   drive picker has each parent as a link. Beside the chart: the drive picker (each mounted disk
+   filesystem of at least 1 GB, with its drive's model and space; the choice is remembered),
+   Rescan (Cancel while scanning), "used of total · scanned N min ago" and the first ring as a
+   list with sizes and shares. While Other used space is at least 1% of the drive, its row has
+   a small "🔒 Scan as admin" button that rescans as root after pkexec's password prompt. A
+   drive's last scan is saved and shown at once at the next start; it is scanned off the UI
+   thread when it has none or it is a day old, and on Rescan, never on a refresh; a scan with
+   none before it shows its progress in the chart's place.
+   The chart is 270 px in every theme, centred with clear room above and below; only a window
+   too narrow for it beside the list's minimum (352 px) makes it smaller, down to 120 px, and
+   then the path beside the picker and long folder names elide first. A centre too small for
+   its size shows only "←" (zoomed in), and hovering it names the folder and its size.
 4. **App table**: name and icon, RAM in use, swapped out, file cache, CPU (cores), disk,
-   download and upload (with the network helper, #70), GPU and VRAM; with an Intel or AMD GPU beside the NVIDIA one, GPU is two columns, "Intel" (or
+   download and upload (with the network helper, #70), GPU and VRAM; with an Intel or AMD GPU
+   beside the NVIDIA one, GPU is two columns, "Intel" (or
    "AMD") and "NVIDIA" (#10). Sorted by RAM, largest first, by default; clicking a numeric column's header sorts
    by it (the thin chevron marks it, down for largest first) and clicking again reverses. The
    order is remembered in the settings file.
    Ties keep RAM's order. Expanding an app shows its processes and child groups.
-   An app has one colour in every bar and on its row (seven series colours).
+   An app has one colour in every bar and on its row (eight series colours).
    A search field above the table (magnifier, "Ctrl+F" hint) filters it by part of an app's
    name or group name, or a whole PID. Ctrl+F focuses it, Escape or its clear button empties it. While it filters, every app found shows (none folded
    into "N more apps") and a chip reads "Filtered: N of M apps · the bars show the whole system";

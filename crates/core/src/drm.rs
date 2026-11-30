@@ -1,9 +1,10 @@
 //! Intel and AMD GPU use per app, from the DRM clients the kernel lists in `/proc/<pid>/fdinfo`.
 //!
 //! Each open DRM file is a client with an id (`drm-client-id`), cumulative busy time per engine
-//! (`drm-engine-<name>`, ns) and its memory (`drm-resident-<region>`, or the older
-//! `drm-memory-<region>`). Two reads one refresh apart give each engine's busy share. A client
-//! shared by several fds or processes counts once, for the first process that holds it.
+//! (`drm-engine-<name>`, ns) and its memory (`drm-resident-<region>`, else `drm-total-<region>`,
+//! else the older `drm-memory-<region>`), the card's own memory (`vram*`, `local*` regions)
+//! apart from what it holds in RAM. Two reads one refresh apart give each engine's busy share.
+//! A client shared by several fds or processes counts once, for the first process that holds it.
 //! Only the user's own processes are read: another user's fds are closed to us.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -21,6 +22,8 @@ pub struct Device {
     pub pdev: String,
     /// "Intel" or "AMD", from the driver.
     pub vendor: &'static str,
+    /// An AMD APU: its `vram` is a carve-out of system RAM, not memory of its own.
+    pub apu: bool,
     /// Where the driver tells how busy the whole GPU is, compositor included; None where it
     /// doesn't (the busy % then sums the clients read).
     pub whole: Option<WholeSource>,
@@ -107,14 +110,73 @@ pub fn find_device(drm_root: &Path) -> Option<Device> {
         let whole = WholeSource::find(&card, driver);
         Some((
             boot,
+            dev,
+            driver == "amdgpu",
             Device {
                 pdev,
                 vendor,
+                apu: false,
                 whole,
             },
         ))
     });
-    found.max_by_key(|(boot, _)| *boot).map(|(_, d)| d)
+    // The first boot_vga card, else the first. Only it is asked whether it's an APU: opening a
+    // card's render node can wake it from runtime suspend.
+    let (_, dev, amd, mut device) = found.min_by_key(|(boot, ..)| !*boot)?;
+    device.apu = amd && is_apu(&dev);
+    Some(device)
+}
+
+/// Whether the amdgpu card whose PCI device folder is `dev` (`/sys/class/drm/card1/device`) is
+/// an APU: the driver's `AMDGPU_IDS_FLAGS_FUSION`, asked on its render node with
+/// `DRM_IOCTL_AMDGPU_INFO` (`AMDGPU_INFO_DEV_INFO`). KFD's topology no longer tells: since 6.7
+/// an APU's GPU node lists no CPU cores.
+fn is_apu(dev: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let render = fs::read_dir(dev.join("drm"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name())
+        .find(|name| name.to_string_lossy().starts_with("renderD"));
+    let Some(file) = render.and_then(|name| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(Path::new("/dev/dri").join(name))
+            .ok()
+    }) else {
+        return false;
+    };
+    /// `struct drm_amdgpu_info`, 32 bytes.
+    #[repr(C)]
+    struct Request {
+        return_pointer: u64,
+        return_size: u32,
+        query: u32,
+        query_args: [u32; 4],
+    }
+    let mut info = [0u8; DEVICE_INFO];
+    let request = Request {
+        return_pointer: info.as_mut_ptr() as u64,
+        return_size: DEVICE_INFO as u32,
+        query: 0x16, // AMDGPU_INFO_DEV_INFO
+        query_args: [0; 4],
+    };
+    // DRM_IOCTL_AMDGPU_INFO: _IOW('d', 0x40 + 0x05, struct drm_amdgpu_info).
+    const AMDGPU_INFO: u64 = 0x4020_6445;
+    // SAFETY: `file` is open; the kernel writes at most `return_size` bytes to `info`.
+    let asked = unsafe { libc::ioctl(file.as_raw_fd(), AMDGPU_INFO as _, &request) };
+    asked == 0 && fusion(&info)
+}
+
+/// `struct drm_amdgpu_info_device` up to and including `ids_flags`, at byte 136.
+const DEVICE_INFO: usize = 144;
+
+/// `AMDGPU_IDS_FLAGS_FUSION` in a `drm_amdgpu_info_device`'s `ids_flags`.
+fn fusion(info: &[u8; DEVICE_INFO]) -> bool {
+    let flags = u64::from_ne_bytes(info[136..144].try_into().expect("8 bytes"));
+    flags & 0x1 != 0
 }
 
 /// One DRM client at one moment.
@@ -125,6 +187,8 @@ struct Client {
     /// Busy ns and the number of engines of that class (`drm-engine-capacity-<name>`, default 1).
     engines: BTreeMap<String, (u64, u64)>,
     memory: u64,
+    /// The part of `memory` in the card's own memory.
+    dedicated: u64,
 }
 
 /// The device's clients, keyed by `drm-client-id`.
@@ -143,12 +207,17 @@ struct Fdinfo {
     id: u64,
     engines: BTreeMap<String, (u64, u64)>,
     memory: u64,
+    /// The part of `memory` in the card's own memory.
+    dedicated: u64,
 }
 
 fn parse_fdinfo(text: &str, pdev: &str) -> Option<Fdinfo> {
     let (mut id, mut on_device) = (None, false);
     let mut engines = BTreeMap::<String, (u64, u64)>::new();
-    let (mut resident, mut legacy) = (None::<u64>, 0);
+    // Per kind of region: [held in RAM, the card's own].
+    let (mut resident, mut total, mut legacy) = (None::<[u64; 2]>, None::<[u64; 2]>, [0; 2]);
+    // `vram0`, i915's `local0` and `stolen-local0`.
+    let own = |region: &str| usize::from(region.contains("vram") || region.contains("local"));
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -163,17 +232,21 @@ fn parse_fdinfo(text: &str, pdev: &str) -> Option<Fdinfo> {
         } else if let Some(name) = key.strip_prefix("drm-engine-") {
             let ns = value.strip_suffix(" ns")?.parse().ok()?;
             engines.entry(name.into()).or_insert((0, 1)).0 = ns;
-        } else if key.starts_with("drm-resident-") {
-            *resident.get_or_insert(0) += bytes(value)?;
-        } else if key.starts_with("drm-memory-") {
-            legacy += bytes(value)?;
+        } else if let Some(region) = key.strip_prefix("drm-resident-") {
+            resident.get_or_insert_default()[own(region)] += bytes(value)?;
+        } else if let Some(region) = key.strip_prefix("drm-total-") {
+            total.get_or_insert_default()[own(region)] += bytes(value)?;
+        } else if let Some(region) = key.strip_prefix("drm-memory-") {
+            legacy[own(region)] += bytes(value)?;
         }
     }
     on_device.then_some(())?;
+    let [shared, dedicated] = resident.or(total).unwrap_or(legacy);
     Some(Fdinfo {
         id: id?,
         engines,
-        memory: resident.unwrap_or(legacy),
+        memory: shared + dedicated,
+        dedicated,
     })
 }
 
@@ -261,6 +334,8 @@ impl Scanner {
                     group,
                     engines: info.engines,
                     memory: info.memory,
+                    // An APU's carve-out is RAM.
+                    dedicated: if device.apu { 0 } else { info.dedicated },
                 };
                 sample.clients.insert(info.id, client);
             }
@@ -297,8 +372,10 @@ pub struct Usage {
 pub struct AppUsage {
     /// The busiest engine's busy %, summed over the group's clients.
     pub busy_percent: f64,
-    /// The clients' memory in bytes now. Integrated GPUs keep it in RAM.
+    /// The clients' memory in bytes now. Integrated GPUs keep it all in RAM.
     pub memory_bytes: u64,
+    /// The part of `memory_bytes` in a discrete card's own memory.
+    pub dedicated_bytes: u64,
 }
 
 /// Busy shares between `prev` and `cur`. A client new since `prev` shows no busy time this
@@ -306,11 +383,12 @@ pub struct AppUsage {
 pub fn usage(prev: &Sample, cur: &Sample, elapsed: Duration) -> Usage {
     let ns = elapsed.as_nanos() as f64;
     // Busy share per engine, per group and for the whole device.
-    let mut groups = BTreeMap::<&Path, (BTreeMap<&str, f64>, u64)>::new();
+    let mut groups = BTreeMap::<&Path, (BTreeMap<&str, f64>, u64, u64)>::new();
     let mut device = BTreeMap::<&str, f64>::new();
     for (id, client) in &cur.clients {
-        let (busy, memory) = groups.entry(&client.group).or_default();
+        let (busy, memory, dedicated) = groups.entry(&client.group).or_default();
         *memory += client.memory;
+        *dedicated += client.dedicated;
         let Some(before) = prev.clients.get(id) else {
             busy.entry("").or_default();
             continue;
@@ -344,10 +422,11 @@ pub fn usage(prev: &Sample, cur: &Sample, elapsed: Duration) -> Usage {
         whole_device: cur.whole.is_some(),
         apps: groups
             .into_iter()
-            .map(|(group, (busy, memory_bytes))| {
+            .map(|(group, (busy, memory_bytes, dedicated_bytes))| {
                 let usage = AppUsage {
                     busy_percent: busiest(&busy),
                     memory_bytes,
+                    dedicated_bytes,
                 };
                 (group.to_path_buf(), usage)
             })
@@ -401,6 +480,7 @@ mod tests {
             let device = Device {
                 pdev: PDEV.into(),
                 vendor: "Intel",
+                apu: false,
                 whole: None,
             };
             Scanner::default().read(&self.0, uid, &device)
@@ -427,7 +507,19 @@ mod tests {
         // amdgpu before 6.x: only drm-memory-*.
         let amd = "drm-driver:\tamdgpu\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t5\n\
                    drm-memory-vram:\t2 MiB\ndrm-memory-gtt:\t512 KiB\ndrm-engine-gfx:\t10 ns\n";
-        assert_eq!(parse_fdinfo(amd, PDEV).unwrap().memory, 2560 * 1024);
+        let amd = parse_fdinfo(amd, PDEV).unwrap();
+        // The VRAM part is the card's own.
+        assert_eq!((amd.memory, amd.dedicated), (2560 * 1024, 2 << 20));
+        // A discrete i915 card: local memory and its stolen part are its own.
+        let dg2 = "drm-driver:\ti915\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t6\n\
+                   drm-resident-system0:\t1 MiB\ndrm-resident-local0:\t2 MiB\n\
+                   drm-resident-stolen-local0:\t1 MiB\n";
+        assert_eq!(parse_fdinfo(dg2, PDEV).unwrap().dedicated, 3 << 20);
+        // A driver that gives only totals: the total, summed over its regions.
+        let total = "drm-driver:\txe\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t9\n\
+                     drm-total-gtt:\t3 MiB\ndrm-total-system:\t1 MiB\n";
+        let total = parse_fdinfo(total, PDEV).unwrap();
+        assert_eq!((total.memory, total.dedicated), (4 << 20, 0));
     }
 
     #[test]
@@ -513,6 +605,18 @@ mod tests {
             ..Sample::default()
         };
         assert_eq!(usage(&amd, &amd, Duration::from_secs(2)).busy_percent, 37.0);
+    }
+
+    /// The flag as the kernel writes it: `ids_flags` 136 bytes in (checked against the UAPI
+    /// header's `offsetof`), FUSION its lowest bit.
+    #[test]
+    fn an_apu_is_the_device_info_with_the_fusion_flag() {
+        let mut info = [0u8; DEVICE_INFO];
+        assert!(!fusion(&info));
+        info[136..144].copy_from_slice(&0x5u64.to_ne_bytes());
+        assert!(fusion(&info));
+        info[136..144].copy_from_slice(&0x4u64.to_ne_bytes());
+        assert!(!fusion(&info));
     }
 
     #[test]

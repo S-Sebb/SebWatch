@@ -2,6 +2,7 @@
 
 pub mod cgroup;
 pub mod cpu_io;
+pub mod disk;
 pub mod drm;
 pub mod memory;
 pub mod naming;
