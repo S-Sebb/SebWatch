@@ -207,7 +207,9 @@ export struct Row {
 
 // One line of text, laid out in the room Breeze's text takes. Windows Light and Dark draw it in
 // Segoe UI but size it as the system's sans at Breeze's 10 pt (small 9 pt), so every element sits
-// where it does in Breeze (#114); elsewhere the two are the same text.
+// where it does in Breeze (#114); elsewhere the two are the same text. A text another follows on
+// its line (a row's name before its detail) is `as-drawn`: as wide as its drawn words, so the
+// follower starts right after them; `slack` is the room that gives back.
 component Label {
     in property <string> text;
     in property <string> font-family: Theme.font;
@@ -218,9 +220,11 @@ component Label {
     in property <TextVerticalAlignment> vertical-alignment: center;
     in property <TextOverflow> overflow: clip;
     in property <TextWrap> wrap: no-wrap;
+    in property <bool> as-drawn;
     out property <FontMetrics> font-metrics: probe.font-metrics;
-    min-width: probe.min-width;
-    preferred-width: probe.preferred-width;
+    out property <length> slack: self.as-drawn ? max(0, probe.preferred-width - shown.preferred-width) : 0;
+    min-width: self.as-drawn ? shown.min-width : probe.min-width;
+    preferred-width: self.as-drawn ? shown.preferred-width : probe.preferred-width;
     min-height: probe.min-height;
     preferred-height: probe.preferred-height;
     horizontal-stretch: 0;
@@ -240,7 +244,7 @@ component Label {
         // A wrapped text's height at the width it is given.
         width: root.width;
     }
-    Text {
+    shown := Text {
         width: 100%;
         height: 100%;
         accessible-role: none;
@@ -965,11 +969,17 @@ component BarView {
         spacing: 5px;
         HorizontalLayout {
             spacing: 8px;
-            title := SectionTitle {
-                text: root.bar.title;
-            }
-            if root.explained: SwapExplain {
-                info: root.info;
+            // The title and its ⓘ in Breeze's room, the ⓘ right after the drawn title.
+            HorizontalLayout {
+                spacing: 8px;
+                padding-right: title.slack;
+                title := SectionTitle {
+                    text: root.bar.title;
+                    as-drawn: root.explained;
+                }
+                if root.explained: SwapExplain {
+                    info: root.info;
+                }
             }
             Muted {
                 horizontal-stretch: 1;
@@ -1639,6 +1649,7 @@ component MenuButton {
                                 alignment: start;
                                 Label {
                                     text: c.name;
+                                    as-drawn: c.note != "";
                                 }
                                 Muted {
                                     text: c.note;
@@ -2587,9 +2598,12 @@ component DiskPage {
                         spacing: 4px;
                         if i > 0: Muted {
                             text: "›";
+                            as-drawn: true;
                         }
                         Label {
                             text: c;
+                            // The stretch after the path takes the room this gives back.
+                            as-drawn: true;
                             // The path gives way first: Rescan and the sizes stay whole.
                             overflow: elide;
                             min-width: Math.min(self.preferred-width, 24px);
@@ -2657,6 +2671,7 @@ component DiskPage {
                     }
                     Label {
                         text: r.name;
+                        as-drawn: r.admin;
                         font-size: Theme.small;
                         font-weight: r.hovered ? (Theme.picnic ? 800 : 700) : Theme.weight;
                         horizontal-stretch: r.admin ? 0 : 1;
@@ -3141,6 +3156,7 @@ component RowView inherits Rectangle {
                 alignment: start;
                 Label {
                     text: root.entry.name;
+                    as-drawn: root.entry.detail != "";
                     font-size: root.small;
                     color: root.entry.kind == RowKind.kernel || root.entry.kind == RowKind.more ? root.muted : Theme.fg;
                     font-weight: root.entry.kind == RowKind.group ? (Theme.picnic ? 800 : 700) : Theme.weight;

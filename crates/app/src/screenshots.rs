@@ -1886,12 +1886,24 @@ fn sebchat_lines_up_with_breeze() {
 }
 
 /// #114: Windows Light and Dark draw Segoe UI but lay everything out where Breeze Light does:
-/// every element a screen reader sees, in each page, at the default size and the smallest.
+/// every element a screen reader sees, in each page (the Disk page also zoomed in, with its path),
+/// at the default size and the smallest. The one exception is a run of texts on a line: there a
+/// text another follows is as wide as its drawn words, and what follows starts right after them,
+/// as far after as in Breeze.
 #[test]
 fn windows_lines_up_with_breeze() {
     let (shot, ui) = sample_window();
     let theme = ui.global::<Theme>();
-    let geometry = |ui: &MainWindow| -> Vec<(String, [f32; 4])> {
+    let (mut mount, mut scan) = crate::disk::tests::sample();
+    (mount.used, scan.used) = (552 << 30, 552 << 30);
+    crate::DISK.set(Default::default());
+    crate::DISK.with_borrow_mut(|d| {
+        d.set_drives(vec![mount.clone()]);
+        d.add("/".into(), scan);
+    });
+    crate::setup_pages(&ui, 0, vec![mount], None, |_| {});
+    type Geometry = Vec<(String, [f32; 4])>;
+    let geometry = |ui: &MainWindow| -> Geometry {
         i_slint_backend_testing::ElementQuery::from_root(ui)
             .match_predicate(|e| {
                 e.accessible_role()
@@ -1908,10 +1920,20 @@ fn windows_lines_up_with_breeze() {
             })
             .collect()
     };
+    let (mut leaders, mut followers) = (Vec::new(), Vec::new());
     for (width, height) in [(1000, 844), (760, 480)] {
-        shot.window.set_size(PhysicalSize::new(width, height));
-        for page in 0..3 {
-            ui.set_page(page);
+        let at = Shot {
+            width,
+            height,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        at.window.set_size(PhysicalSize::new(width, height));
+        for (page, zoomed) in [(0, false), (1, false), (2, false), (2, true)] {
+            let view = format!(
+                "page {page}{}, {width}×{height}",
+                if zoomed { " zoomed" } else { "" }
+            );
             let mut seen = Vec::new();
             for (choice, windows) in [
                 (ThemeChoice::Light, false),
@@ -1920,35 +1942,103 @@ fn windows_lines_up_with_breeze() {
             ] {
                 theme.set_choice(choice);
                 theme.set_windows(windows);
-                shot.render();
-                seen.push(geometry(&ui));
+                ui.set_page(page);
+                if zoomed {
+                    ui.invoke_disk_row(0);
+                }
+                crate::show_disk(&ui);
+                let pixels = at.render();
+                seen.push((geometry(&ui), pixels));
+                if zoomed {
+                    ui.invoke_disk_crumb(0);
+                }
             }
-            for (name, windows) in [("Windows Light", &seen[1]), ("Windows Dark", &seen[2])] {
-                let keys =
-                    |g: &[(String, [f32; 4])]| g.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
-                let (a, b) = (keys(&seen[0]), keys(windows));
+            let breeze = &seen[0].0;
+            for (name, (windows, pixels)) in
+                [("Windows Light", &seen[1]), ("Windows Dark", &seen[2])]
+            {
+                let keys = |g: &Geometry| g.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
                 assert_eq!(
-                    a.iter()
-                        .filter(|k| !b.contains(k))
-                        .chain(b.iter().filter(|k| !a.contains(k)))
-                        .collect::<Vec<_>>(),
-                    Vec::<&String>::new(),
-                    "{name}, page {page}, {width}×{height}: the same elements"
+                    keys(breeze),
+                    keys(windows),
+                    "{name}, {view}: the same elements"
                 );
-                let moved: Vec<_> = seen[0]
-                    .iter()
-                    .zip(windows)
-                    .filter(|(a, b)| a != b)
-                    .map(|((k, a), (_, b))| format!("{k}: {a:?} -> {b:?}"))
-                    .collect();
+                let same_line =
+                    |a: &[f32; 4], b: &[f32; 4]| a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+                // Leaders: narrower than in Breeze, where they were. Their drawn words end at
+                // their right edge: ink in their last 3 px, none in the 2 px past it.
+                // Leaders: narrower than in Breeze, on the same line. Their drawn words end at
+                // their right edge: ink in their last 3 px, none in the 2 px past it.
+                let narrower =
+                    |b: &[f32; 4], w: &[f32; 4]| w[1] == b[1] && w[3] == b[3] && w[2] < b[2];
+                // Followers: moved left on their line, as far after a leader before them as in
+                // Breeze; a follower can lead the next text (a path's parts).
+                let follows = |b: &[f32; 4], w: &[f32; 4]| {
+                    w[1] == b[1]
+                        && w[3] == b[3]
+                        && w[0] < b[0]
+                        && breeze.iter().zip(windows).any(|((_, lb), (_, lw))| {
+                            narrower(lb, lw)
+                                && same_line(lw, w)
+                                && lw[0] + lw[2] <= w[0]
+                                && w[0] - (lw[0] + lw[2]) == b[0] - (lb[0] + lb[2])
+                        })
+                };
+                let mut moved = Vec::new();
+                for ((key, b), (_, w)) in breeze.iter().zip(windows) {
+                    if b == w {
+                        continue;
+                    }
+                    let follower = follows(b, w);
+                    let leader = narrower(b, w) && (w[0] == b[0] || follower);
+                    if leader {
+                        leaders.push(key.clone());
+                        if follower {
+                            followers.push(key.clone());
+                        }
+                        let (right, y0, y1) = (
+                            (w[0] + w[2]).round() as usize,
+                            w[1].ceil() as usize,
+                            (w[1] + w[3]).floor() as usize,
+                        );
+                        let px = |x: usize, y: usize| pixels[y * width as usize + x];
+                        let ink = (y0..y1)
+                            .any(|y| (right - 3..right).any(|x| px(x, y) != px(right + 1, y)));
+                        let clear = (y0..y1).all(|y| px(right, y) == px(right + 1, y));
+                        assert!(
+                            ink && clear,
+                            "{name}, {view}: {key}'s words end at its edge {right}"
+                        );
+                    } else if follower && (w[2] == b[2] || w[0] + w[2] == b[0] + b[2]) {
+                        // The same size, or an elided one up to the same right edge.
+                        followers.push(key.clone());
+                    } else {
+                        moved.push(format!("{key}: {b:?} -> {w:?}"));
+                    }
+                }
                 assert!(
                     moved.is_empty(),
-                    "{name}, page {page}, {width}×{height}: moved from Breeze Light:\n{}",
+                    "{name}, {view}: moved from Breeze Light:\n{}",
                     moved.join("\n")
                 );
             }
         }
     }
+    // The rows' names before their details, the Swap title before its ⓘ, the path's parts.
+    for (key, runs) in [
+        ("Some(Text) Some(\"Claude agents\")", &leaders),
+        ("Some(Text) Some(\"17 agents\")", &followers),
+        ("Some(Text) Some(\"Swap\")", &leaders),
+        (
+            "Some(Button) Some(\"Memory pressure and swap\")",
+            &followers,
+        ),
+        ("Some(Text) Some(\"›\")", &leaders),
+        ("Some(Button) Some(\"home\")", &followers),
+    ] {
+        assert!(runs.contains(&key.to_string()), "{key} in a run");
+    }
+    theme.set_windows(false);
 }
 
 /// `scripts/bench processes`: the CPU one refresh costs, reading and showing it, with the app
