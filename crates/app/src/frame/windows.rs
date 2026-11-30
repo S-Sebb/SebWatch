@@ -32,14 +32,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
 };
 
-use crate::{MainWindow, WindowFrame};
+use crate::{MainWindow, Theme, WindowFrame};
 
 thread_local! {
     static WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
     static COMPONENT: std::cell::RefCell<Weak<MainWindow>> = Default::default();
-    // The Maximise button in the window, in logical pixels: x, y, width, height.
-    static BUTTON: Cell<[f32; 4]> = const { Cell::new([0.0; 4]) };
-    static SHADOW: Cell<bool> = const { Cell::new(false) };
     static HOVER: Cell<bool> = const { Cell::new(false) };
     static PRESSED: Cell<bool> = const { Cell::new(false) };
 }
@@ -47,9 +44,8 @@ thread_local! {
 pub fn decorate(window: &MainWindow) {
     COMPONENT.set(window.as_weak());
     let frame = window.global::<WindowFrame>();
-    frame.on_maximize_button(|x, y, width, height| BUTTON.set([x, y, width, height]));
+    // Theme changes; the theme at the start is the one there when the window exists.
     frame.on_system_shadow(|on| {
-        SHADOW.set(on);
         if let Some(hwnd) = WINDOW.get() {
             shadow(hwnd, on);
         }
@@ -71,7 +67,7 @@ pub fn decorate(window: &MainWindow) {
         };
         let hwnd = handle.hwnd.get() as HWND;
         WINDOW.set(Some(hwnd));
-        shadow(hwnd, SHADOW.get());
+        shadow(hwnd, !component.global::<Theme>().get_picnic());
         unsafe { SetWindowSubclass(hwnd, Some(subclass), 1, 0) };
     });
 }
@@ -161,8 +157,14 @@ fn over_button(hwnd: HWND, lparam: LPARAM) -> bool {
     // Slint's scale factor is the window's DPI over 96.
     let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
     let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
-    let [left, top, width, height] = BUTTON.get();
-    (left..left + width).contains(&x) && (top..top + height).contains(&y)
+    // Plain values the button sets, so reading them is safe whatever Slint is doing below.
+    let Some(component) = COMPONENT.with_borrow(Weak::upgrade) else {
+        return false;
+    };
+    let frame = component.global::<WindowFrame>();
+    let (left, top) = (frame.get_maximize_x(), frame.get_maximize_y());
+    (left..left + frame.get_maximize_width()).contains(&x)
+        && (top..top + frame.get_maximize_height()).contains(&y)
 }
 
 fn show(hover: bool, pressed: bool) {

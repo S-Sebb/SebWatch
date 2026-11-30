@@ -2004,12 +2004,15 @@ fn sebchat_lines_up_with_breeze() {
 #[test]
 fn maximise_button_place() {
     let (shot, ui) = sample_window();
-    let place = Rc::new(Cell::new([0.0; 4]));
     let frame = ui.global::<WindowFrame>();
-    frame.on_maximize_button({
-        let place = place.clone();
-        move |x, y, width, height| place.set([x, y, width, height])
-    });
+    let place = || {
+        [
+            frame.get_maximize_x(),
+            frame.get_maximize_y(),
+            frame.get_maximize_width(),
+            frame.get_maximize_height(),
+        ]
+    };
     for (choice, windows) in [
         (ThemeChoice::Light, false),
         (ThemeChoice::Light, true),
@@ -2027,7 +2030,7 @@ fn maximise_button_place() {
             let (p, s) = (button.absolute_position(), button.size());
             let top = if maximized { p.y } else { p.y.max(6.0) };
             assert_eq!(
-                place.get(),
+                place(),
                 [p.x, top, s.width, p.y + s.height - top],
                 "{choice:?}, Windows {windows}, maximised {maximized}"
             );

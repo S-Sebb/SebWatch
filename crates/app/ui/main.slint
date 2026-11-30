@@ -1559,6 +1559,14 @@ component MenuButton {
         accept
     }
 
+    // On Windows a press on Maximise goes to the frame, not to the popup's click outside.
+    property <bool> maximize-pressed: WindowFrame.maximize-pressed;
+    changed maximize-pressed => {
+        if self.maximize-pressed {
+            menu.close();
+        }
+    }
+
     function close() {
         menu.close();
         if root.keyboard {

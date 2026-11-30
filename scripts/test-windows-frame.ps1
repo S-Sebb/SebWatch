@@ -4,7 +4,8 @@
 # Maximise button as its maximise button (Snap layouts), and it hovers and clicks; double click,
 # drag, resize down to the minimum size, the window menu. Writes one line per check to
 # out\results.txt, captures to out\*.png, then out\done.txt. Stops only the processes it started.
-param([string]$dir)
+# $scale is the session's requested scaling in percent.
+param([string]$dir, [int]$scale = 100)
 $ErrorActionPreference = 'Stop'
 $out = "$dir\out"
 $results = "$out\results.txt"
@@ -127,7 +128,8 @@ try {
     $h = $a.h
     $c = Client $h
     $s = $c.s
-    Line "INFO scale $([math]::Round($s * 100)) %, window $($c.w)x$($c.h) px"
+    $got = [math]::Round($s * 100)
+    if ($got -eq $scale) { Line "PASS scale: $got %, window $($c.w)x$($c.h) px" } else { Line "FAIL scale: $got %, asked for $scale %" }
     Capture $h 'windows-light'
     # Windows Light: 46 px caption buttons at the right edge inside the 1 px outline, Maximise the
     # second from the right; below the 6 px top resize edge.

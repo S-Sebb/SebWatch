@@ -21,10 +21,13 @@ export global WindowFrame {
     out property <length> edge: 6px;
     // Windows (#121): Windows tracks the pointer over the Maximise button itself, for Snap
     // layouts, so it says when the button is under the pointer or pressed; the button says where
-    // it lies, short of the top resize edge.
+    // it lies in the window, short of the top resize edge.
     in property <bool> maximize-hover;
     in property <bool> maximize-pressed;
-    callback maximize-button(length, length, length, length);
+    in-out property <length> maximize-x;
+    in-out property <length> maximize-y;
+    in-out property <length> maximize-width;
+    in-out property <length> maximize-height;
     // Whether the system draws the window's shadow (Windows: not round SebChat's own).
     callback system-shadow(bool);
     // Windows 11's caption buttons under the pointer and pressed.
@@ -59,7 +62,10 @@ component WindowButton {
     property <length> bottom: self.absolute-position.y + self.height;
     function place() {
         if root.snaps {
-            WindowFrame.maximize-button(root.left, root.top, root.right - root.left, root.bottom - root.top);
+            WindowFrame.maximize-x = root.left;
+            WindowFrame.maximize-y = root.top;
+            WindowFrame.maximize-width = root.right - root.left;
+            WindowFrame.maximize-height = root.bottom - root.top;
         }
     }
     init => {
