@@ -525,7 +525,8 @@ opened then and held, so a PID reused later is never touched.
   biggest apps in their own colours, Other apps (the rest's RAM in use), Left by closed apps
   (its RAM in use; solid, its own colour), Zswap pool, Kernel, drivers and unattributed, File
   cache (every app's file cache plus the system kernel caches, hatched) and Free; the shares
-  add up to `MemTotal`. In every bar a part of 0 bytes is left out, bar and legend; a part
+  add up to `MemTotal`. Its title's used is `MemTotal` less Free and File cache: the solid
+  part, as the kernel frees file cache on demand (#164). In every bar a part of 0 bytes is left out, bar and legend; a part
   read on a bar whose total is 0 (no swap) stays in the legend, without width. Should the parts
   still claim more than the bar's total, their shares shrink to fit, so a bar never runs past
   its card; the legend keeps their sizes, the tooltips' % the share of the bar they fill. Each segment's tooltip is its name, size and share of the bar; an app's
