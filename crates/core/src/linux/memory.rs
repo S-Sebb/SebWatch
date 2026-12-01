@@ -174,8 +174,9 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
     }
     // File cache is everything the kernel frees on its own, system-wide: what no cgroup is
     // charged for (the root group's page cache, reclaimable kernel memory outside the slab and
-    // outside any group) comes out of the remainder. The system-wide figure wins over the
-    // per-cgroup one, but the remainder can't go below 0.
+    // outside any group) comes out of the remainder, which can't go below 0. Should the apps'
+    // file cache, read moments apart, exceed the system-wide figure, they keep theirs and
+    // nothing more is added.
     let apps_cache: u64 = apps.iter().map(|a| a.file_cache).sum();
     let system_caches = file_cache.saturating_sub(apps_cache).min(unattributed);
     let kernel_and_drivers = unattributed - system_caches;
@@ -241,19 +242,22 @@ pub fn splits_by_app(cgroup_root: &Path) -> bool {
 }
 
 /// Everything the kernel frees on its own, system-wide, and the reclaimable kernel memory part
-/// of it: `Active(file) + Inactive(file) + KReclaimable` (shmem is on the anon lists, so not in
-/// it). Before Linux 4.20 there is no `KReclaimable`: `SReclaimable` stands in.
+/// of it: `Buffers + Cached - Shmem + KReclaimable`. That is the page cache on the same basis
+/// as a group's `file - shmem`: mlocked file pages in, lazily freed (`MADV_FREE`) anonymous
+/// pages out (they stay in their app's `anon`), where the file LRU lists would count them the
+/// other way round. Before Linux 4.20 there is no `KReclaimable`: `SReclaimable` stands in.
 fn file_cache(meminfo: &str) -> io::Result<(u64, u64)> {
     let kb = |key: &str| meminfo_bytes(meminfo, key);
     let reclaimable = kb("KReclaimable")
         .or_else(|_| kb("SReclaimable"))
         .unwrap_or(0);
-    let page_cache = kb("Active(file)")? + kb("Inactive(file)")?;
+    let (buffers, shmem) = (kb("Buffers").unwrap_or(0), kb("Shmem").unwrap_or(0));
+    let page_cache = (buffers + kb("Cached")?).saturating_sub(shmem);
     Ok((page_cache + reclaimable, reclaimable))
 }
 
 /// The whole system's memory from `/proc/meminfo`, for a system that can't split it by app.
-/// File cache is `Active(file) + Inactive(file) + KReclaimable`.
+/// File cache is `Buffers + Cached - Shmem + KReclaimable`.
 pub fn totals(proc_root: &Path) -> io::Result<Totals> {
     let meminfo = read_meminfo(proc_root)?;
     let kb = |key: &str| meminfo_bytes(&meminfo, key);

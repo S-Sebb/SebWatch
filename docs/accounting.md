@@ -229,8 +229,8 @@ shown as read, its parts over the total, and the bar scales them to fit.
 |---|---|
 | Free | `MemFree` |
 | Zswap pool | `Zswap` minus every app's `zswap`: only the part of the compressed pool no app accounts for (each app's share is already in its RAM in use; `Zswapped` is how much the pool holds) |
-| File cache | `Active(file) + Inactive(file) + KReclaimable` (`SReclaimable` before Linux 4.20, which has no `KReclaimable`): everything the kernel frees on its own, system-wide. Shmem sits on the anon lists, so it is not in it (#166) |
-| System file cache | File cache minus every app's file cache (Left by closed apps included), at most the remainder below: what no cgroup is charged for, such as the root group's page cache (kernel-initiated reads, early boot), reclaimable kernel memory outside the slab (some GPU drivers' pools) and reclaimable slab no cgroup is charged for. Where it and the apps' figures disagree, the system-wide File cache wins, down to a remainder of 0 |
+| File cache | `Buffers + Cached - Shmem + KReclaimable` (`SReclaimable` before Linux 4.20, which has no `KReclaimable`): everything the kernel frees on its own, system-wide (#166). The page cache part is on the same basis as a group's `file - shmem`: shared memory and tmpfs are out, and so are lazily freed (`MADV_FREE`) anonymous pages, which sit on the file LRU lists but stay in their app's RAM in use (`anon`), so `Active(file) + Inactive(file)` would count them twice. It includes dirty and writeback pages, which the kernel writes out before it frees them (Windows' Standby list leaves its modified pages out), and any mlocked file pages |
+| System file cache | File cache minus every app's file cache (Left by closed apps included), between 0 and the remainder below: what no cgroup is charged for, such as the root group's page cache (kernel-initiated reads, early boot), block device buffers, reclaimable kernel memory outside the slab (some GPU drivers' pools) and reclaimable slab no cgroup is charged for. It takes from Kernel, drivers and unattributed down to 0; should the apps' file cache, read moments apart, exceed File cache, the apps keep theirs and it is 0 |
 | Kernel, drivers and unattributed | `MemTotal - MemFree - Zswap pool - sum(apps' RAM in use + file cache) - system file cache` (Left by closed apps included): memory no cgroup is charged for and the kernel can't free on its own (boot allocations, unreclaimable kernel memory, GPU driver memory), and whatever the per-cgroup counters miss |
 | Available | `MemAvailable` |
 | Pressure | `/proc/pressure/memory`, `some avg10` (the swap popup's first line) |
@@ -525,7 +525,7 @@ opened then and held, so a PID reused later is never touched.
 - **RAM bar**: what is in use, then what the kernel frees on its own, then Free: the five
   biggest apps in their own colours, Other apps (the rest's RAM in use), Left by closed apps
   (its RAM in use; solid, its own colour), Zswap pool, Kernel, drivers and unattributed, File
-  cache (everything the kernel frees on its own, system-wide: `Active(file) + Inactive(file) +
+  cache (everything the kernel frees on its own, system-wide: `Buffers + Cached - Shmem +
   KReclaimable`, every app's file cache plus the system file cache; hatched) and Free; the
   shares add up to `MemTotal`. Its title's used is `MemTotal` less Free and File cache: the
   solid part, as the kernel frees file cache on demand (#164), the root group's page cache and
@@ -614,7 +614,7 @@ opened then and held, so a PID reused later is never touched.
   root's `cgroup.subtree_control`, or without a systemd user session
   (`user.slice/user-<uid>.slice/user@<uid>.service`), a message replaces the table. The bars
   show totals from `/proc/meminfo`: RAM as "Used, not split by app" (`MemTotal - MemFree -
-  file cache - Zswap`), zswap pool, file cache (`Active(file) + Inactive(file) + KReclaimable`) and free; swap
+  file cache - Zswap`), zswap pool, file cache (`Buffers + Cached - Shmem + KReclaimable`) and free; swap
   as used (`SwapTotal - SwapFree`) and free; VRAM as used and free. CPU and disk come from the
   cgroup root's own `cpu.stat` and `io.stat`, which cover the whole system.
 - An expanded app reads its processes (`processes.rs`) only while expanded; its rows plus

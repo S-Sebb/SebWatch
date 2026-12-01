@@ -1,6 +1,5 @@
 MemTotal: 10000 kB
 MemFree: 1000 kB
 MemAvailable: 5000 kB
-Active(file): 0 kB
-Inactive(file): 0 kB
+Cached: 0 kB
 SReclaimable: 1200 kB
