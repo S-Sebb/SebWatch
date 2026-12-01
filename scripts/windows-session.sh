@@ -5,8 +5,11 @@
 # its own user, session, task and folder, removes them by name and SID, and checks they are gone.
 # The game backend in the Administrator session is never touched.
 
-# build_exe <logs> [patch command]: sebwatch.exe in <logs>, built from the repo's tracked files in a
-# MinGW container (podman); the patch command gets the copy's folder first.
+# build_exe <logs> [patch command]: sets $exe, this run's sebwatch.exe in <logs> (two runs of one
+# script don't share it), built from the repo's tracked files in a MinGW container (podman); the
+# patch command gets the copy's folder first. Each source tree and patch has its own copy and
+# Cargo target folder under cache/, built one run at a time: a build from another tree, or with
+# another patch, never stands in for this one (the copy keeps the files' times).
 build_exe() {
     local logs=$1; shift
     local cache=$HOME/t3-apps/SebWatch/cache
@@ -14,31 +17,28 @@ build_exe() {
     command -v podman >/dev/null || { echo "MISSING: podman (to build sebwatch.exe)"; exit 1; }
     command -v tcs-run >/dev/null || { echo "MISSING: tcs-run (yanglab16, for TCSBackEnd)"; exit 1; }
     [ -x "$cache/toolchain/rust/bin/cargo" ] || { echo "MISSING: $cache/toolchain"; exit 1; }
-    local src=$cache/test-windows-src-$$
-    rm -rf "$src" && mkdir -p "$src"
-    git -C "$repo" ls-files -z | (cd "$repo" && xargs -0 tar -c) | tar -x -C "$src"
-    if [ $# -gt 0 ]; then
-        "$@" "$src" >"$logs/patch.log" 2>&1 || { echo "FAIL patch (see $logs/patch.log)"; exit 1; }
-    fi
-    # One build at a time through the shared target folder, and its exe copied before the next
-    # one starts: the test scripts build before they wait for the device.
-    mkdir -p /tmp/agent-locks
+    local key
+    key=$(printf '%s\n%s' "$repo" "$*" | sha1sum | cut -c1-12)
+    local build=$cache/windows-test-$key
+    exe=$logs/sebwatch-$(date +%Y%m%d_%H%M%S)-$$.exe
+    mkdir -p "$build" /tmp/agent-locks
     {
-        flock -w 3600 9 || { echo "FAIL build: no build lock in 1 h"; rm -rf "$src"; exit 1; }
+        flock -w 3600 9 || { echo "FAIL build: no build lock in 1 h"; exit 1; }
+        rm -rf "$build/src" && mkdir -p "$build/src"
+        git -C "$repo" ls-files -z | (cd "$repo" && xargs -0 tar -c) | tar -x -C "$build/src"
+        if [ $# -gt 0 ]; then
+            "$@" "$build/src" >"$logs/patch.log" 2>&1 || { echo "FAIL patch (see $logs/patch.log)"; exit 1; }
+        fi
         if ! podman image exists localhost/sebwatch-mingw; then
             printf 'FROM docker.io/library/ubuntu:24.04\nRUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 ca-certificates && rm -rf /var/lib/apt/lists/*\n' |
-                timeout 900 podman build -t localhost/sebwatch-mingw - >"$logs/image.log" 2>&1 || { echo "FAIL build image (see $logs/image.log)"; rm -rf "$src"; exit 1; }
+                timeout 900 podman build -t localhost/sebwatch-mingw - >"$logs/image.log" 2>&1 || { echo "FAIL build image (see $logs/image.log)"; exit 1; }
         fi
-        if ! timeout 1200 podman run --rm --userns=keep-id -v "$cache:$cache" -w "$src" -e CARGO_HOME="$cache/cargo" \
-            -e CARGO_TARGET_DIR="$cache/target-windows-renderer" -e PATH="$cache/toolchain/rust/bin:/usr/bin:/bin" \
-            localhost/sebwatch-mingw cargo build --release --target x86_64-pc-windows-gnu -p sebwatch >"$logs/build.log" 2>&1; then
-            rm -rf "$src"
-            echo "FAIL build (see $logs/build.log)"; exit 1
-        fi
-        cp "$cache/target-windows-renderer/x86_64-pc-windows-gnu/release/sebwatch.exe" "$logs/sebwatch.exe" ||
-            { rm -rf "$src"; echo "FAIL build: exe not copied"; exit 1; }
-    } 9>/tmp/agent-locks/sebwatch-windows-build.lock
-    rm -rf "$src"
+        timeout 1200 podman run --rm --userns=keep-id -v "$cache:$cache" -w "$build/src" -e CARGO_HOME="$cache/cargo" \
+            -e CARGO_TARGET_DIR="$build/target" -e PATH="$cache/toolchain/rust/bin:/usr/bin:/bin" \
+            localhost/sebwatch-mingw cargo build --release --target x86_64-pc-windows-gnu -p sebwatch >"$logs/build.log" 2>&1 ||
+            { echo "FAIL build (see $logs/build.log)"; exit 1; }
+        cp "$build/target/x86_64-pc-windows-gnu/release/sebwatch.exe" "$exe" || { echo "FAIL build: exe not copied"; exit 1; }
+    } 9>"/tmp/agent-locks/sebwatch-windows-build-$key.lock"
     echo "PASS build"
 }
 
@@ -49,7 +49,7 @@ tps() { # Windows PowerShell on TCSBackEnd, script on stdin, UTF-8 out
 }
 
 # run_in_session <logs> <ps1> <check>...: under tcs-run (the lock held, the VPN up), copies
-# <logs>/sebwatch.exe and <ps1> to the run's folder and runs <ps1> there as the run's user, in its
+# $exe (as sebwatch.exe) and <ps1> to the run's folder and runs <ps1> there as the run's user, in its
 # session at SCALE % (100). <ps1> gets the folder, writes one line per check to out\results.txt,
 # each app's stderr to out\*.err, then out\done.txt; out\shot-ready.txt asks for a capture of the
 # session, saved as <logs>/shot.png. Prints the results; returns 0 only if each <check> passed,
@@ -86,7 +86,7 @@ EOF
 )
     [ -n "$sid" ] || { echo "FAIL setup: no user made (see $logs/setup.log)"; return 1; }
     created=1
-    scp -q "$logs/sebwatch.exe" "$ps1" "TCSBackEnd:C:/$name/" 2>>"$logs/setup.log" || { echo "FAIL setup (see $logs/setup.log)"; return 1; }
+    { scp -q "$exe" "TCSBackEnd:C:/$name/sebwatch.exe" && scp -q "$ps1" "TCSBackEnd:C:/$name/"; } 2>>"$logs/setup.log" || { echo "FAIL setup (see $logs/setup.log)"; return 1; }
 
     # The run user's session, at the scale asked for.
     ssh -N -o ExitOnForwardFailure=yes -L 13389:127.0.0.1:3389 TCSBackEnd 2>"$logs/tunnel.log" & tunnel=$!
@@ -175,6 +175,7 @@ EOF
 }
 
 cleanup_session() {
+    rm -f "${exe:-}"
     [ -n "${rdp:-}" ] && { pkill -P "$rdp" 2>/dev/null; kill "$rdp" 2>/dev/null; }
     [ -n "${tunnel:-}" ] && kill "$tunnel" 2>/dev/null
     rdp= tunnel=

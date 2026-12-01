@@ -46,6 +46,7 @@ public static class W {
     }
 }
 '@
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $WIN = 0x5B; $CTRL = 0x11; $ALT = 0x12; $ESC = 0x1B; $F7 = 0x76; $F8 = 0x77; $F9 = 0x78
 $TAB = 0x09; $ENTER = 0x0D; $HOME = 0x24; $DOWN = 0x28
 function Line($s) { Add-Content -Encoding UTF8 $results $s }
@@ -77,7 +78,17 @@ function Raised($a) {
 }
 function State($a) { "iconic $([W]::IsIconic($a.h)), in front $([W]::GetForegroundWindow() -eq $a.h)" }
 function Minimise($a) { [void][W]::ShowWindow($a.h, 6); Start-Sleep 1 }
-function Quit($a) { Stop-Process -Id $a.p.Id -Force; $a.p.WaitForExit(5000) | Out-Null }
+function Quit($a) {
+    Stop-Process -Id $a.p.Id -Force
+    if (-not $a.p.WaitForExit(10000)) { throw 'SebWatch still running 10 s after it was stopped' }
+}
+# Whether $a's window shows a text named $name, as UI Automation (Slint's AccessKit tree) sees it.
+function Shows($a, $name) {
+    $root = [Windows.Automation.AutomationElement]::FromHandle($a.h)
+    $named = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), $name
+    $found = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $named)
+    $found -and -not $found.Current.IsOffscreen
+}
 function Key($k) { [W]::Press($k); Start-Sleep -Milliseconds 300 }
 # Raises $a with its shortcut, then opens the menu from the keyboard (Tab to the menu button) and
 # starts recording (Home, then Down past the four themes to Change shortcut…).
@@ -128,11 +139,21 @@ try {
         Line 'PASS fallback: Windows gives no app Win+Esc here, so the default check covered it'
     }
 
-    # Recording: a free chord is taken and saved; one another process holds (this script:
-    # Ctrl+Alt+F8) is caught there too, named as taken and not passed to that process.
+    # Recording: the hook takes every key while recording, so a Win chord doesn't reach Windows
+    # (no Start menu); a free chord is taken and saved; one another process holds (this script:
+    # Ctrl+Alt+F8) is caught there too, named as taken and not passed to that process, which has
+    # it back once recording ends.
     Remove-Item $settings -ErrorAction SilentlyContinue
     $a = Launch 'record'
     Recorder $a @($WIN, $ESC)
+    [W]::Press($WIN, $F7)
+    Start-Sleep 1
+    $text = Get-Content $settings -Raw -ErrorAction SilentlyContinue
+    if ($text -match 'shortcut=Win\+F7' -and [W]::GetForegroundWindow() -eq $a.h) { Line 'PASS recorder keeps Win from Windows (Win+F7, no Start menu)' }
+    else { Line "FAIL recorder keeps Win from Windows: settings '$text', $(State $a)" }
+    Quit $a
+    $a = Launch 'record-free'
+    Recorder $a @($WIN, $F7)
     [W]::Press($CTRL, $ALT, $F7)
     Start-Sleep 1
     $text = Get-Content $settings -Raw -ErrorAction SilentlyContinue
@@ -144,12 +165,17 @@ try {
         [W]::Press($CTRL, $ALT, $F8)
         Start-Sleep 1
         $stolen = [W]::HotkeyFired()
+        $shown = Shows $a 'Ctrl+Alt+F8 is taken by another app.'
         # Recording stopped at F8: F9 now changes nothing.
         [W]::Press($CTRL, $ALT, $F9)
         Start-Sleep 1
         $text = Get-Content $settings -Raw -ErrorAction SilentlyContinue
-        if (-not $stolen -and $text -match 'shortcut=Ctrl\+Alt\+F7') { Line 'PASS recorder catches a chord another app holds (Ctrl+Alt+F8)' }
-        else { Line "FAIL recorder catches a chord another app holds: went to that app $stolen, settings '$text'" }
+        if (-not $stolen -and $shown -and $text -match 'shortcut=Ctrl\+Alt\+F7') { Line 'PASS recorder catches a chord another app holds (Ctrl+Alt+F8)' }
+        else { Line "FAIL recorder catches a chord another app holds: went to that app $stolen, taken shown $shown, settings '$text'" }
+        [W]::Press($CTRL, $ALT, $F8)
+        Start-Sleep 1
+        if ([W]::HotkeyFired()) { Line 'PASS held chord back: Ctrl+Alt+F8 reaches its app after recording' }
+        else { Line 'FAIL held chord back: Ctrl+Alt+F8 no longer reaches its app' }
         [void][W]::UnregisterHotKey([IntPtr]::Zero, 8)
         Quit $a
     } else {

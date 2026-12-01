@@ -1,15 +1,17 @@
 //! One SebWatch at a time and its global shortcut (#120). The running one owns a named mutex and
 //! a message-only window; a second start finds that window, lets the first take the foreground and
-//! posts it a message to raise its window, then exits. The shortcut is a hotkey of the same window.
-//! While the menu records new keys, a low-level keyboard hook on that window's thread takes them
-//! before any app's hotkey does, so keys another app holds can be named as taken.
+//! sends it a message to raise its window, which the first answers once its window is raised, then
+//! exits. The shortcut is a hotkey of the same window. While the menu records new keys, a
+//! low-level keyboard hook on that window's thread takes every key from Windows (`Recorder`), so
+//! keys another app holds can be named as taken.
 
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Weak};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
@@ -17,34 +19,30 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
     FindWindowExW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK,
-    HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
-    PostMessageW, RegisterClassW, SendMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN, WNDCLASSW,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PostMessageW,
+    RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SendMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN, WNDCLASSW,
 };
 
-use super::shortcut::{self, Keys};
+use super::shortcut::{self, Keys, Recorded, Recorder};
 use crate::{MainWindow, Shortcut, settings};
 
 /// The mutex, per session as the D-Bus name is on Linux, and the listening window's class.
 const NAME: &str = "Local\\io.github.S_Sebb.SebWatch";
 const CLASS: &str = "io.github.S_Sebb.SebWatch";
-/// Posted by a second start.
+/// Sent by a second start; answered 1 once the window is raised.
 const RAISE: u32 = WM_APP;
 /// Sent by the window's thread: register the keys in (WPARAM, LPARAM), or none for key 0.
 const SET_KEYS: u32 = WM_APP + 1;
-/// Sent by the window's thread: hook the keyboard while recording (WPARAM 1) or stop (0).
+/// Sent by the window's thread: record with the keyboard hook (WPARAM 1) or stop (0). Stopped,
+/// the hook stays until the keys it took are let go.
 const RECORD: u32 = WM_APP + 2;
 const HOTKEY: i32 = 1;
-/// An unassigned virtual key, pressed after a recorded Win chord so that letting go of Win
-/// doesn't open the Start menu.
-const QUIET: u16 = 0xE8;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -57,16 +55,20 @@ thread_local! {
     static LISTENER: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     /// The main window, on the listening thread.
     static RAISED: RefCell<Option<Weak<MainWindow>>> = const { RefCell::new(None) };
-    /// The keyboard hook while recording, on the listening thread.
+    /// The listening window, the keyboard hook and its recorder, on the listening thread.
+    static OWN: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     static HOOK: Cell<HHOOK> = const { Cell::new(std::ptr::null_mut()) };
+    static RECORDER: RefCell<Recorder> = RefCell::new(Recorder::default());
 }
 
 /// Whether this is the only SebWatch running. If another one runs, its window is raised and this
-/// returns false. One that is exiting may hold the mutex without listening any more: then this
-/// lets go of it and tries again, for a few seconds, so this start isn't lost.
+/// returns false. One that is exiting may hold the mutex with its window gone or its listener no
+/// longer answering: then this lets go of the mutex and tries again, for up to 10 s, so this start
+/// isn't lost.
 pub fn first_instance() -> bool {
     let name = wide(NAME);
-    for _ in 0..50 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
         // SAFETY: the name is NUL-terminated; the handle is kept until `release` or closed here.
         let (mutex, existed) = unsafe {
             let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
@@ -88,7 +90,7 @@ pub fn first_instance() -> bool {
         if raised {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(200));
     }
     eprintln!("sebwatch: already running, but cannot raise its window");
     false
@@ -96,6 +98,10 @@ pub fn first_instance() -> bool {
 
 /// Gives up being the running SebWatch, so the one an update starts doesn't find this one.
 pub fn release() {
+    // Hidden for an update without closing: no keys are recorded meanwhile.
+    if !LISTENER.get().is_null() {
+        hook_keyboard(false);
+    }
     let mutex = MUTEX.replace(std::ptr::null_mut());
     if !mutex.is_null() {
         // SAFETY: the handle came from CreateMutexW and is closed once.
@@ -103,8 +109,8 @@ pub fn release() {
     }
 }
 
-/// Lets the running SebWatch take the foreground and asks it to raise its window; false while it
-/// has no listening window (starting, or exiting).
+/// Lets the running SebWatch take the foreground and asks it to raise its window; false unless it
+/// says it did (no listener yet while starting; none, or a hidden window, while exiting).
 fn raise_running() -> bool {
     let class = wide(CLASS);
     // SAFETY: plain Win32 calls with a NUL-terminated class name and a local out value.
@@ -121,7 +127,9 @@ fn raise_running() -> bool {
         let mut pid = 0;
         GetWindowThreadProcessId(window, &mut pid);
         AllowSetForegroundWindow(pid);
-        PostMessageW(window, RAISE, 0, 0) != 0
+        let mut raised = 0;
+        SendMessageTimeoutW(window, RAISE, 0, 0, SMTO_ABORTIFHUNG, 3000, &mut raised) != 0
+            && raised == 1
     }
 }
 
@@ -160,6 +168,7 @@ pub fn serve(window: &MainWindow) {
         if window.is_null() {
             return;
         }
+        OWN.set(window);
         // SAFETY: a zeroed MSG is valid; the loop runs until the app exits.
         unsafe {
             let mut message: MSG = std::mem::zeroed();
@@ -178,6 +187,20 @@ pub fn serve(window: &MainWindow) {
     }
     LISTENER.set(listener);
     setup_shortcut(window);
+    // Recording ends when SebWatch loses the front (Alt+Tab, a click elsewhere) or closes, as with
+    // Escape: no keys are taken from other apps after.
+    let weak = window.as_weak();
+    window.window().on_winit_window_event(move |_, event| {
+        // The menu is drawn inside the main window, so it losing focus means SebWatch did.
+        if matches!(
+            event,
+            WindowEvent::Focused(false) | WindowEvent::CloseRequested
+        ) && let Some(window) = weak.upgrade()
+        {
+            stop_recording(&window.global::<Shortcut>());
+        }
+        EventResult::Propagate
+    });
 }
 
 /// The listening window's messages, on its own thread.
@@ -188,10 +211,25 @@ unsafe extern "system" fn listen(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        RAISE | WM_HOTKEY => {
+        RAISE => {
+            // Answered once the UI thread raised the window, or not: it may be closing.
+            let (done, raised) = mpsc::channel();
+            let asked = RAISED.with_borrow(|weak| {
+                weak.as_ref().is_some_and(|weak| {
+                    weak.upgrade_in_event_loop(move |window| {
+                        let _ = done.send(raise(window));
+                    })
+                    .is_ok()
+                })
+            });
+            LRESULT::from(asked && raised.recv_timeout(Duration::from_secs(2)) == Ok(true))
+        }
+        WM_HOTKEY => {
             RAISED.with_borrow(|weak| {
                 if let Some(weak) = weak {
-                    let _ = weak.upgrade_in_event_loop(raise);
+                    let _ = weak.upgrade_in_event_loop(|window| {
+                        raise(window);
+                    });
                 }
             });
             0
@@ -212,20 +250,22 @@ unsafe extern "system" fn listen(
             }
         }
         RECORD => {
-            let hook = HOOK.replace(std::ptr::null_mut());
-            // SAFETY: the hook is this thread's, set below and removed once; the thread pumps
+            RECORDER.with_borrow_mut(|r| r.armed = wparam != 0);
+            let busy = RECORDER.with_borrow(Recorder::busy);
+            let hook = HOOK.get();
+            // SAFETY: the hook is this thread's, set and removed only here; the thread pumps
             // messages, as a low-level hook needs.
             unsafe {
-                if !hook.is_null() {
-                    UnhookWindowsHookEx(hook);
-                }
-                if wparam != 0 {
+                if busy && hook.is_null() {
                     HOOK.set(SetWindowsHookExW(
                         WH_KEYBOARD_LL,
                         Some(keyboard),
                         GetModuleHandleW(std::ptr::null()),
                         0,
                     ));
+                } else if !busy && !hook.is_null() {
+                    UnhookWindowsHookEx(hook);
+                    HOOK.set(std::ptr::null_mut());
                 }
             }
             0
@@ -235,23 +275,28 @@ unsafe extern "system" fn listen(
     }
 }
 
-/// Every key press anywhere while recording: one that makes a shortcut, pressed while SebWatch is
-/// in front, is taken from Windows and every app and goes to the menu.
+/// Every key event anywhere while hooked: the recorder says which it takes from Windows, and
+/// what goes to the menu. Injected keys count as typed ones (an on-screen keyboard, the device
+/// test's keybd_event).
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let down = wparam == WM_KEYDOWN as WPARAM || wparam == WM_SYSKEYDOWN as WPARAM;
-    if code == HC_ACTION as i32 && down {
+    if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, LPARAM points at the key's KBDLLHOOKSTRUCT.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        let keys = Keys::from_virtual(info.vkCode as u16, held());
-        if let Some(keys) = keys.filter(|_| info.flags & LLKHF_INJECTED == 0 && in_front()) {
-            if keys.modifiers & MOD_WIN != 0 {
-                quiet_start_menu();
-            }
+        let down = wparam == WM_KEYDOWN as WPARAM || wparam == WM_SYSKEYDOWN as WPARAM;
+        let (taken, recorded) = RECORDER.with_borrow_mut(|r| r.key(info.vkCode, down, in_front()));
+        if let Some(recorded) = recorded {
             RAISED.with_borrow(|weak| {
                 if let Some(weak) = weak {
-                    let _ = weak.upgrade_in_event_loop(move |window| take(&window, keys));
+                    let _ = weak.upgrade_in_event_loop(move |window| show(&window, recorded));
                 }
             });
+        }
+        if !RECORDER.with_borrow(Recorder::busy) {
+            // Unhooked from the window procedure, not from inside the hook.
+            // SAFETY: the listening window is this thread's.
+            unsafe { PostMessageW(OWN.get(), RECORD, 0, 0) };
+        }
+        if taken {
             return 1;
         }
     }
@@ -259,20 +304,14 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// The modifiers held now, as `MOD_*` flags.
-fn held() -> u32 {
-    // SAFETY: plain reads of the keyboard state.
-    let down = |key: u16| unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
-    [
-        (VK_CONTROL, MOD_CONTROL),
-        (VK_MENU, MOD_ALT),
-        (VK_SHIFT, MOD_SHIFT),
-        (VK_LWIN, MOD_WIN),
-        (VK_RWIN, MOD_WIN),
-    ]
-    .into_iter()
-    .filter(|&(key, _)| down(key))
-    .fold(0, |all, (_, flag)| all | flag)
+/// What the recorder took, in the menu.
+fn show(window: &MainWindow, recorded: Recorded) {
+    let global = window.global::<Shortcut>();
+    match recorded {
+        Recorded::Held(modifiers) => global.set_held(shortcut::held_name(modifiers).into()),
+        Recorded::Cancelled => stop_recording(&global),
+        Recorded::Keys(keys) => take(window, keys),
+    }
 }
 
 /// Whether a window of this app is the one in front.
@@ -285,31 +324,16 @@ fn in_front() -> bool {
     }
 }
 
-/// Presses and lets go of an unassigned key, so Win let go after a taken chord opens no Start menu.
-fn quiet_start_menu() {
-    let key = |flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: QUIET,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let inputs = [key(0), key(KEYEVENTF_KEYUP)];
-    // SAFETY: two keyboard inputs of the size given.
-    unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) };
-}
-
-/// Restores and activates the main window.
-fn raise(window: MainWindow) {
-    window.window().with_winit_window(|window| {
-        window.set_minimized(false);
-        window.focus_window();
-    });
+/// Restores and activates the main window; false while it is hidden (closing).
+fn raise(window: MainWindow) -> bool {
+    window.window().is_visible()
+        && window
+            .window()
+            .with_winit_window(|window| {
+                window.set_minimized(false);
+                window.focus_window();
+            })
+            .is_some()
 }
 
 /// Registers `keys` as the shortcut in place of the one before; None unregisters it. False when
@@ -328,6 +352,12 @@ fn taken(keys: Keys) -> String {
 fn hook_keyboard(on: bool) {
     // SAFETY: the listening window lives until exit; its thread answers the message.
     unsafe { SendMessageW(LISTENER.get(), RECORD, WPARAM::from(on), 0) };
+}
+
+/// Ends recording, as Escape, closing the menu, losing the front and closing the window do.
+fn stop_recording(global: &Shortcut) {
+    global.set_recording(false);
+    hook_keyboard(false);
 }
 
 /// The keys saved in the settings, if any.
@@ -356,8 +386,7 @@ fn take(window: &MainWindow, new: Keys) {
     if !global.get_recording() {
         return;
     }
-    global.set_recording(false);
-    hook_keyboard(false);
+    stop_recording(&global);
     let old = Keys::parse(&global.get_keys());
     if global.get_on() && Some(new) != old && !register(Some(new)) {
         register(old);
