@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Per-machine x64 MSI for SebWatch (WiX v5).
+     Installs sebwatch.exe, sebwatch-net.exe and LICENSE into Program Files\SebWatch, adds an
+     all-users Start Menu shortcut, records HKLM\Software\SebWatch\InstallDir for self-update
+     detection (#123), and always installs and starts the SebWatchHelper Windows service. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="SebWatch"
+           Manufacturer="S-Sebb"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="4F3A7B6E-8C2D-4E91-A5B0-9D1C6E3F2A84"
+           Scope="perMachine"
+           InstallerVersion="500"
+           Compressed="yes">
+    <SummaryInformation Description="SebWatch Installer"
+                        Manufacturer="S-Sebb" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="SebWatchIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="SebWatchIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/S-Sebb/SebWatch" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/S-Sebb/SebWatch/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="SebWatch" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="SebWatch" Level="1" Absent="disallow">
+      <ComponentRef Id="SebWatchApp" />
+      <ComponentRef Id="SebWatchHelperService" />
+      <ComponentRef Id="SebWatchLicense" />
+      <ComponentRef Id="SebWatchRegistry" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <Component Id="SebWatchApp"
+               Directory="INSTALLFOLDER"
+               Guid="B8E2C1A4-5F73-4D90-9A12-3C6E8F0B4D51">
+      <File Id="SebWatchExe" Source="$(var.SebWatchExe)" KeyPath="yes">
+        <Shortcut Id="StartMenuShortcut"
+                  Directory="ProgramMenuFolder"
+                  Name="SebWatch"
+                  Description="See what each app uses: CPU, memory, GPU, disk and network"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="SebWatchIcon.ico"
+                  Advertise="no" />
+      </File>
+    </Component>
+
+    <Component Id="SebWatchHelperService"
+               Directory="INSTALLFOLDER"
+               Guid="7D4A9E2F-1B83-4C56-8E01-5A2F7C9D3B18">
+      <File Id="SebWatchNetExe" Source="$(var.SebWatchNetExe)" KeyPath="yes" />
+      <ServiceInstall Id="SebWatchHelperInstall"
+                      Name="SebWatchHelper"
+                      DisplayName="SebWatch Helper"
+                      Description="Collects per-app disk and network activity for SebWatch."
+                      Type="ownProcess"
+                      Account="LocalSystem"
+                      Start="auto"
+                      ErrorControl="normal"
+                      Vital="yes">
+        <util:ServiceConfig FirstFailureActionType="restart"
+                            SecondFailureActionType="restart"
+                            ThirdFailureActionType="restart"
+                            RestartServiceDelayInSeconds="10"
+                            ResetPeriodInDays="1" />
+      </ServiceInstall>
+      <ServiceControl Id="SebWatchHelperControl"
+                      Name="SebWatchHelper"
+                      Start="install"
+                      Stop="both"
+                      Remove="uninstall"
+                      Wait="yes" />
+    </Component>
+
+    <Component Id="SebWatchLicense"
+               Directory="INSTALLFOLDER"
+               Guid="3A91F6C2-4D08-4B75-B2E4-8F1D6A3C9E07">
+      <File Id="LicenseFile" Source="$(var.LicensePath)" Name="LICENSE" KeyPath="yes" />
+    </Component>
+
+    <Component Id="SebWatchRegistry"
+               Directory="INSTALLFOLDER"
+               Guid="E6C4B2D8-9A15-4F37-8C60-2B5E7A9D1F43">
+      <RegistryKey Root="HKLM" Key="Software\SebWatch">
+        <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+      </RegistryKey>
+    </Component>
+  </Fragment>
+</Wix>
