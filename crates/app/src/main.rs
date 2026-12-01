@@ -208,7 +208,7 @@ fn row_at(rows: &ModelRc<Row>, y: f32, row_height: f32, about_extra: f32) -> i32
 /// Resizes `slots` in place to `0..count` and returns the same model: an integer `for` loop in
 /// Slint allocates a fresh `Rc` whenever its count binding is dirtied (such as when `rows.length`
 /// changes on a refresh), which makes the repeater drop and recreate every `RowView` and break
-/// screen-reader identities.
+/// screen-reader identities. Backs the single `Table` repeater (not shared with another repeater).
 fn row_slots(slots: &Rc<VecModel<i32>>, count: i32) -> ModelRc<i32> {
     let want = count.max(0) as usize;
     while slots.row_count() > want {

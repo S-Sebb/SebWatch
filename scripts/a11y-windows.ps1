@@ -476,6 +476,22 @@ function Invoke-Button([IntPtr]$hwnd, [string]$name) {
     $false
 }
 
+function Invoke-BarSegment([IntPtr]$hwnd, [string]$barTitle, [string]$segName) {
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        $seg = (Get-BarSegments $barTitle) | Where-Object {
+            $_.HasInvoke -and $_.Name -eq $segName
+        } | Select-Object -First 1
+        if ($seg) {
+            try {
+                if ([SebWatchUia]::Invoke($seg)) { return $true }
+            } catch { }
+        }
+        Start-Sleep -Milliseconds 300
+        Dump-Tree $hwnd
+    }
+    $false
+}
+
 function Select-AppRow([IntPtr]$hwnd, [int]$index) {
     for ($attempt = 0; $attempt -lt 6; $attempt++) {
         $rows = Get-AppRows
@@ -696,13 +712,14 @@ try {
             -and -not $pickedName.StartsWith($_.Name.TrimEnd($ellipsis))
     } | Select-Object -First 1
     $otherSegName = if ($otherSeg) { $otherSeg.Name } else { $null }
-    if ($otherSeg) {
-        try { [void][SebWatchUia]::Invoke($otherSeg) } catch { }
+    if ($otherSegName) {
+        $invokedSeg = Invoke-BarSegment $hwnd 'Memory' $otherSegName
         Start-Sleep -Milliseconds 600
         Dump-Tree $hwnd
-        $endNow = (Get-Buttons).Keys | Where-Object { $_ -like 'End *' } | Select-Object -First 1
+        $btnsNow = Get-Buttons
+        $endNow = $btnsNow.Keys | Where-Object { $_ -like 'End *' } | Select-Object -First 1
         $endNowSuffix = if ($endNow) { $endNow.Substring(4).TrimEnd($ellipsis) } else { '' }
-        Check 'a bar section does nothing under the Kill dialog' ($null -ne $endNow -and $pickedName.StartsWith($endNowSuffix)) "invoked='$otherSegName', endNow='$endNow'"
+        Check 'a bar section does nothing under the Kill dialog' ($invokedSeg -and $btnsNow.ContainsKey('Cancel') -and $null -ne $endNow -and $pickedName.StartsWith($endNowSuffix)) "invoked=$invokedSeg, dialogOpen=$($btnsNow.ContainsKey('Cancel')), seg='$otherSegName', endNow='$endNow'"
     } else {
         Check 'a bar section does nothing under the Kill dialog' $false "no clickable Memory bar segment other than '$pickedName'"
     }
@@ -716,19 +733,12 @@ try {
 
     # Invoking an app bar section outside the dialog selects that app's row.
     if ($otherSegName) {
-        $segNode = (Get-BarSegments 'Memory') | Where-Object {
-            $_.HasInvoke -and $_.Name -eq $otherSegName
-        } | Select-Object -First 1
-        if ($segNode) {
-            try { [void][SebWatchUia]::Invoke($segNode) } catch { }
-            Start-Sleep -Milliseconds 800
-            Dump-Tree $hwnd
-            $selectedSeg = @(Get-AppRows | Where-Object { $_.IsSelected } | ForEach-Object { $_.Name })
-            $prefix = $otherSegName.TrimEnd($ellipsis)
-            Check 'invoking a bar section selects its app row' ($selectedSeg.Count -eq 1 -and $selectedSeg[0].StartsWith($prefix)) "invoked='$otherSegName', selected=$($selectedSeg -join ', ')"
-        } else {
-            Check 'invoking a bar section selects its app row' $false "segment '$otherSegName' not found after dismissing Kill dialog"
-        }
+        $invokedSeg = Invoke-BarSegment $hwnd 'Memory' $otherSegName
+        Start-Sleep -Milliseconds 800
+        Dump-Tree $hwnd
+        $selectedSeg = @(Get-AppRows | Where-Object { $_.IsSelected } | ForEach-Object { $_.Name })
+        $prefix = $otherSegName.TrimEnd($ellipsis)
+        Check 'invoking a bar section selects its app row' ($invokedSeg -and $selectedSeg.Count -eq 1 -and $selectedSeg[0].StartsWith($prefix)) "invoked=$invokedSeg, seg='$otherSegName', selected=$($selectedSeg -join ', ')"
     } else {
         Check 'invoking a bar section selects its app row' $false "no clickable Memory bar segment other than '$pickedName'"
     }
@@ -775,6 +785,21 @@ try {
         -and ($null -ne $checkUpdates -and $checkUpdates.HasInvoke) `
         -and ($null -ne $autoCheck -and $autoCheck.HasToggle)
     Check 'menu Version section has Patch notes, Check for updates and Check automatically' $versionOk "patch=$($null -ne $patchNotes), check=$($null -ne $checkUpdates), auto=$(if ($autoCheck) { "toggle=$($autoCheck.HasToggle)" } else { 'missing' })"
+
+    # 10. Page file and commit charge info popup (parity with Linux swap popup check).
+    $infoBtn = $btns['Page file and commit charge']
+    Check 'page file info popup button' ($null -ne $infoBtn -and $infoBtn.HasInvoke) "present=$($null -ne $infoBtn)"
+    $invokedInfo = Invoke-Button $hwnd 'Page file and commit charge'
+    Start-Sleep -Milliseconds 800
+    Dump-Tree $hwnd
+    $infoLines = @{}
+    foreach ($n in $script:nodes) {
+        if (($n.Name -eq 'Page file' -or $n.Name -eq 'Commit charge') -and $n.Description) {
+            $infoLines[$n.Name] = $n.Description
+        }
+    }
+    $infoOk = $invokedInfo -and ($infoLines['Page file'] -like '* of *') -and ($infoLines['Commit charge'] -like '* of *')
+    Check 'page file info popup lines' $infoOk "invoked=$invokedInfo, Page file='$($infoLines['Page file'])', Commit charge='$($infoLines['Commit charge'])'"
 } finally {
     $env:APPDATA = $origAppData
     $env:LOCALAPPDATA = $origLocalAppData

@@ -3588,6 +3588,7 @@ component Table {
     pure callback row-at(y: length, row-height: length, about-extra: length) -> int;
     // One model resized in place to `0..n` so the repeater keeps existing `RowView` instances and
     // their screen-reader identities when `rows.length`, `first`, or `visible-height` dirties `shown`.
+    // Backs this single `Table` repeater only.
     pure callback row-slots(int) -> [int];
     // Memory can't be split by app here: a message instead of the rows.
     in property <bool> unsplit;
