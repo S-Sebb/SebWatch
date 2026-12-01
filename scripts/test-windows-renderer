@@ -38,7 +38,10 @@ pe = struct.unpack_from("<I", d, 0x3C)[0]
 print(struct.unpack_from("<H", d, pe + 24 + 68)[0])' "$exe")
     if [ "$subsystem" = 2 ]; then echo "PASS no console window (GUI subsystem)"; console=0
     else echo "FAIL no console window: PE subsystem $subsystem"; console=1; fi
-    cd "$repo" && exec tcs-run env IN_TCS_RUN=1 exe="$exe" CONSOLE="$console" SCALE="${SCALE:-100}" bash "$0"
+    # Not exec: the exe goes once tcs-run returns, even when it never got the device.
+    trap 'rm -f "$exe"' EXIT
+    cd "$repo" && tcs-run env IN_TCS_RUN=1 exe="$exe" CONSOLE="$console" SCALE="${SCALE:-100}" bash "$0"
+    exit
 fi
 
 run_in_session "$logs" "$repo/scripts/test-windows-renderer.ps1" \

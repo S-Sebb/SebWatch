@@ -1,6 +1,7 @@
 //! One SebWatch at a time and its global shortcut (#120). The running one owns a named mutex and
-//! a message-only window; a second start finds that window, lets the first take the foreground,
-//! posts it a message to raise its window and exits once that window is in front. The shortcut is
+//! a message-only window, which keeps the main window's handle; a second start finds that window,
+//! lets the first take the foreground, posts it a message to raise its window and exits once that
+//! main window is in front. The shortcut is
 //! a hotkey of the same window. The menu records new keys from its own key events; meanwhile a
 //! timer polls the keys held down, and a chord held that never arrived was another app's hotkey.
 
@@ -10,6 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use windows_sys::Win32::Foundation::{
@@ -22,9 +24,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW,
-    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic,
-    MB_ICONERROR, MB_OK, MSG, MessageBoxW, PostMessageW, RegisterClassW, SendMessageW, WM_APP,
-    WM_HOTKEY, WNDCLASSW,
+    GWLP_USERDATA, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+    HWND_MESSAGE, IsIconic, IsWindowVisible, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PostMessageW,
+    RegisterClassW, SendMessageW, SetWindowLongPtrW, WM_APP, WM_HOTKEY, WNDCLASSW,
 };
 
 use super::shortcut::{self, Keys, Watch};
@@ -52,8 +54,9 @@ thread_local! {
     static LISTENER: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     /// The main window, on the listening thread.
     static RAISED: RefCell<Option<Weak<MainWindow>>> = const { RefCell::new(None) };
-    /// The poll of the keys held while recording, on the UI thread.
+    /// The poll of the keys held while recording, and what it saw, on the UI thread.
     static POLLING: Timer = Timer::default();
+    static WATCH: RefCell<Watch> = RefCell::default();
 }
 
 /// Whether this is the only SebWatch running. If another one runs, its window is raised and this
@@ -84,7 +87,9 @@ pub fn first_instance() -> bool {
         if raised {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(
+            Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
     eprintln!("sebwatch: already running, but cannot raise its window");
     false
@@ -99,9 +104,10 @@ pub fn release() {
     }
 }
 
-/// Lets the running SebWatch take the foreground and asks it to raise its window; true once a
-/// restored window of its is in front, within 2 s and before `deadline`. False while it has no
-/// listener (starting or exiting) or doesn't come to the front (its window hidden while exiting).
+/// Lets the running SebWatch take the foreground and asks it to raise its window; true once its
+/// main window (the handle its listening window keeps) is in front, shown and restored, within 2 s
+/// and before `deadline`. False while it has no listener or main window yet (starting, or a
+/// startup error's dialog) or its window doesn't come to the front (hidden while exiting).
 fn raise_running(deadline: Instant) -> bool {
     let class = wide(CLASS);
     // SAFETY: plain Win32 calls with a NUL-terminated class name and local out values.
@@ -123,13 +129,17 @@ fn raise_running(deadline: Instant) -> bool {
         }
         let until = deadline.min(Instant::now() + Duration::from_secs(2));
         while Instant::now() < until {
-            let front = GetForegroundWindow();
-            let mut pid = 0;
-            GetWindowThreadProcessId(front, &mut pid);
-            if pid == running && IsIconic(front) == 0 {
+            let main = GetWindowLongPtrW(window, GWLP_USERDATA) as HWND;
+            if !main.is_null()
+                && GetForegroundWindow() == main
+                && IsWindowVisible(main) != 0
+                && IsIconic(main) == 0
+            {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(
+                Duration::from_millis(50).min(until.saturating_duration_since(Instant::now())),
+            );
         }
         false
     }
@@ -188,6 +198,13 @@ pub fn serve(window: &MainWindow) {
     }
     LISTENER.set(listener);
     setup_shortcut(window);
+    // The main window exists once the event loop runs: its handle for a second start to check.
+    let weak = window.as_weak();
+    Timer::single_shot(Duration::ZERO, move || {
+        if let Some(window) = weak.upgrade() {
+            publish(&window);
+        }
+    });
     // Recording ends when SebWatch loses the front (Alt+Tab, a click elsewhere), as with Escape:
     // chords pressed for other apps after aren't named as taken. (Closing ends it in main.rs.)
     let weak = window.as_weak();
@@ -253,7 +270,7 @@ fn poll_keys(window: &MainWindow, on: bool) {
             return;
         }
         let weak = window.as_weak();
-        let mut watch = Watch::default();
+        WATCH.set(Watch::new(down));
         timer.start(TimerMode::Repeated, POLL, move || {
             let Some(window) = weak.upgrade() else { return };
             let global = window.global::<Shortcut>();
@@ -262,7 +279,7 @@ fn poll_keys(window: &MainWindow, on: bool) {
                 POLLING.with(Timer::stop);
                 return;
             }
-            let Some(chord) = watch.poll(shortcut::held(down)) else {
+            let Some(chord) = WATCH.with_borrow_mut(|watch| watch.poll(down)) else {
                 return;
             };
             if global.get_on() && Keys::parse(&global.get_keys()) == Some(chord) {
@@ -275,8 +292,21 @@ fn poll_keys(window: &MainWindow, on: bool) {
     });
 }
 
+/// Keeps the main window's handle in the listening window, where a second start reads it.
+fn publish(window: &MainWindow) {
+    let main = window.window().with_winit_window(|window| {
+        match window.window_handle().map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+            _ => 0,
+        }
+    });
+    // SAFETY: the listening window lives until exit; its user data is only this handle.
+    unsafe { SetWindowLongPtrW(LISTENER.get(), GWLP_USERDATA, main.unwrap_or(0)) };
+}
+
 /// Restores and activates the main window.
 fn raise(window: MainWindow) {
+    publish(&window);
     window.window().with_winit_window(|window| {
         window.set_minimized(false);
         window.focus_window();
@@ -358,6 +388,8 @@ fn setup_shortcut(window: &MainWindow) {
     });
     let weak = window.as_weak();
     global.on_pressed(move |text, ctrl, alt, shift, win| {
+        // Usable or not, the keys held arrived here: no other app took them.
+        WATCH.with_borrow_mut(Watch::heard);
         if let (Some(window), Some(new)) =
             (weak.upgrade(), Keys::pressed(&text, ctrl, alt, shift, win))
         {

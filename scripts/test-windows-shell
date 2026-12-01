@@ -16,7 +16,10 @@ logs=$repo/target/logs/windows-shell
 
 if [ -z "${IN_TCS_RUN:-}" ]; then
     build_exe "$logs"
-    cd "$repo" && exec tcs-run env IN_TCS_RUN=1 exe="$exe" bash "$0"
+    # Not exec: the exe goes once tcs-run returns, even when it never got the device.
+    trap 'rm -f "$exe"' EXIT
+    cd "$repo" && tcs-run env IN_TCS_RUN=1 exe="$exe" bash "$0"
+    exit
 fi
 
 run_in_session "$logs" "$repo/scripts/test-windows-shell.ps1" \
