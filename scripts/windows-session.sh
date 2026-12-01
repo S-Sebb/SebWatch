@@ -73,10 +73,12 @@ run_in_session() {
     script=$(basename "$ps1")
     sid= created= session_id= rdp= tunnel= cleanup_log=$logs/cleanup.log
     trap cleanup_session EXIT
+    # Named in the log, for a cleanup by hand if the network drops before this run's own.
+    echo "user $name" >"$logs/setup.log"
 
     # The SID comes back the moment the user exists, so a setup that fails later still cleans up.
     # (awk reads to the end: closing the pipe early would cut the setup off.)
-    sid=$(tps 2>"$logs/setup.log" <<EOF | tee -a "$logs/setup.log" | awk '/^S-1-5-/ && !s { s = $0 } END { print s }'
+    sid=$(tps 2>>"$logs/setup.log" <<EOF | tee -a "$logs/setup.log" | awk '/^S-1-5-/ && !s { s = $0 } END { print s }'
 if ((Get-LocalUser '$name' -ErrorAction SilentlyContinue) -or (Get-ScheduledTask -TaskName '$name' -ErrorAction SilentlyContinue) -or (Test-Path '$dir')) { throw 'exists' }
 (New-LocalUser '$name' -Password (ConvertTo-SecureString '$pw' -AsPlainText -Force) -PasswordNeverExpires).SID.Value
 Add-LocalGroupMember -SID S-1-5-32-555 -Member '$name'
