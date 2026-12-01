@@ -3586,6 +3586,10 @@ component Table {
     // plus `about-extra` with a details line: what the list draws first when scrolled to `y`.
     // It reads the rows tracked, so a refill asks again.
     pure callback row-at(y: length, row-height: length, about-extra: length) -> int;
+    // One model resized in place to `0..n` so the repeater keeps existing `RowView` instances and
+    // their screen-reader identities when `rows.length`, `first`, or `visible-height` dirties `shown`.
+    // Backs this single `Table` repeater only.
+    pure callback row-slots(int) -> [int];
     // Memory can't be split by app here: a message instead of the rows.
     in property <bool> unsplit;
     // The selected row, -1 for none.
@@ -4062,7 +4066,10 @@ component Table {
                 content-height: root.rows.length == 0 ? 0 : root.row-y(root.rows.length - 1) + root.row-h(root.rows.length - 1);
                 // Its own bar would run under the name column too; `values-bar` runs under the values only.
                 horizontal-scrollbar-policy: always-off;
-                for k in root.shown: RowView {
+                // An `int` model allocates a fresh `Rc` whenever `shown` is dirtied (e.g. when
+                // `rows.length` changes on a refresh), rebuilding every `RowView` and breaking
+                // screen-reader identities. `row-slots` resizes one `VecModel` in place instead.
+                for k in root.row-slots(root.shown): RowView {
                     property <int> i: root.first + k;
                     y: root.row-y(self.i);
                     width: root.content-width;
@@ -4250,8 +4257,9 @@ export component MainWindow inherits Window {
     // A click on a bar's section, by its key: selects or deselects its app's row, or opens the
     // fold (#88). Gives the row to scroll to, -1 for none.
     callback bar-picked(string) -> int;
-    // See `Table.row-at`.
+    // See `Table.row-at` and `Table.row-slots`.
     pure callback row-at(y: length, row-height: length, about-extra: length) -> int;
+    pure callback row-slots(int) -> [int];
     callback deselect();
     // A click on a column's header, 0 for RAM in use.
     callback sort-clicked(int);
@@ -4632,6 +4640,9 @@ export component MainWindow inherits Window {
                             rows: root.rows;
                             row-at(y, row-height, about-extra) => {
                                 root.row-at(y, row-height, about-extra)
+                            }
+                            row-slots(count) => {
+                                root.row-slots(count)
                             }
                             unsplit: root.unsplit;
                             current: root.current;

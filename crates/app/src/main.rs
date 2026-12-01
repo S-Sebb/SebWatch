@@ -184,6 +184,9 @@ fn watch(window: &MainWindow) {
 /// details line, as the table lays them out (`Table.row-y`). Reads the rows tracked, so the
 /// binding that asks is evaluated again when a refill moves them.
 fn row_at(rows: &ModelRc<Row>, y: f32, row_height: f32, about_extra: f32) -> i32 {
+    if y <= 0.0 {
+        return 0;
+    }
     let top = |i: usize| {
         let row = rows.row_data_tracked(i).unwrap();
         i as f32 * row_height + row.taller_before as f32 * about_extra
@@ -200,6 +203,21 @@ fn row_at(rows: &ModelRc<Row>, y: f32, row_height: f32, about_extra: f32) -> i32
         }
     }
     low.saturating_sub(1) as i32
+}
+
+/// Resizes `slots` in place to `0..count` and returns the same model: an integer `for` loop in
+/// Slint allocates a fresh `Rc` whenever its count binding is dirtied (such as when `rows.length`
+/// changes on a refresh), which makes the repeater drop and recreate every `RowView` and break
+/// screen-reader identities. Backs the single `Table` repeater (not shared with another repeater).
+fn row_slots(slots: &Rc<VecModel<i32>>, count: i32) -> ModelRc<i32> {
+    let want = count.max(0) as usize;
+    while slots.row_count() > want {
+        slots.remove(slots.row_count() - 1);
+    }
+    while slots.row_count() < want {
+        slots.push(slots.row_count() as i32);
+    }
+    ModelRc::from(slots.clone())
 }
 
 fn show(window: &MainWindow, shown: model::Shown) {
@@ -350,6 +368,8 @@ fn setup(
             row_at(&weak.unwrap().get_rows(), y, row_height, about_extra)
         }
     });
+    let slots = Rc::new(VecModel::<i32>::default());
+    window.on_row_slots(move |count| row_slots(&slots, count));
     window.on_bar_picked({
         let act = act.clone();
         let weak = window.as_weak();
@@ -870,5 +890,28 @@ mod tests {
         let edge = name.absolute_position().x + name.size().width;
         assert!(cells[1].absolute_position().x < edge, "not scrolled");
         assert_eq!(hit(edge - 30.0, y).as_deref(), Some("Name"));
+    }
+
+    #[test]
+    fn row_slots_keeps_the_same_model_across_resizes() {
+        use std::rc::Rc;
+
+        use slint::{Model, VecModel};
+
+        let slots = Rc::new(VecModel::<i32>::default());
+        let a = crate::row_slots(&slots, 4);
+        assert_eq!(a.iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        let b = crate::row_slots(&slots, 4);
+        assert_eq!(a, b);
+        assert_eq!(b.iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        let c = crate::row_slots(&slots, 6);
+        assert_eq!(a, c);
+        assert_eq!(c.iter().collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5]);
+        let d = crate::row_slots(&slots, 2);
+        assert_eq!(a, d);
+        assert_eq!(d.iter().collect::<Vec<_>>(), vec![0, 1]);
+        let e = crate::row_slots(&slots, -3);
+        assert_eq!(a, e);
+        assert_eq!(e.iter().collect::<Vec<_>>(), Vec::<i32>::new());
     }
 }
