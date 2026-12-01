@@ -17,6 +17,8 @@ pub struct NtProcess {
     pub session: u32,
     /// FILETIME, 100 ns since 1601: with `pid`, tells a reused PID from the process seen before.
     pub create_time: u64,
+    /// Its threads: none once it has exited, while a handle someone holds keeps it listed.
+    pub threads: u32,
     /// The image's file name (`chrome.exe`), or a name the kernel gives (`System`, `Registry`).
     pub name: String,
     /// Bytes of its working set no other process shares.
@@ -78,6 +80,7 @@ pub fn parse(buf: &[u8], base: u64) -> io::Result<Vec<NtProcess>> {
             parent: u64_at(0x58) as u32,
             session: u32_at(0x64),
             create_time: u64_at(0x20),
+            threads: u32_at(0x04),
             name,
             private_working_set: u64_at(0x08),
             working_set: u64_at(0x90),
@@ -258,6 +261,7 @@ mod tests {
         let system = table.iter().find(|p| p.pid == 4).unwrap();
         assert_eq!(system.name, "System");
         assert_eq!(system.session, 0);
+        assert!(system.threads > 10, "{system:?}");
 
         // Every PID once; names and parents that make sense.
         let mut pids: Vec<u32> = table.iter().map(|p| p.pid).collect();

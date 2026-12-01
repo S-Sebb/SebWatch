@@ -73,7 +73,8 @@ process, cached by PID and `CreateTime`.
 2. it belongs to a Store package (`GetPackageFamilyName`): `pkg:<package family>`;
 3. its parent's group, so a browser's renderers join the browser and a build started in an
    app's terminal counts under that app. A parent created after the child is another process
-   under a reused PID and doesn't count;
+   under a reused PID and doesn't count, nor does one without threads: it has exited, and only
+   a handle someone still holds keeps it in the table;
 4. where the parent is a shell (`explorer`, `svchost`, `services`, `wininit`, `winlogon`,
    `userinit`, `smss`), has exited or is the kernel, or where the parent is a command shell
    (`cmd`, `powershell`, `pwsh`, `bash`, a console host or Windows Terminal) and the process is

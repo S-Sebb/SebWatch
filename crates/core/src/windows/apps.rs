@@ -7,7 +7,7 @@
 //! 3. else its parent's group, so a browser's renderers join the browser and a build started
 //!    in an app's terminal counts under that app;
 //! 4. else, where the parent is a shell (Explorer, the service host, the session starters), has
-//!    exited or is the kernel, or where the parent is a command shell (cmd, PowerShell, a
+//!    exited (even if a handle still keeps it in the table) or is the kernel, or where the parent is a command shell (cmd, PowerShell, a
 //!    console host) and the process is a windowed program (Chrome or Notepad started from
 //!    cmd, unlike a compiler), its own image: `exe:<lowercased image path>`, or the process's
 //!    name where its path can't be read. That merges every such process of one program into
@@ -100,10 +100,13 @@ fn resolve(
     } else {
         // A windowed program a command shell started, but not the shell's own console window.
         let own_app = x.windowed && !COMMAND_SHELLS.contains(&lower(&p.name).as_str());
-        // A parent created after the child is another process under a reused PID.
+        // A parent created after the child is another process under a reused PID; one
+        // without threads has exited, though a handle still keeps it listed.
         let parent = by_pid
             .get(&p.parent)
-            .filter(|parent| parent.pid != p.pid && parent.create_time <= p.create_time)
+            .filter(|parent| {
+                parent.pid != p.pid && parent.create_time <= p.create_time && parent.threads > 0
+            })
             .filter(|parent| {
                 let name = lower(&parent.name);
                 !kernel(parent)
@@ -251,6 +254,7 @@ mod tests {
             parent,
             session: 1,
             create_time,
+            threads: 1,
             name: name.into(),
             private_working_set: 0,
             working_set: 0,
@@ -399,6 +403,23 @@ mod tests {
         }
         assert_eq!(of(3000), Some("pkg:MSTeams_8wekyb3d8bbwe"));
         assert_eq!(of(3001), Some("pkg:MSTeams_8wekyb3d8bbwe"));
+    }
+
+    #[test]
+    fn an_exited_parent_still_listed_is_none() {
+        // A launcher a build started, gone after starting its app; a handle someone still
+        // holds (its console host) keeps it in the table.
+        let mut launcher = process(11, 10, "launcher.exe", 6);
+        launcher.threads = 0;
+        let table = [
+            process(10, 1, "cargo.exe", 5),
+            launcher,
+            process(12, 11, "app.exe", 7),
+        ];
+        let groups = group(&table, &HashMap::new());
+        let of = |pid| groups[&pid].as_os_str().to_str().unwrap();
+        assert_eq!(of(11), "exe:cargo.exe");
+        assert_eq!(of(12), "exe:app.exe");
     }
 
     #[test]

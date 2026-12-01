@@ -455,6 +455,7 @@ mod tests {
             parent: 0,
             session: 0,
             create_time: u64::from(pid),
+            threads: 1,
             name: name.into(),
             private_working_set: 0,
             working_set: 0,
