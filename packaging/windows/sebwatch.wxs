@@ -15,6 +15,7 @@
     <SummaryInformation Description="SebWatch Installer"
                         Manufacturer="S-Sebb" />
 
+    <!-- AllowSameVersionUpgrades emits an expected WIX1076 / ICE61 warning during validation. -->
     <MajorUpgrade Schedule="afterInstallInitialize"
                   AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of [ProductName] is already installed." />

@@ -214,10 +214,14 @@ try {
         $p = Start-Process -FilePath 'msiexec.exe' `
             -ArgumentList @('/i', "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$installLog`"") `
             -Wait -PassThru
+        # 3010 (ERROR_SUCCESS_REBOOT_REQUIRED) means the product and service were installed; mark
+        # it installed before failing so finally still uninstalls and cleans up the host.
+        if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) {
+            $script:msiInstalled = $true
+        }
         if ($p.ExitCode -ne 0) {
             throw "msiexec /i exited with code $($p.ExitCode) (see $installLog)"
         }
-        $script:msiInstalled = $true
     }
 
     if ($msiInstalled) {
