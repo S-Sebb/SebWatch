@@ -400,7 +400,7 @@ pub fn snapshot() -> Snapshot {
         zswap_pool,
         file_cache,
         kernel_caches: apps_caches + closed_caches,
-        // The remainder, as in docs/accounting.md.
+        // The remainder of total RAM.
         kernel: ram_total - apps_ram - closed.ram - zswap_pool - file_cache - free,
         kernel_parts: Vec::new(),
         free,

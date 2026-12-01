@@ -1,6 +1,5 @@
-//! The tiles' last minute: a fixed ring of readings per tile, in memory only and never saved
-//! (`docs/decisions.md`). A pause (minimised window, failed reads) leaves a gap, never a line
-//! across it.
+//! The tiles' last minute: a fixed ring of readings per tile, in memory only and never saved.
+//! A pause (minimised window, failed reads) leaves a gap, never a line across it.
 
 use std::time::Instant;
 

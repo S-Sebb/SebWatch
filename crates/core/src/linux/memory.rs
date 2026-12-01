@@ -1,5 +1,4 @@
 //! Memory accounting: where every byte of `MemTotal` goes, per app (cgroup v2) plus system rows.
-//! The method and every source are described in `docs/accounting.md`.
 //!
 //! [`read`] returns a [`MemorySnapshot`] whose parts add up to [`MemorySnapshot::total`].
 

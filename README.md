@@ -141,13 +141,11 @@ From the top:
    table. Press Ctrl+F to find an app by name, group or PID. Expand an app to see its
    processes, and an app made of several groups (17 Claude agents, say) group by group.
 
-[docs/accounting.md](docs/accounting.md) says where every number comes from.
-
 ## Footprint
 
 With the window open, SebWatch uses about 2.3 % of one CPU core and 100 to 125 MB of memory,
 most of it the graphics driver every GPU-drawn window loads. Minimised or hidden, it reads nothing and uses
-no CPU. `scripts/bench` measures it; [docs/design.md](docs/design.md#footprint) has the details.
+no CPU. `scripts/bench` measures it.
 
 ## Build from source
 
@@ -158,9 +156,8 @@ scripts/screenshots out/  # draw the window in each theme offscreen, with sample
 ```
 
 `crates/core` reads and accounts (cgroups, `/proc`, NVML) with no UI and is tested headless;
-`crates/app` is the [Slint](https://slint.dev) window. The direction is in
-[docs/design.md](docs/design.md), settled choices in [docs/decisions.md](docs/decisions.md) and
-the backlog in the [issues](https://github.com/S-Sebb/SebWatch/issues).
+`crates/app` is the [Slint](https://slint.dev) window. Open tasks and ideas live in the
+[issues](https://github.com/S-Sebb/SebWatch/issues).
 
 ## Licence
 
