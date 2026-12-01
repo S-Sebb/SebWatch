@@ -47,7 +47,19 @@ jobs:
       # The GPU reader on a machine without a GPU: the Basic Render Driver is skipped, nothing fails.
       - name: GPU reading
         run: cargo run -p sebwatch-core --example windows_gpu 3
+      # What a screen reader sees on Windows: dumps and checks the live UIA tree.
+      - name: UIA accessibility
+        shell: powershell
+        run: |
+          cargo build -p sebwatch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\scripts\a11y-windows.ps1
       - name: Logs
         if: failure()
         shell: bash
-        run: tail -n 100 target/logs/*.log
+        run: |
+          tail -n 100 target/logs/*.log
+          if [ -f target/logs/a11y-windows-tree.txt ]; then
+            echo "=== a11y-windows-tree.txt ==="
+            head -n 200 target/logs/a11y-windows-tree.txt
+          fi
