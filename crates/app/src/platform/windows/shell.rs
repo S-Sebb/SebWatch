@@ -22,11 +22,12 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW,
     GWLP_USERDATA, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
     HWND_MESSAGE, IsIconic, IsWindowVisible, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PostMessageW,
-    RegisterClassW, SendMessageW, SetWindowLongPtrW, WM_APP, WM_HOTKEY, WNDCLASSW,
+    RegisterClassW, SW_SHOWNORMAL, SendMessageW, SetWindowLongPtrW, WM_APP, WM_HOTKEY, WNDCLASSW,
 };
 
 use super::shortcut::{self, Keys, Watch};
@@ -420,6 +421,29 @@ pub fn bind_win_esc() -> io::Result<()> {
 
 pub fn unbind_win_esc() -> io::Result<()> {
     Err(unsupported())
+}
+
+/// Opens `url` in the user's default browser.
+pub fn open_url(url: &str) {
+    let open = wide("open");
+    let target = wide(url);
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            open.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        eprintln!(
+            "sebwatch: can't open {url} (ShellExecuteW returned {})",
+            result as isize
+        );
+    }
 }
 
 /// A start that failed: started from Explorer, there is no stderr to read it on.
