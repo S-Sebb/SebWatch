@@ -122,10 +122,12 @@ pub struct MemorySnapshot {
     pub zswap_pool: u64,
     /// RAM no app is charged for: the remainder that makes the parts sum to `total`.
     pub kernel_and_drivers: u64,
-    /// File cache no app is charged for: on Linux the reclaimable kernel caches (file names and
-    /// details), on Windows all of it.
+    /// File cache no app is charged for: on Linux the rest of what the kernel frees on its own
+    /// (the root group's page cache, reclaimable kernel memory no group is charged for), on
+    /// Windows all of it.
     pub system_caches: u64,
-    /// Every reclaimable kernel cache counted as file cache: the apps' and `system_caches`.
+    /// The reclaimable kernel memory counted as file cache, the apps' and the rest: on Linux
+    /// `KReclaimable`.
     pub kernel_caches: u64,
     /// What can be had without swapping, for the summary sentence.
     pub available: u64,
@@ -176,7 +178,7 @@ pub struct Totals {
     pub free: u64,
     /// What the kernel frees on its own: page cache and reclaimable kernel caches.
     pub file_cache: u64,
-    /// The reclaimable kernel caches, part of `file_cache`.
+    /// The reclaimable kernel memory, part of `file_cache`.
     pub kernel_caches: u64,
     pub zswap_pool: u64,
 }

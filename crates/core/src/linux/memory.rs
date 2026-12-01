@@ -19,13 +19,13 @@ use crate::model::{AppMemory, CLOSED_APPS, Exited, GroupKey, MemorySnapshot, Tot
 pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> {
     let meminfo = read_meminfo(proc_root)?;
     let kb = |key: &str| meminfo_bytes(&meminfo, key);
-    let (total, free, available, zswap, slab_reclaimable) = (
+    let (total, free, available, zswap) = (
         kb("MemTotal")?,
         kb("MemFree")?,
         kb("MemAvailable")?,
         kb("Zswap").unwrap_or(0),
-        kb("SReclaimable").unwrap_or(0),
     );
+    let (file_cache, reclaimable) = file_cache(&meminfo)?;
 
     // Memory is charged to the nearest group with the memory controller, which may be an
     // ancestor of the groups that hold the processes (`systemd-udevd.service/udev`).
@@ -44,10 +44,9 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
     }
 
     let mut apps: Vec<AppMemory> = Vec::new();
-    let (mut app_zswap, mut kernel_caches) = (0, 0);
+    let mut app_zswap = 0;
     let mut add = |apps: &mut Vec<AppMemory>, name: String, c: &Charge, groups: Vec<GroupKey>| {
         app_zswap += c.zswap;
-        kernel_caches += c.slab_reclaimable;
         let (ram, file_cache) = (c.ram(), c.file_cache());
         match apps.iter_mut().find(|a| a.name == name) {
             Some(app) => {
@@ -173,13 +172,20 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
         app.file_cache -= off;
         cut -= off;
     }
-    // The kernel frees these on its own too, wherever they are charged.
-    let system_caches = slab_reclaimable
-        .saturating_sub(kernel_caches)
-        .min(unattributed);
+    // File cache is everything the kernel frees on its own, system-wide: what no cgroup is
+    // charged for (the root group's page cache, reclaimable kernel memory outside the slab and
+    // outside any group) comes out of the remainder, which can't go below 0. Should the apps'
+    // file cache, read moments apart, exceed the system-wide figure, they keep theirs and
+    // nothing more is added.
+    let apps_cache: u64 = apps.iter().map(|a| a.file_cache).sum();
+    let system_caches = file_cache.saturating_sub(apps_cache).min(unattributed);
     let kernel_and_drivers = unattributed - system_caches;
     // After a cut, which of the apps' cache survived is unknown: no kernel caches to name.
-    let kernel_caches = if cache < app_cache { 0 } else { kernel_caches };
+    let kernel_caches = if cache < app_cache {
+        0
+    } else {
+        reclaimable.min(apps_cache + system_caches)
+    };
 
     Ok(MemorySnapshot {
         total,
@@ -188,7 +194,7 @@ pub fn read(cgroup_root: &Path, proc_root: &Path) -> io::Result<MemorySnapshot> 
         zswap_pool,
         kernel_and_drivers,
         system_caches,
-        kernel_caches: kernel_caches + system_caches,
+        kernel_caches,
         available,
         kernel_parts: Vec::new(),
     })
@@ -235,16 +241,31 @@ pub fn splits_by_app(cgroup_root: &Path) -> bool {
         })
 }
 
+/// Everything the kernel frees on its own, system-wide, and the reclaimable kernel memory part
+/// of it: `Buffers + Cached - Shmem + KReclaimable`. That is the page cache on the same basis
+/// as a group's `file - shmem`: mlocked file pages in, lazily freed (`MADV_FREE`) anonymous
+/// pages out (they stay in their app's `anon`), where the file LRU lists would count them the
+/// other way round. Before Linux 4.20 there is no `KReclaimable`: `SReclaimable` stands in.
+fn file_cache(meminfo: &str) -> io::Result<(u64, u64)> {
+    let kb = |key: &str| meminfo_bytes(meminfo, key);
+    let reclaimable = kb("KReclaimable")
+        .or_else(|_| kb("SReclaimable"))
+        .unwrap_or(0);
+    let (buffers, shmem) = (kb("Buffers").unwrap_or(0), kb("Shmem").unwrap_or(0));
+    let page_cache = (buffers + kb("Cached")?).saturating_sub(shmem);
+    Ok((page_cache + reclaimable, reclaimable))
+}
+
 /// The whole system's memory from `/proc/meminfo`, for a system that can't split it by app.
-/// File cache is `Active(file) + Inactive(file)` and `SReclaimable`.
+/// File cache is `Buffers + Cached - Shmem + KReclaimable`.
 pub fn totals(proc_root: &Path) -> io::Result<Totals> {
     let meminfo = read_meminfo(proc_root)?;
     let kb = |key: &str| meminfo_bytes(&meminfo, key);
-    let kernel_caches = kb("SReclaimable").unwrap_or(0);
+    let (file_cache, kernel_caches) = file_cache(&meminfo)?;
     Ok(Totals {
         total: kb("MemTotal")?,
         free: kb("MemFree")?,
-        file_cache: kb("Active(file)")? + kb("Inactive(file)")? + kernel_caches,
+        file_cache,
         kernel_caches,
         zswap_pool: kb("Zswap").unwrap_or(0),
     })

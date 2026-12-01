@@ -1,3 +1,6 @@
 MemTotal: 100 kB
 MemFree: 10 kB
 MemAvailable: 50 kB
+Cached: 8 kB
+Shmem: 1 kB
+KReclaimable: 2 kB

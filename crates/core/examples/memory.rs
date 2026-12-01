@@ -25,11 +25,13 @@ fn main() -> std::io::Result<()> {
         ("apps (RAM in use + file cache)", apps),
         ("free", m.free),
         ("zswap pool (unattributed)", m.zswap_pool),
+        ("file cache no app is charged for", m.system_caches),
+        ("kernel caches (part of file cache)", m.kernel_caches),
         ("kernel and drivers", m.kernel_and_drivers),
     ] {
         println!("{row:<44} {:>9.1}", mib(v));
     }
-    let sum = apps + m.free + m.zswap_pool + m.kernel_and_drivers;
+    let sum = apps + m.free + m.zswap_pool + m.system_caches + m.kernel_and_drivers;
     println!(
         "sum {sum} B, MemTotal {} B: {}",
         m.total,
