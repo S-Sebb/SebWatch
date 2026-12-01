@@ -88,7 +88,13 @@ EOF
 )
     [ -n "$sid" ] || { echo "FAIL setup: no user made (see $logs/setup.log)"; return 1; }
     created=1
-    { scp -q "$exe" "TCSBackEnd:C:/$name/sebwatch.exe" && scp -q "$ps1" "TCSBackEnd:C:/$name/"; } 2>>"$logs/setup.log" || { echo "FAIL setup (see $logs/setup.log)"; return 1; }
+    # The VPN sometimes drops a 40 MB copy part way: three tries.
+    local try
+    for try in 1 2 3; do
+        { scp -q "$exe" "TCSBackEnd:C:/$name/sebwatch.exe" && scp -q "$ps1" "TCSBackEnd:C:/$name/"; } 2>>"$logs/setup.log" && break
+        [ $try = 3 ] && { echo "FAIL setup: copy failed 3 times (see $logs/setup.log)"; return 1; }
+        sleep 10
+    done
 
     # The run user's session, at the scale asked for.
     ssh -N -o ExitOnForwardFailure=yes -L 13389:127.0.0.1:3389 TCSBackEnd 2>"$logs/tunnel.log" & tunnel=$!
