@@ -1421,8 +1421,14 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         segments.insert(0, used);
     }
     stack(&mut segments);
-    let used = format!("{} used of {}", bytes(total - s.free), bytes(total));
-    bar("Memory", used, segments, "")
+    // File cache frees itself on demand, so like Free it isn't used (#164): the solid part.
+    let used = total.saturating_sub(s.free + s.file_cache);
+    bar(
+        "Memory",
+        format!("{} used of {}", bytes(used), bytes(total)),
+        segments,
+        "",
+    )
 }
 
 /// The swap bar; its title alone where swap couldn't be read, which keeps the popup's other
@@ -1892,6 +1898,8 @@ mod tests {
             (free.name.as_str(), free.size.as_str()),
             ("Free", "15.3 GB")
         );
+        // Free and File cache alone claim more than the total: nothing is used.
+        assert_eq!(shown.memory.total, "0 used of 15.3 GB");
 
         // An app alone claims twice the total: its legend keeps its size, its tooltip the share
         // of the bar it fills.
