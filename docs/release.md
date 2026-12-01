@@ -20,8 +20,8 @@ Every release ships with patch notes.
    never publishes.
 5. Once all four packages and `SHA256SUMS` are attached, publish it:
    `gh release edit vX.Y.Z --draft=false`. Running copies find it within a day: the menu's
-   Version section reads GitHub's latest release, shows its body as the patch notes and (on
-   Linux today; Windows in #123) installs its package by these names (see "Updates" below).
+   Version section reads GitHub's latest release, shows its body as the patch notes and
+   installs its package by these names (see "Updates" below).
 
 ## Packages
 
@@ -37,7 +37,7 @@ Every release ships with patch notes.
   CLI and `WixToolset.Util.wixext` installed under `target/tools/` (and validated with
   `wix msi validate`). The MSI installs `sebwatch.exe`, `sebwatch-net.exe` and `LICENSE` into
   `C:\Program Files\SebWatch`, creates an all-users Start Menu shortcut, writes
-  `HKLM\Software\SebWatch\InstallDir` (so Windows self-update in #123 can distinguish MSI from
+  `HKLM\Software\SebWatch\InstallDir` (so Windows self-update can distinguish MSI from
   portable installs), and always installs and starts the `SebWatchHelper` Windows service
   (`LocalSystem`, auto-start, restart on failure). Removing SebWatch stops the service and its
   `SebWatchETW` kernel session and deletes the service, files, shortcut and registry key.
@@ -61,13 +61,12 @@ Every release ships with patch notes.
 
 ## Updates
 
-The menu's Version section (#97) asks `repos/S-Sebb/SebWatch/releases/latest`, so only a
-published release reaches users, and a draft or a deleted one never does. Update currently
-downloads `SebWatch-X.Y.Z-x86_64.AppImage` or `sebwatch-X.Y.Z-1.x86_64.rpm` from that release
-and refuses it unless its SHA-256 matches `SHA256SUMS`; Windows self-update (#123) will use
-`SebWatch-X.Y.Z-x86_64.msi` and `SebWatch-X.Y.Z-x86_64.zip` from the same `SHA256SUMS`, so
-keep all four names and the checksums file. Copies installed with `scripts/install` only point
-to the release page.
+The menu's Version section (#97, #123) asks `repos/S-Sebb/SebWatch/releases/latest`, so only a
+published release reaches users, and a draft or a deleted one never does. Update downloads
+`SebWatch-X.Y.Z-x86_64.AppImage`, `sebwatch-X.Y.Z-1.x86_64.rpm`, `SebWatch-X.Y.Z-x86_64.msi` or
+`SebWatch-X.Y.Z-x86_64.zip` from that release and refuses it unless its SHA-256 matches
+`SHA256SUMS`, so keep all four names and the checksums file. Copies installed with
+`scripts/install` or run from a local build only point to the release page.
 
 ## Patch-note format
 

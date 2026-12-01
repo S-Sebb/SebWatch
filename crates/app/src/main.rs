@@ -669,6 +669,7 @@ fn run() -> Result<(), slint::PlatformError> {
     if !platform::shell::first_instance() {
         return Ok(());
     }
+    update::clean_old();
     let window = MainWindow::new()?;
     frame::decorate(&window);
     // The theme first: SebChat's shadow adds to the window's size.
@@ -795,10 +796,11 @@ fn run() -> Result<(), slint::PlatformError> {
     // Runs on after the window hides, until `quit_event_loop`: closing waits for an install.
     window.show()?;
     slint::run_event_loop_until_quit()?;
-    // Closed for an update: the new version starts in its place.
-    if let Some(program) = version::restart() {
+    // Closed for an update: release the single-instance lock, then start the new version or hand
+    // off to the staged Windows MSI installer.
+    if let Some(after) = version::after() {
         platform::shell::release();
-        update::restart(&program);
+        update::finish(after);
     }
     Ok(())
 }

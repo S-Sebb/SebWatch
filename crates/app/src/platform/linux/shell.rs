@@ -200,5 +200,12 @@ fn remove_appimage_launcher() -> std::io::Result<()> {
     }
 }
 
+/// Opens `url` in the user's browser.
+pub fn open_url(url: &str) {
+    if let Err(error) = std::process::Command::new("xdg-open").arg(url).spawn() {
+        eprintln!("sebwatch: can't open {url}: {error}");
+    }
+}
+
 /// A start that failed: stderr, already written, says it.
 pub fn fatal(_error: &str) {}

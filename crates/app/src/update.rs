@@ -19,14 +19,28 @@ pub const PKEXEC: &[&str] = &["pkexec"];
 const SUMS: &str = "SHA256SUMS";
 /// Where the rpm puts the binary.
 const RPM_BINARY: &str = "/usr/bin/sebwatch";
+/// The binary inside the Windows portable zip archive.
+const PORTABLE_EXE: &str = "sebwatch.exe";
+/// Hard cap on the unpacked `sebwatch.exe` size (256 MiB) to stop zip bombs.
+const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
+/// Stale staging folders older than this are removed at startup.
+const STALE_STAGING_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// How SebWatch was installed, which decides how it updates.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Install {
     /// The AppImage file, from the `APPIMAGE` variable its runtime sets. Programs an AppImage
     /// starts inherit it, so it counts only when this binary is inside the AppImage's mount.
+    #[cfg_attr(windows, allow(dead_code))]
     AppImage(PathBuf),
+    #[cfg_attr(windows, allow(dead_code))]
     Rpm,
+    /// Installed by the Windows per-machine MSI (`HKLM\Software\SebWatch\InstallDir`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Msi(PathBuf),
+    /// Portable Windows `sebwatch.exe` outside the MSI folder and outside a Cargo build tree.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Portable(PathBuf),
     /// `scripts/install` or a build: updates come from the release page.
     Source,
 }
@@ -34,10 +48,19 @@ pub enum Install {
 impl Install {
     pub fn detect() -> Install {
         let exe = std::env::current_exe().unwrap_or_default();
-        let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
-        Install::of(std::env::var_os("APPIMAGE"), appdir.as_deref(), &exe)
+        #[cfg(windows)]
+        {
+            let msi_dir = read_msi_install_dir();
+            Install::of_windows(msi_dir.as_deref(), &exe)
+        }
+        #[cfg(not(windows))]
+        {
+            let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+            Install::of(std::env::var_os("APPIMAGE"), appdir.as_deref(), &exe)
+        }
     }
 
+    #[cfg(any(not(windows), test))]
     fn of(appimage: Option<OsString>, appdir: Option<&Path>, exe: &Path) -> Install {
         match (appimage, appdir) {
             (Some(file), Some(dir)) if !file.is_empty() && exe.starts_with(dir) => {
@@ -48,14 +71,138 @@ impl Install {
         }
     }
 
-    /// The program to start after an update.
-    pub fn program(&self) -> Option<PathBuf> {
-        match self {
-            Install::AppImage(file) => Some(file.clone()),
-            Install::Rpm => Some(RPM_BINARY.into()),
-            Install::Source => None,
+    #[cfg(any(windows, test))]
+    fn of_windows(msi_dir: Option<&Path>, exe: &Path) -> Install {
+        let (exe_unc, exe_parts) = normalize_windows_path(exe);
+        if exe_parts.len() < 2 {
+            return Install::Source;
         }
+        let exe_parent = &exe_parts[..exe_parts.len() - 1];
+        if let Some(dir) = msi_dir {
+            let (msi_unc, msi_parts) = normalize_windows_path(dir);
+            if !msi_parts.is_empty() && exe_unc == msi_unc && exe_parent == msi_parts.as_slice() {
+                return Install::Msi(exe.to_path_buf());
+            }
+        }
+        if is_cargo_build(exe_parent) {
+            return Install::Source;
+        }
+        Install::Portable(exe.to_path_buf())
     }
+}
+
+/// Strips an ASCII case-insensitive `UNC\` prefix without ever slicing across a UTF-8 boundary.
+#[cfg(any(windows, test))]
+fn strip_unc_prefix(s: &str) -> Option<&str> {
+    s.get(..4)?
+        .eq_ignore_ascii_case(r"unc\")
+        .then(|| s.get(4..))?
+}
+
+/// Normalizes a Windows path string for OS-neutral comparison: strips `\\?\` / `\\.\` verbatim
+/// prefixes (preserving UNC vs drive paths), folds slashes and splits into lowercased segments.
+#[cfg(any(windows, test))]
+fn normalize_windows_path(path: &Path) -> (bool, Vec<String>) {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let (unc, body) = if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+    {
+        match strip_unc_prefix(rest) {
+            Some(unc_rest) => (true, unc_rest),
+            None => (false, rest),
+        }
+    } else if let Some(rest) = raw.strip_prefix(r"\\") {
+        (true, rest)
+    } else {
+        (false, raw.as_str())
+    };
+    let parts = body
+        .split('\\')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .map(str::to_lowercase)
+        .collect();
+    (unc, parts)
+}
+
+/// Whether `dirs` (the executable's parent directory chain, lowercased) is a local Cargo build
+/// folder (`target\debug`, `target\release`, `target\<triple>\debug|release`, or their `deps` /
+/// `examples` subfolders).
+#[cfg(any(windows, test))]
+fn is_cargo_build(dirs: &[String]) -> bool {
+    let dirs = match dirs.last().map(String::as_str) {
+        Some("deps" | "examples") => &dirs[..dirs.len() - 1],
+        _ => dirs,
+    };
+    let n = dirs.len();
+    let profile = |s: &str| matches!(s, "debug" | "release");
+    (n >= 2 && dirs[n - 2] == "target" && profile(&dirs[n - 1]))
+        || (n >= 3 && dirs[n - 3] == "target" && profile(&dirs[n - 1]))
+}
+
+/// Strips Windows' `\\?\` verbatim prefix (converting `\\?\UNC\...` to `\\...`) so tools like
+/// `msiexec.exe` that reject verbatim paths can open the file.
+#[cfg(any(windows, test))]
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if let Some(unc_rest) = strip_unc_prefix(rest) {
+            return PathBuf::from(format!(r"\\{unc_rest}"));
+        }
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// Reads `HKLM\Software\SebWatch\InstallDir` written by the MSI (`packaging/windows/sebwatch.wxs`).
+#[cfg(windows)]
+fn read_msi_install_dir() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+
+    let key: Vec<u16> = r"Software\SebWatch".encode_utf16().chain([0]).collect();
+    let value: Vec<u16> = "InstallDir".encode_utf16().chain([0]).collect();
+    let mut bytes = 0u32;
+    // SAFETY: key and value are NUL-terminated; pvData is NULL to query the required buffer size.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS || bytes < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    // SAFETY: `buf` holds at least `bytes` bytes; RegGetValueW writes a NUL-terminated UTF-16 string.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let len = ((bytes as usize) / 2).min(buf.len());
+    buf.truncate(len);
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    (!buf.is_empty()).then(|| PathBuf::from(OsString::from_wide(&buf)))
 }
 
 /// Whether `latest` is a newer X.Y.Z than `running`; a version that doesn't parse never is.
@@ -133,6 +280,8 @@ impl Release {
         match install {
             Install::AppImage(_) => Some(format!("SebWatch-{v}-x86_64.AppImage")),
             Install::Rpm => Some(format!("sebwatch-{v}-1.x86_64.rpm")),
+            Install::Msi(_) => Some(format!("SebWatch-{v}-x86_64.msi")),
+            Install::Portable(_) => Some(format!("SebWatch-{v}-x86_64.zip")),
             Install::Source => None,
         }
     }
@@ -149,7 +298,13 @@ pub fn tagged(api: &str, version: &str) -> Result<Release, String> {
 }
 
 fn curl() -> Command {
-    let mut command = Command::new("curl");
+    let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     // Fails on HTTP errors, follows GitHub's redirects to its download servers, and gives up on a
     // connection that stalls rather than hanging the update.
     command
@@ -304,15 +459,28 @@ fn create_private(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Can't create {}: {e}.", path.display()))
 }
 
-/// Where the rpm waits for dnf: the user's runtime folder, else their cache, never /tmp.
-/// Made if missing: a fresh user cache has no folder yet.
+/// Where staged downloads wait, without creating it: on Linux the user's runtime folder or cache
+/// (never `/tmp`); on Windows `%LOCALAPPDATA%\sebwatch`.
+fn staging_dir() -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        // An empty variable counts as unset, as the XDG spec says.
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(crate::platform::files::cache_dir)
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::files::cache_dir()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|dir| dir.join("sebwatch"))
+    }
+}
+
+/// Where staged downloads wait, made if missing (a fresh user cache has no folder yet).
 fn staging_root() -> Result<PathBuf, String> {
-    // An empty variable counts as unset, as the XDG spec says.
-    let root = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(crate::platform::files::cache_dir)
-        .ok_or("No runtime or cache folder to download into.")?;
+    let root = staging_dir().ok_or("No runtime or cache folder to download into.")?;
     std::fs::create_dir_all(&root).map_err(|e| format!("Can't create {}: {e}.", root.display()))?;
     Ok(root)
 }
@@ -340,16 +508,57 @@ impl From<String> for Failure {
     }
 }
 
+/// A verified Windows MSI waiting to run once SebWatch exits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedMsi {
+    /// Staging folder holding `package`, removed after `msiexec` ends or on discard. On Windows it
+    /// sits under `%LOCALAPPDATA%\sebwatch`, inheriting the user + `SYSTEM` + `Administrators`
+    /// ACLs so the elevated Windows Installer service can read the `.msi`.
+    pub folder: PathBuf,
+    pub package: PathBuf,
+    /// The installed `sebwatch.exe` to relaunch once `msiexec` finishes.
+    pub program: PathBuf,
+}
+
+/// What happens once SebWatch hides its window and releases its single-instance lock.
+#[derive(Clone, Debug, PartialEq)]
+pub enum After {
+    /// The new binary is already on disk: start it.
+    Restart(PathBuf),
+    /// A verified Windows MSI is staged on disk: exit so it doesn't hit "Files in Use", run
+    /// `msiexec`, clean up the staged folder, and relaunch SebWatch once it finishes.
+    Msi(StagedMsi),
+}
+
+impl After {
+    /// Cleans up staged files when the window was closed mid-download and the handoff won't run.
+    pub fn discard(self) {
+        if let After::Msi(staged) = self {
+            let _ = std::fs::remove_dir_all(&staged.folder);
+        }
+    }
+}
+
+/// The sibling backup name `<exe>.sebwatch-old` used when swapping a running Windows portable exe
+/// (scoped so startup cleanup never touches an unrelated user `.old` file).
+fn old_path(exe: &Path) -> PathBuf {
+    let mut name = exe.as_os_str().to_os_string();
+    name.push(".sebwatch-old");
+    PathBuf::from(name)
+}
+
 /// Downloads `release`'s package for `install`, checks it against the release's checksums and
-/// installs it: an AppImage replaces the running one with one rename, an rpm goes through
-/// `pkexec dnf install` (`pkexec` the command that gets root, a stub in tests). Nothing changes unless the
+/// installs (or, for a Windows MSI, stages) it: an AppImage replaces the running one with one
+/// rename, an rpm goes through `pkexec dnf install` (`pkexec` the command that gets root, a stub
+/// in tests), a portable Windows zip extracts `sebwatch.exe` and swaps it via `.sebwatch-old`,
+/// and a Windows MSI stages the verified `.msi` for launch on exit. Nothing changes unless the
 /// checksum matches.
 pub fn install(
     release: &Release,
     install: &Install,
     pkexec: &[&str],
     progress: &dyn Fn(Step),
-) -> Result<(), Failure> {
+) -> Result<After, Failure> {
     let name = release
         .package(install)
         .ok_or_else(|| "This copy was built from source.".to_string())?;
@@ -372,8 +581,11 @@ pub fn install(
             if swapped.is_err() {
                 let _ = std::fs::remove_file(&part);
             }
-            Ok(swapped?)
+            swapped?;
+            Ok(After::Restart(running.clone()))
         }
+        Install::Portable(running) => install_portable(running, asset, &name, &sums, progress),
+        Install::Msi(running) => stage_msi(running, asset, &name, &sums, progress),
         // A source build has no package, so it never gets here.
         Install::Rpm | Install::Source => {
             let folder = staging_root()?.join(unique("sebwatch-update"));
@@ -385,9 +597,187 @@ pub fn install(
                 .map_err(Failure::Failed)
                 .and_then(|()| dnf(&path, pkexec, progress));
             let _ = std::fs::remove_dir_all(&folder);
-            installed
+            installed?;
+            Ok(After::Restart(RPM_BINARY.into()))
         }
     }
+}
+
+/// Downloads and verifies the portable zip, extracts `sebwatch.exe` into `running`'s folder, and
+/// swaps it into place via `<running>.sebwatch-old`.
+fn install_portable(
+    running: &Path,
+    asset: &Asset,
+    name: &str,
+    sums: &str,
+    progress: &dyn Fn(Step),
+) -> Result<After, Failure> {
+    let downloading = |done| progress(Step::Downloading(done));
+    let folder = staging_root()?.join(unique("sebwatch-update"));
+    create_private(&folder)?;
+    let zip_path = folder.join(name);
+    let target_dir = running.parent().unwrap_or(Path::new("."));
+    let part = target_dir.join(format!(".{}.part", unique(PORTABLE_EXE)));
+    let swapped = create_new(&zip_path)
+        .and_then(|mut file| download(asset, &mut file, &downloading))
+        .and_then(|sha256| verify(&sha256, sums, name))
+        .and_then(|()| {
+            progress(Step::Installing);
+            extract_portable_exe(&zip_path, &part)
+        })
+        .and_then(|()| swap_portable(running, &part));
+    let _ = std::fs::remove_dir_all(&folder);
+    if swapped.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    swapped?;
+    Ok(After::Restart(running.to_path_buf()))
+}
+
+/// Extracts top-level `sebwatch.exe` from the verified zip into a new file at `dest`. Rejects any
+/// archive missing that exact entry, containing duplicate or unexpected `.exe` entries, or
+/// exceeding [`MAX_EXE_BYTES`].
+fn extract_portable_exe(zip_path: &Path, dest: &Path) -> Result<(), String> {
+    extract_portable_exe_limited(zip_path, dest, MAX_EXE_BYTES)
+}
+
+fn extract_portable_exe_limited(
+    zip_path: &Path,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<(), String> {
+    let file = std::fs::File::open(zip_path)
+        .map_err(|e| format!("Can't open {}: {e}.", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("The update archive is unreadable: {e}."))?;
+    if archive.has_duplicate_names() {
+        return Err("The update archive has duplicate entries.".into());
+    }
+    let mut found = None;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("The update archive is unreadable: {e}."))?;
+        let name = entry
+            .name()
+            .map_err(|e| format!("The update archive is unreadable: {e}."))?;
+        if name.eq_ignore_ascii_case(PORTABLE_EXE) {
+            if found.is_some() {
+                return Err(format!(
+                    "The update archive has duplicate {PORTABLE_EXE} entries."
+                ));
+            }
+            if name != PORTABLE_EXE
+                || !entry.is_file()
+                || entry.enclosed_name().as_deref() != Some(Path::new(PORTABLE_EXE))
+            {
+                return Err(format!("The update archive has an invalid {PORTABLE_EXE}."));
+            }
+            found = Some(i);
+        } else if name.to_ascii_lowercase().ends_with(".exe") {
+            return Err(format!(
+                "The update archive has an unexpected executable: {name}."
+            ));
+        }
+    }
+    let Some(index) = found else {
+        return Err(format!("The update archive has no {PORTABLE_EXE}."));
+    };
+    let entry = archive
+        .by_index(index)
+        .map_err(|e| format!("The update archive is unreadable: {e}."))?;
+    if entry.size() > max_bytes {
+        return Err(format!(
+            "{PORTABLE_EXE} in the update archive is too large."
+        ));
+    }
+    let written = (|| -> Result<(), String> {
+        let mut out = create_new(dest)?;
+        let copied = std::io::copy(&mut entry.take(max_bytes.saturating_add(1)), &mut out)
+            .map_err(|e| format!("Can't unpack {PORTABLE_EXE}: {e}."))?;
+        if copied > max_bytes {
+            return Err(format!(
+                "{PORTABLE_EXE} in the update archive is too large."
+            ));
+        }
+        crate::platform::files::make_executable(&out)
+            .map_err(|e| format!("Can't unpack {PORTABLE_EXE}: {e}."))?;
+        out.sync_all()
+            .map_err(|e| format!("Can't finish writing {PORTABLE_EXE}: {e}."))?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    written
+}
+
+/// Replaces `running` with `staged` on the same filesystem: moves `running` to
+/// `<running>.sebwatch-old` first (Windows allows renaming a running exe, not overwriting it),
+/// then moves `staged` into place, rolling back if the second rename fails.
+fn swap_portable(running: &Path, staged: &Path) -> Result<(), String> {
+    let old = old_path(running);
+    if let Err(e) = std::fs::remove_file(&old)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("Can't remove {}: {e}.", old.display()));
+    }
+    std::fs::rename(running, &old)
+        .map_err(|e| format!("Can't move {} aside: {e}.", running.display()))?;
+    if let Err(replace_err) = std::fs::rename(staged, running) {
+        return match std::fs::rename(&old, running) {
+            Ok(()) => Err(format!(
+                "Can't replace {}: {replace_err}.",
+                running.display()
+            )),
+            Err(rollback_err) => Err(format!(
+                "Can't replace {} ({replace_err}) and couldn't restore it ({rollback_err}); \
+                 the previous copy is at {}.",
+                running.display(),
+                old.display()
+            )),
+        };
+    }
+    Ok(())
+}
+
+/// Downloads and verifies the Windows MSI into a private staging folder, leaving installation for
+/// exit so `msiexec` never sees `sebwatch.exe` in use.
+fn stage_msi(
+    running: &Path,
+    asset: &Asset,
+    name: &str,
+    sums: &str,
+    progress: &dyn Fn(Step),
+) -> Result<After, Failure> {
+    let root = staging_root()?;
+    stage_msi_in(running, asset, name, sums, progress, &root)
+}
+
+fn stage_msi_in(
+    running: &Path,
+    asset: &Asset,
+    name: &str,
+    sums: &str,
+    progress: &dyn Fn(Step),
+    root: &Path,
+) -> Result<After, Failure> {
+    let downloading = |done| progress(Step::Downloading(done));
+    let folder = root.join(unique("sebwatch-update"));
+    create_private(&folder)?;
+    let package = folder.join(name);
+    let verified = create_new(&package)
+        .and_then(|mut file| download(asset, &mut file, &downloading))
+        .and_then(|sha256| verify(&sha256, sums, name));
+    if let Err(why) = verified {
+        let _ = std::fs::remove_dir_all(&folder);
+        return Err(Failure::Failed(why));
+    }
+    Ok(After::Msi(StagedMsi {
+        folder,
+        package,
+        program: running.to_path_buf(),
+    }))
 }
 
 /// `pkexec dnf install -y <file>`: dnf checks the package's dependencies, pkexec asks for the
@@ -436,9 +826,157 @@ fn dnf(file: &Path, pkexec: &[&str], progress: &dyn Fn(Step)) -> Result<(), Fail
     }
 }
 
+/// Constant PowerShell handoff for Windows MSI updates: waits up to 30 s for SebWatch to exit,
+/// aborts without running `msiexec` or relaunching if the old PID is still alive, otherwise runs
+/// `msiexec.exe /i "<msi>" /qb /norestart`, deletes the staged folder in `finally`, and always
+/// relaunches SebWatch (even if UAC/MSI was cancelled or failed) so the user isn't left stranded.
+/// All paths come from environment variables (never interpolated into script text) and `[char]34`
+/// avoids double quotes in the command-line argument.
+#[cfg(any(windows, test))]
+const MSI_HANDOFF_SCRIPT: &str = concat!(
+    "$p=[int]$env:SEBWATCH_UPDATE_PID;",
+    "$m=$env:SEBWATCH_UPDATE_MSI;",
+    "$s=$env:SEBWATCH_UPDATE_STAGE;",
+    "$e=$env:SEBWATCH_UPDATE_EXE;",
+    "Remove-Item Env:SEBWATCH_UPDATE_PID,Env:SEBWATCH_UPDATE_MSI,Env:SEBWATCH_UPDATE_STAGE,Env:SEBWATCH_UPDATE_EXE -ErrorAction SilentlyContinue;",
+    "$still=$false;",
+    "if($p -gt 0){",
+    "try{Wait-Process -Id $p -Timeout 30 -ErrorAction SilentlyContinue}catch{};",
+    "if(Get-Process -Id $p -ErrorAction SilentlyContinue){$still=$true}",
+    "};",
+    "try{",
+    "if(-not $still){",
+    "$x=if($env:SystemRoot){Join-Path $env:SystemRoot 'System32\\msiexec.exe'}else{'msiexec.exe'};",
+    "Start-Process -FilePath $x -ArgumentList ('/i {0}{1}{0} /qb /norestart' -f [char]34,$m) -Wait",
+    "}",
+    "}catch{}finally{",
+    "if($s){Remove-Item -LiteralPath $s -Recurse -Force -ErrorAction SilentlyContinue}",
+    "};",
+    "if(-not $still -and $e){",
+    "$d=Split-Path -Parent $e;",
+    "if($d){Start-Process -FilePath $e -WorkingDirectory $d}else{Start-Process -FilePath $e}",
+    "}",
+);
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+struct MsiHandoff {
+    program: PathBuf,
+    args: Vec<OsString>,
+    env: Vec<(&'static str, OsString)>,
+}
+
+/// Builds the detached PowerShell command that runs the staged MSI after this process exits.
+#[cfg(any(windows, test))]
+fn msi_handoff_spec(
+    staged: &StagedMsi,
+    pid: u32,
+    system_root: Option<&std::ffi::OsStr>,
+) -> Result<MsiHandoff, String> {
+    let package = strip_verbatim(&staged.package);
+    let folder = strip_verbatim(&staged.folder);
+    let program = strip_verbatim(&staged.program);
+    if package.to_string_lossy().contains('"') {
+        return Err(format!(
+            "Refusing MSI path with quote: {}.",
+            package.display()
+        ));
+    }
+    let powershell = match system_root.filter(|root| !root.is_empty()) {
+        Some(root) => {
+            let mut base = PathBuf::from(root);
+            // Keep Windows separators explicit so tests on Linux check the exact path too.
+            let mut path = base.into_os_string();
+            let text = path.to_string_lossy();
+            if !text.ends_with('\\') && !text.ends_with('/') {
+                path.push(r"\");
+            }
+            path.push(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+            base = PathBuf::from(path);
+            base
+        }
+        None => PathBuf::from("powershell.exe"),
+    };
+    Ok(MsiHandoff {
+        program: powershell,
+        args: vec![
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-WindowStyle"),
+            OsString::from("Hidden"),
+            OsString::from("-Command"),
+            OsString::from(MSI_HANDOFF_SCRIPT),
+        ],
+        env: vec![
+            ("SEBWATCH_UPDATE_PID", OsString::from(pid.to_string())),
+            ("SEBWATCH_UPDATE_MSI", package.into_os_string()),
+            ("SEBWATCH_UPDATE_STAGE", folder.into_os_string()),
+            ("SEBWATCH_UPDATE_EXE", program.into_os_string()),
+        ],
+    })
+}
+
+/// Spawns the hidden detached MSI upgrade handoff on Windows.
+#[cfg(windows)]
+fn launch_msi_handoff(staged: &StagedMsi) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let system_root = std::env::var_os("SystemRoot");
+    let spec = match msi_handoff_spec(staged, std::process::id(), system_root.as_deref()) {
+        Ok(spec) => spec,
+        Err(error) => {
+            eprintln!("sebwatch: can't start MSI update: {error}");
+            let _ = std::fs::remove_dir_all(&staged.folder);
+            return;
+        }
+    };
+    // Let the detached handoff and the msiexec / UAC prompt it launches take the foreground.
+    // SAFETY: plain Win32 call with the documented ASFW_ANY constant.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+    if let Err(error) = command.spawn() {
+        eprintln!(
+            "sebwatch: downloaded update, but can't start {}: {error}",
+            spec.program.display()
+        );
+        let _ = std::fs::remove_dir_all(&staged.folder);
+    }
+}
+
+/// Completes the post-exit step of an update after the window is hidden and the single-instance
+/// lock is released.
+pub fn finish(after: After) {
+    match after {
+        After::Restart(program) => restart(&program),
+        After::Msi(staged) => {
+            #[cfg(windows)]
+            launch_msi_handoff(&staged);
+            #[cfg(not(windows))]
+            let _ = std::fs::remove_dir_all(&staged.folder);
+        }
+    }
+}
+
 /// Starts `program` on its own, for the restart after an update. The AppImage runtime's variables
 /// point into the old AppImage's mount, which goes when this process ends.
 pub fn restart(program: &Path) {
+    #[cfg(windows)]
+    let program_buf = strip_verbatim(program);
+    #[cfg(windows)]
+    let program = program_buf.as_path();
     let started = Command::new(program)
         .env_remove("APPIMAGE")
         .env_remove("APPDIR")
@@ -451,6 +989,69 @@ pub fn restart(program: &Path) {
             "sebwatch: updated, but can't start {}: {error}",
             program.display()
         );
+    }
+}
+
+/// Best-effort startup cleanup: deletes stale `sebwatch-update-*` staging folders older than an
+/// hour, and on Windows portable installs removes `<current_exe>.sebwatch-old` left behind by a
+/// portable self-update.
+pub fn clean_old() {
+    if let Some(root) = staging_dir() {
+        clean_stale_staging(&root, STALE_STAGING_AGE);
+    }
+    #[cfg(windows)]
+    if let Install::Portable(exe) = Install::detect() {
+        let old = old_path(&exe);
+        if let Err(err) = std::fs::remove_file(&old)
+            && err.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            // Right after a portable restart, the previous sebwatch.exe may still be releasing its
+            // image mapping for a few milliseconds; retry briefly off the startup path.
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    match std::fs::remove_file(&old) {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(_) => {}
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Removes `sebwatch-update-*` staging folders in `root` whose mtime is at least `max_age` old.
+fn clean_stale_staging(root: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("sebwatch-update-") {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+fn clean_old_at(exe: &Path, staging: Option<&Path>, max_age: Duration) {
+    let _ = std::fs::remove_file(old_path(exe));
+    if let Some(root) = staging {
+        clean_stale_staging(root, max_age);
     }
 }
 
@@ -488,13 +1089,6 @@ pub fn notes(markdown: &str) -> Vec<Note> {
         }
     }
     out
-}
-
-/// Opens the release page in the browser.
-pub fn open_release_page() {
-    if let Err(error) = Command::new("xdg-open").arg(RELEASE_PAGE).spawn() {
-        eprintln!("sebwatch: can't open {RELEASE_PAGE}: {error}");
-    }
 }
 
 #[cfg(test)]
@@ -551,6 +1145,128 @@ mod tests {
     }
 
     #[test]
+    fn install_kind_on_windows_detects_msi_source_and_portable() {
+        let msi = Some(Path::new(r"C:\Program Files\SebWatch\"));
+        // Exact MSI install folder, case-insensitive, verbatim prefix, trailing slash and slashes.
+        assert_eq!(
+            Install::of_windows(msi, Path::new(r"C:\Program Files\SebWatch\sebwatch.exe")),
+            Install::Msi(PathBuf::from(r"C:\Program Files\SebWatch\sebwatch.exe"))
+        );
+        assert_eq!(
+            Install::of_windows(
+                Some(Path::new(r"c:\program files\SEBWATCH")),
+                Path::new(r"\\?\C:\Program Files\SebWatch\SebWatch.EXE"),
+            ),
+            Install::Msi(PathBuf::from(r"\\?\C:\Program Files\SebWatch\SebWatch.EXE"))
+        );
+        assert_eq!(
+            Install::of_windows(
+                Some(Path::new(r"\\server\share\SebWatch\")),
+                Path::new(r"\\?\UNC\SERVER\Share\sebwatch\sebwatch.exe"),
+            ),
+            Install::Msi(PathBuf::from(r"\\?\UNC\SERVER\Share\sebwatch\sebwatch.exe"))
+        );
+        // Non-ASCII characters right at byte index 3..5 after `\\?\` never panic on UTF-8 boundaries.
+        assert_eq!(
+            Install::of_windows(
+                Some(Path::new(r"C:\Équipe\")),
+                Path::new(r"\\?\C:\Équipe\sebwatch.exe"),
+            ),
+            Install::Msi(PathBuf::from(r"\\?\C:\Équipe\sebwatch.exe"))
+        );
+        assert_eq!(
+            Install::of_windows(
+                Some(Path::new(r"\\?\C:\Équipe")),
+                Path::new(r"C:\équipe\sebwatch.exe"),
+            ),
+            Install::Msi(PathBuf::from(r"C:\équipe\sebwatch.exe"))
+        );
+        assert_eq!(
+            Install::of_windows(
+                Some(Path::new(r"\\Équipe\Share\SebWatch")),
+                Path::new(r"\\?\UNC\équipe\share\SebWatch\sebwatch.exe"),
+            ),
+            Install::Msi(PathBuf::from(r"\\?\UNC\équipe\share\SebWatch\sebwatch.exe"))
+        );
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\C:\Équipe\sebwatch.exe")),
+            PathBuf::from(r"C:\Équipe\sebwatch.exe")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\É\sebwatch.exe")),
+            PathBuf::from(r"É\sebwatch.exe")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\UNC\Équipe\Share\sebwatch.exe")),
+            PathBuf::from(r"\\Équipe\Share\sebwatch.exe")
+        );
+        // Sibling prefix and subfolder must NOT match the MSI install folder.
+        assert_eq!(
+            Install::of_windows(msi, Path::new(r"C:\Program Files\SebWatch2\sebwatch.exe")),
+            Install::Portable(PathBuf::from(r"C:\Program Files\SebWatch2\sebwatch.exe"))
+        );
+        assert_eq!(
+            Install::of_windows(
+                msi,
+                Path::new(r"C:\Program Files\SebWatch\portable\sebwatch.exe")
+            ),
+            Install::Portable(PathBuf::from(
+                r"C:\Program Files\SebWatch\portable\sebwatch.exe"
+            ))
+        );
+        // Local Cargo builds (including scripts/a11y-windows.ps1) stay Source even if MSI exists.
+        for dev in [
+            r"C:\src\SebWatch\target\debug\sebwatch.exe",
+            r"C:\src\SebWatch\target\release\sebwatch.exe",
+            r"C:\src\SebWatch\target\x86_64-pc-windows-msvc\debug\sebwatch.exe",
+            r"C:\src\SebWatch\target\x86_64-pc-windows-gnu\release\sebwatch.exe",
+            r"C:\src\SebWatch\target\debug\deps\sebwatch-1234.exe",
+        ] {
+            assert_eq!(
+                Install::of_windows(msi, Path::new(dev)),
+                Install::Source,
+                "{dev}"
+            );
+        }
+        // Any other folder is Portable.
+        assert_eq!(
+            Install::of_windows(None, Path::new(r"C:\Users\Alice\Downloads\sebwatch.exe")),
+            Install::Portable(PathBuf::from(r"C:\Users\Alice\Downloads\sebwatch.exe"))
+        );
+        assert_eq!(
+            Install::of_windows(Some(Path::new("")), Path::new(r"D:\Tools\sebwatch.exe")),
+            Install::Portable(PathBuf::from(r"D:\Tools\sebwatch.exe"))
+        );
+        assert_eq!(Install::of_windows(msi, Path::new("")), Install::Source);
+    }
+
+    #[test]
+    fn release_package_names_match_all_install_kinds() {
+        let release = Release {
+            version: "0.3.0".into(),
+            notes: String::new(),
+            assets: Vec::new(),
+        };
+        assert_eq!(
+            release.package(&Install::AppImage("a".into())).as_deref(),
+            Some("SebWatch-0.3.0-x86_64.AppImage")
+        );
+        assert_eq!(
+            release.package(&Install::Rpm).as_deref(),
+            Some("sebwatch-0.3.0-1.x86_64.rpm")
+        );
+        assert_eq!(
+            release.package(&Install::Msi("m".into())).as_deref(),
+            Some("SebWatch-0.3.0-x86_64.msi")
+        );
+        assert_eq!(
+            release.package(&Install::Portable("p".into())).as_deref(),
+            Some("SebWatch-0.3.0-x86_64.zip")
+        );
+        assert_eq!(release.package(&Install::Source), None);
+    }
+
+    #[test]
     fn listed_reads_sha256sum_output() {
         let sums = "AB12  SebWatch-0.3.0-x86_64.AppImage\ncd34 *sebwatch-0.3.0-1.x86_64.rpm\n";
         assert_eq!(
@@ -564,62 +1280,447 @@ mod tests {
         assert_eq!(listed(sums, "other"), None);
     }
 
+    /// A release in a folder, served to curl as file:// URLs: `releases/latest` and its assets.
+    struct Fake {
+        dir: PathBuf,
+    }
+
+    fn file_url(path: &Path) -> String {
+        let stripped = strip_verbatim(path);
+        let raw = stripped.to_string_lossy().replace('\\', "/");
+        let mut encoded = String::with_capacity(raw.len() + 8);
+        if raw.starts_with('/') {
+            encoded.push_str("file://");
+        } else {
+            encoded.push_str("file:///");
+        }
+        for byte in raw.bytes() {
+            match byte {
+                b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'~'
+                | b'/'
+                | b':' => encoded.push(byte as char),
+                other => encoded.push_str(&format!("%{other:02X}")),
+            }
+        }
+        encoded
+    }
+
+    impl Fake {
+        fn new(test: &str, version: &str, assets: &[(&str, &[u8])], sums: &str) -> Fake {
+            let dir = std::env::temp_dir().join(format!("sebwatch-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("releases/tags")).unwrap();
+            std::fs::create_dir_all(dir.join("assets")).unwrap();
+            let mut listed = Vec::new();
+            for (name, bytes) in assets.iter().chain([&(SUMS, sums.as_bytes())]) {
+                let file = dir.join("assets").join(name);
+                std::fs::write(&file, bytes).unwrap();
+                listed.push(serde_json::json!({
+                    "name": name,
+                    "browser_download_url": file_url(&file),
+                    "size": bytes.len(),
+                }));
+            }
+            let json = serde_json::json!({
+                "tag_name": format!("v{version}"),
+                "body": "## New\r\n\r\n- **Updates.** One click.\r\n",
+                "assets": listed,
+            });
+            std::fs::write(dir.join("releases/latest"), json.to_string()).unwrap();
+            std::fs::write(
+                dir.join(format!("releases/tags/v{version}")),
+                json.to_string(),
+            )
+            .unwrap();
+            Fake { dir }
+        }
+
+        fn api(&self) -> String {
+            file_url(&self.dir)
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn sum(bytes: &[u8]) -> String {
+        hex(&Sha256::digest(bytes))
+    }
+
+    fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, data) in entries {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn portable_zip_update_swaps_and_cleans_old() {
+        let name = "SebWatch-0.3.0-x86_64.zip";
+        let new_exe = b"MZ-new-sebwatch-0.3.0";
+        let archive = build_zip(&[("sebwatch.exe", new_exe), ("LICENSE", b"MIT\n")]);
+        let fake = Fake::new(
+            "portable-swap",
+            "0.3.0",
+            &[(name, &archive)],
+            &format!("{}  {name}\n", sum(&archive)),
+        );
+        let release = latest(&fake.api()).unwrap();
+
+        let app_dir = fake.dir.join("Portable");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let running = app_dir.join("sebwatch.exe");
+        std::fs::write(&running, b"MZ-old-0.2.1").unwrap();
+        // A stale .old from an earlier update is replaced cleanly.
+        let old = old_path(&running);
+        std::fs::write(&old, b"stale-0.2.0").unwrap();
+
+        let steps = std::cell::RefCell::new(Vec::new());
+        let after = install(
+            &release,
+            &Install::Portable(running.clone()),
+            PKEXEC,
+            &|step| steps.borrow_mut().push(step),
+        )
+        .unwrap();
+        assert_eq!(after, After::Restart(running.clone()));
+        assert_eq!(std::fs::read(&running).unwrap(), new_exe);
+        assert_eq!(std::fs::read(&old).unwrap(), b"MZ-old-0.2.1");
+        assert!(steps.borrow().contains(&Step::Installing));
+        // Only sebwatch.exe and sebwatch.exe.old remain in the portable folder.
+        assert_eq!(std::fs::read_dir(&app_dir).unwrap().count(), 2);
+
+        // Next startup cleans up sebwatch.exe.old.
+        clean_old_at(&running, None, STALE_STAGING_AGE);
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(&running).unwrap(), new_exe);
+    }
+
+    #[test]
+    fn portable_zip_bad_checksum_and_bad_entries_change_nothing() {
+        let name = "SebWatch-0.3.0-x86_64.zip";
+        let good_zip = build_zip(&[("sebwatch.exe", b"MZ-new")]);
+        let fake_bad_sum = Fake::new(
+            "portable-bad-sum",
+            "0.3.0",
+            &[(name, &good_zip)],
+            &format!("{}  {name}\n", sum(b"wrong")),
+        );
+        let release = latest(&fake_bad_sum.api()).unwrap();
+        let app_dir = fake_bad_sum.dir.join("Portable");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let running = app_dir.join("sebwatch.exe");
+        std::fs::write(&running, b"MZ-orig").unwrap();
+
+        let err = install(
+            &release,
+            &Install::Portable(running.clone()),
+            PKEXEC,
+            &|_| {},
+        );
+        assert_eq!(
+            err,
+            Err(Failure::Failed(
+                "The download didn't match its checksum, so nothing was changed.".into()
+            ))
+        );
+        assert_eq!(std::fs::read(&running).unwrap(), b"MZ-orig");
+        assert!(!old_path(&running).exists());
+        assert_eq!(std::fs::read_dir(&app_dir).unwrap().count(), 1);
+
+        // Missing sebwatch.exe, path traversal, subfolder, duplicate case-variant, and extra .exe
+        // entries are all rejected without touching the running binary.
+        for (tag, entries, expected_sub) in [
+            (
+                "portable-missing-exe",
+                vec![("LICENSE", b"MIT\n".as_slice())],
+                "has no sebwatch.exe",
+            ),
+            (
+                "portable-traversal",
+                vec![("../sebwatch.exe", b"MZ-evil".as_slice())],
+                "unexpected executable",
+            ),
+            (
+                "portable-subfolder",
+                vec![("sub/sebwatch.exe", b"MZ-nested".as_slice())],
+                "unexpected executable",
+            ),
+            (
+                "portable-duplicate-case",
+                vec![
+                    ("sebwatch.exe", b"MZ-one".as_slice()),
+                    ("SebWatch.exe", b"MZ-two".as_slice()),
+                ],
+                "duplicate sebwatch.exe",
+            ),
+            (
+                "portable-extra-exe",
+                vec![
+                    ("sebwatch.exe", b"MZ-one".as_slice()),
+                    ("helper.exe", b"MZ-extra".as_slice()),
+                ],
+                "unexpected executable",
+            ),
+        ] {
+            let zip_bytes = build_zip(&entries);
+            let fake = Fake::new(
+                tag,
+                "0.3.0",
+                &[(name, &zip_bytes)],
+                &format!("{}  {name}\n", sum(&zip_bytes)),
+            );
+            let release = latest(&fake.api()).unwrap();
+            let err = install(
+                &release,
+                &Install::Portable(running.clone()),
+                PKEXEC,
+                &|_| {},
+            );
+            match err {
+                Err(Failure::Failed(msg)) => assert!(
+                    msg.contains(expected_sub),
+                    "{tag}: expected '{expected_sub}' in '{msg}'"
+                ),
+                other => panic!("{tag}: expected Failed, got {other:?}"),
+            }
+            assert_eq!(std::fs::read(&running).unwrap(), b"MZ-orig", "{tag}");
+            assert!(!old_path(&running).exists(), "{tag}");
+            assert_eq!(std::fs::read_dir(&app_dir).unwrap().count(), 1, "{tag}");
+        }
+    }
+
+    #[test]
+    fn extract_portable_exe_enforces_size_cap() {
+        let dir = std::env::temp_dir().join(unique("sebwatch-sizecap-test"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("SebWatch-0.3.0-x86_64.zip");
+        let dest = dir.join(".sebwatch.exe.part");
+        let archive = build_zip(&[("sebwatch.exe", &[b'A'; 64])]);
+        std::fs::write(&zip_path, archive).unwrap();
+
+        let err = extract_portable_exe_limited(&zip_path, &dest, 32).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(!dest.exists());
+
+        // Exact cap succeeds.
+        extract_portable_exe_limited(&zip_path, &dest, 64).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), [b'A'; 64]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn swap_portable_rolls_back_when_second_rename_fails() {
+        let dir = std::env::temp_dir().join(unique("sebwatch-rollback-test"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let running = dir.join("sebwatch.exe");
+        std::fs::write(&running, b"MZ-original").unwrap();
+        let missing = dir.join("does-not-exist.part");
+
+        let err = swap_portable(&running, &missing);
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&running).unwrap(), b"MZ-original");
+        assert!(!old_path(&running).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn msi_update_stages_verified_package_and_discards_cleanly() {
+        let name = "SebWatch-0.3.0-x86_64.msi";
+        let msi = b"fake-msi-payload-0.3.0";
+        let fake = Fake::new(
+            "msi-stage",
+            "0.3.0",
+            &[(name, msi)],
+            &format!("{}  {name}\n", sum(msi)),
+        );
+        let release = latest(&fake.api()).unwrap();
+        let installed = PathBuf::from(r"C:\Program Files\SebWatch\sebwatch.exe");
+
+        let after = install(&release, &Install::Msi(installed.clone()), PKEXEC, &|_| {}).unwrap();
+        let After::Msi(staged) = after else {
+            panic!("expected After::Msi, got {after:?}");
+        };
+        assert_eq!(staged.program, installed);
+        assert_eq!(staged.package.file_name().unwrap(), name);
+        assert_eq!(std::fs::read(&staged.package).unwrap(), msi);
+        assert!(staged.folder.exists());
+
+        let spec =
+            msi_handoff_spec(&staged, 4242, Some(std::ffi::OsStr::new(r"C:\Windows"))).unwrap();
+        assert_eq!(
+            spec.program,
+            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        );
+        assert_eq!(spec.args[0], "-NoProfile");
+        assert_eq!(spec.args[1], "-NonInteractive");
+        assert_eq!(spec.args[2], "-WindowStyle");
+        assert_eq!(spec.args[3], "Hidden");
+        assert_eq!(spec.args[4], "-Command");
+        assert_eq!(spec.args[5], MSI_HANDOFF_SCRIPT);
+        assert!(!MSI_HANDOFF_SCRIPT.contains('"'));
+        assert!(MSI_HANDOFF_SCRIPT.contains("-Timeout 30"));
+        assert!(MSI_HANDOFF_SCRIPT.contains("Get-Process -Id $p"));
+        assert!(MSI_HANDOFF_SCRIPT.contains("if(-not $still -and $e)"));
+        assert!(!MSI_HANDOFF_SCRIPT.contains("3010"));
+        assert!(
+            spec.env
+                .iter()
+                .any(|(k, v)| *k == "SEBWATCH_UPDATE_PID" && v == "4242")
+        );
+        assert!(
+            spec.env
+                .iter()
+                .any(|(k, v)| *k == "SEBWATCH_UPDATE_MSI" && v == staged.package.as_os_str())
+        );
+        assert!(
+            spec.env
+                .iter()
+                .any(|(k, v)| *k == "SEBWATCH_UPDATE_STAGE" && v == staged.folder.as_os_str())
+        );
+        assert!(
+            spec.env
+                .iter()
+                .any(|(k, v)| *k == "SEBWATCH_UPDATE_EXE" && v == installed.as_os_str())
+        );
+
+        let folder = staged.folder.clone();
+        After::Msi(staged).discard();
+        assert!(!folder.exists());
+
+        // Bad checksum stages nothing and returns an error.
+        let fake_bad = Fake::new(
+            "msi-bad-sum",
+            "0.3.0",
+            &[(name, msi)],
+            &format!("{}  {name}\n", sum(b"other")),
+        );
+        let release_bad = latest(&fake_bad.api()).unwrap();
+        let err = install(
+            &release_bad,
+            &Install::Msi(installed.clone()),
+            PKEXEC,
+            &|_| {},
+        );
+        assert_eq!(
+            err,
+            Err(Failure::Failed(
+                "The download didn't match its checksum, so nothing was changed.".into()
+            ))
+        );
+        // Dedicated staging root check (immune to concurrent tests touching the shared root).
+        let isolated_stage = fake_bad.dir.join("stage");
+        std::fs::create_dir_all(&isolated_stage).unwrap();
+        let asset = release_bad.asset(name).unwrap();
+        let bad_sums = fetch(&release_bad.asset(SUMS).unwrap().url).unwrap();
+        let err = stage_msi_in(&installed, asset, name, &bad_sums, &|_| {}, &isolated_stage);
+        assert_eq!(
+            err,
+            Err(Failure::Failed(
+                "The download didn't match its checksum, so nothing was changed.".into()
+            ))
+        );
+        assert_eq!(std::fs::read_dir(&isolated_stage).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn msi_handoff_strips_verbatim_prefixes_and_isolates_special_chars() {
+        let staged = StagedMsi {
+            folder: PathBuf::from(
+                r"\\?\C:\Users\O'Brien $1; (x)\AppData\Local\sebwatch\sebwatch-update-1",
+            ),
+            package: PathBuf::from(
+                r"\\?\C:\Users\O'Brien $1; (x)\AppData\Local\sebwatch\sebwatch-update-1\SebWatch-0.3.0-x86_64.msi",
+            ),
+            program: PathBuf::from(r"\\?\UNC\filesrv\apps\SebWatch\sebwatch.exe"),
+        };
+        let spec = msi_handoff_spec(&staged, 99, None).unwrap();
+        assert_eq!(spec.program, PathBuf::from("powershell.exe"));
+        // None of the user paths are ever interpolated into the command arguments.
+        for arg in &spec.args {
+            let s = arg.to_string_lossy();
+            assert!(!s.contains("O'Brien"), "{s}");
+            assert!(!s.contains("filesrv"), "{s}");
+        }
+        let env: std::collections::HashMap<_, _> = spec.env.into_iter().collect();
+        assert_eq!(
+            env["SEBWATCH_UPDATE_MSI"],
+            r"C:\Users\O'Brien $1; (x)\AppData\Local\sebwatch\sebwatch-update-1\SebWatch-0.3.0-x86_64.msi"
+        );
+        assert_eq!(
+            env["SEBWATCH_UPDATE_STAGE"],
+            r"C:\Users\O'Brien $1; (x)\AppData\Local\sebwatch\sebwatch-update-1"
+        );
+        assert_eq!(
+            env["SEBWATCH_UPDATE_EXE"],
+            r"\\filesrv\apps\SebWatch\sebwatch.exe"
+        );
+
+        let quoted = StagedMsi {
+            package: PathBuf::from(r#"C:\bad"path\SebWatch.msi"#),
+            ..staged
+        };
+        assert!(msi_handoff_spec(&quoted, 99, None).is_err());
+    }
+
+    #[test]
+    fn clean_old_removes_scoped_backup_and_stale_staging_only() {
+        let dir = std::env::temp_dir().join(unique("sebwatch-clean-test"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("sebwatch.exe");
+        let old = old_path(&exe);
+        assert_eq!(old.file_name().unwrap(), "sebwatch.exe.sebwatch-old");
+        let user_old = dir.join("sebwatch.exe.old");
+        std::fs::write(&exe, b"new").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&user_old, b"user backup").unwrap();
+
+        let staging = dir.join("staging");
+        let stale = staging.join("sebwatch-update-123");
+        let unrelated = staging.join("keep-me");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(stale.join("SebWatch.msi"), b"msi").unwrap();
+
+        // Fresh staging folder is kept when max_age is 1 hour, while .sebwatch-old is removed
+        // and any unrelated user .old file stays untouched.
+        clean_old_at(&exe, Some(&staging), Duration::from_secs(3600));
+        assert!(!old.exists());
+        assert!(user_old.exists());
+        assert!(exe.exists());
+        assert!(stale.exists());
+        assert!(unrelated.exists());
+
+        // Once older than max_age, sebwatch-update-* is removed while unrelated folders stay.
+        clean_old_at(&exe, Some(&staging), Duration::ZERO);
+        assert!(!stale.exists());
+        assert!(unrelated.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Installing an rpm through pkexec and dnf, or swapping an AppImage: Linux's.
     #[cfg(target_os = "linux")]
     mod installs {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
-
-        /// A release in a folder, served to curl as file:// URLs: `releases/latest` and its assets.
-        struct Fake {
-            dir: PathBuf,
-        }
-
-        impl Fake {
-            fn new(test: &str, version: &str, assets: &[(&str, &[u8])], sums: &str) -> Fake {
-                let dir =
-                    std::env::temp_dir().join(format!("sebwatch-{test}-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&dir);
-                std::fs::create_dir_all(dir.join("releases/tags")).unwrap();
-                std::fs::create_dir_all(dir.join("assets")).unwrap();
-                let mut listed = Vec::new();
-                for (name, bytes) in assets.iter().chain([&(SUMS, sums.as_bytes())]) {
-                    let file = dir.join("assets").join(name);
-                    std::fs::write(&file, bytes).unwrap();
-                    listed.push(serde_json::json!({
-                        "name": name,
-                        "browser_download_url": format!("file://{}", file.display()),
-                        "size": bytes.len(),
-                    }));
-                }
-                let json = serde_json::json!({
-                    "tag_name": format!("v{version}"),
-                    "body": "## New\r\n\r\n- **Updates.** One click.\r\n",
-                    "assets": listed,
-                });
-                std::fs::write(dir.join("releases/latest"), json.to_string()).unwrap();
-                std::fs::write(
-                    dir.join(format!("releases/tags/v{version}")),
-                    json.to_string(),
-                )
-                .unwrap();
-                Fake { dir }
-            }
-
-            fn api(&self) -> String {
-                format!("file://{}", self.dir.display())
-            }
-        }
-
-        impl Drop for Fake {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.dir);
-            }
-        }
-
-        fn sum(bytes: &[u8]) -> String {
-            hex(&Sha256::digest(bytes))
-        }
 
         const NEW: &[u8] = b"#!/bin/sh\necho 0.3.0\n";
 
@@ -651,7 +1752,9 @@ mod tests {
             let file = running(&fake);
             let steps = std::cell::RefCell::new(Vec::new());
             let at = Install::AppImage(file.clone());
-            install(&release, &at, PKEXEC, &|step| steps.borrow_mut().push(step)).unwrap();
+            let after =
+                install(&release, &at, PKEXEC, &|step| steps.borrow_mut().push(step)).unwrap();
+            assert_eq!(after, After::Restart(file.clone()));
             assert_eq!(std::fs::read(&file).unwrap(), NEW);
             let output = Command::new("sh").arg(&file).output().unwrap();
             assert_eq!(output.stdout, b"0.3.0\n");
@@ -666,7 +1769,6 @@ mod tests {
                     .iter()
                     .all(|s| matches!(s, Step::Downloading(_)))
             );
-            assert_eq!(at.program(), Some(file));
         }
 
         #[test]
@@ -790,10 +1892,10 @@ mod tests {
             create_private(&dir).unwrap();
             let stub = dir.join("pkexec");
             std::fs::write(
-            &stub,
-            "#!/bin/sh\nhead -c 1000000 /dev/zero | tr '\\0' x >&2\necho >&2\necho done >&2\nexit 1\n",
-        )
-        .unwrap();
+                &stub,
+                "#!/bin/sh\nhead -c 1000000 /dev/zero | tr '\\0' x >&2\necho >&2\necho done >&2\nexit 1\n",
+            )
+            .unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
             let (sent, got) = std::sync::mpsc::channel();
             let program = stub.to_str().unwrap().to_string();

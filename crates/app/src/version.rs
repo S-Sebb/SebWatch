@@ -3,13 +3,12 @@
 //! The network work runs on its own threads; the window hears back on the UI thread.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use slint::{ComponentHandle, ModelRc, SharedString, StyledText, VecModel, Weak};
 
-use crate::update::{self, Failure, Install, Release, Step};
+use crate::update::{self, After, Failure, Install, Release, Step};
 use crate::{MainWindow, NoteLine, UpdateState, Updates, settings};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -89,8 +88,8 @@ struct State {
     running_notes: bool,
     work: Work,
     daily: Option<slint::Timer>,
-    /// The program to start once the window has closed, after an update.
-    restart: Option<PathBuf>,
+    /// What to run once the window has closed, after an update.
+    after: Option<After>,
 }
 
 thread_local! {
@@ -254,12 +253,17 @@ fn start_update(weak: Weak<MainWindow>) {
                 s.work.closing
             });
             match done {
-                // Closed meanwhile: the next start runs the new version.
-                _ if closing => {
+                // Closed meanwhile: discard any unlaunched MSI staging; an already-replaced binary
+                // runs on the next start.
+                Ok(after) if closing => {
+                    after.discard();
                     let _ = slint::quit_event_loop();
                 }
-                Ok(()) => {
-                    STATE.with_borrow_mut(|s| s.restart = install.program());
+                Err(_) if closing => {
+                    let _ = slint::quit_event_loop();
+                }
+                Ok(after) => {
+                    STATE.with_borrow_mut(|s| s.after = Some(after));
                     crate::save_size(&window);
                     let _ = window.hide();
                     let _ = slint::quit_event_loop();
@@ -323,7 +327,7 @@ pub fn setup(window: &MainWindow, kind: Install, api: &str, auto: bool) {
     updates.on_check(move || check(weak.clone(), true));
     let weak = window.as_weak();
     updates.on_update(move || start_update(weak.clone()));
-    updates.on_release_page(update::open_release_page);
+    updates.on_release_page(|| crate::platform::shell::open_url(update::RELEASE_PAGE));
     let weak = window.as_weak();
     updates.on_notes_opened(move || load_running_notes(weak.clone()));
     let weak = window.as_weak();
@@ -355,9 +359,9 @@ pub fn close() -> bool {
     STATE.with_borrow_mut(|s| s.work.close())
 }
 
-/// The program to start after the window closed, when it closed for an update.
-pub fn restart() -> Option<PathBuf> {
-    STATE.with_borrow_mut(|s| s.restart.take())
+/// What to do after the window closed, when it closed for an update.
+pub fn after() -> Option<After> {
+    STATE.with_borrow_mut(|s| s.after.take())
 }
 
 #[cfg(test)]
