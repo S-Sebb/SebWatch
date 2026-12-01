@@ -16,9 +16,10 @@ jobs:
           targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
       # Slint's winit backend and femtovg renderer: fonts and keyboard layouts. Noto Sans, Plasma's
-      # font, for the SebChat test's vertical checks.
+      # font, for the SebChat test's vertical checks. MinGW's windres and the gcc it preprocesses
+      # with, for the Windows lint's exe icon.
       - name: Install system libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev desktop-file-utils fonts-noto-core
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev desktop-file-utils fonts-noto-core binutils-mingw-w64-x86-64 gcc-mingw-w64-x86-64
       - name: Check
         run: scripts/check
       - name: Install round trip

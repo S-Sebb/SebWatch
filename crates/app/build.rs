@@ -8,4 +8,12 @@ fn main() {
     }
     let config = slint_build::CompilerConfiguration::new().with_debug_info(debug);
     slint_build::compile_with_config("ui/main.slint", config).unwrap();
+    // The exe's icon in Explorer, the taskbar and Alt+Tab, and its version in Properties.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo::rerun-if-changed=../../art/sebwatch.ico");
+        winresource::WindowsResource::new()
+            .set_icon("../../art/sebwatch.ico")
+            .compile()
+            .unwrap();
+    }
 }

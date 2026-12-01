@@ -1274,6 +1274,26 @@ export global NetHelper {
     callback enable();
 }
 
+// SebWatch's own global shortcut, on Windows (#120): the menu's Shortcut section. Linux binds
+// Win+Esc through KDE instead and shows no section.
+export global Shortcut {
+    in property <bool> shown;
+    // As Windows names them: "Win+Esc".
+    in property <string> keys;
+    in property <bool> on: true;
+    // The keys asked for are another app's; empty for none.
+    in property <string> error;
+    // Waiting for the new keys; `held` shows the modifiers pressed so far ("Ctrl+Alt+…").
+    in-out property <bool> recording;
+    in-out property <string> held;
+    // Recording starts or stops: Windows polls the keys held meanwhile, as keys another app holds
+    // never reach the window.
+    callback record(bool);
+    // A key pressed while recording, with Ctrl, Alt, Shift and Win.
+    callback pressed(string, bool, bool, bool, bool);
+    callback switched(bool);
+}
+
 enum VersionAction { update, notes, check, auto }
 
 // The settings menu: the theme, then the version. Enter, Space or Down opens it; in it, the
@@ -1357,6 +1377,54 @@ component MenuAction inherits Rectangle {
     }
 }
 
+// A switch row in the ☰ menu: Check automatically, Use the shortcut. The menu's keyboard handling
+// moves `focused`.
+component MenuSwitch inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> focused;
+    callback toggled();
+    height: 26px;
+    border-radius: Theme.picnic ? 0 : 3px;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: switch;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.toggled();
+    }
+    Label {
+        x: 10px;
+        text: root.text;
+    }
+    Rectangle {
+        x: parent.width - self.width - 8px;
+        width: 26px;
+        height: 14px;
+        border-radius: Theme.picnic ? 0 : 7px;
+        background: root.checked ? Theme.accent : Theme.track;
+        border-width: Theme.picnic ? 2px : 0;
+        border-color: Theme.outline;
+        Rectangle {
+            x: root.checked ? parent.width - self.width - 2px : 2px;
+            width: 10px;
+            height: 10px;
+            border-radius: Theme.picnic ? 0 : 5px;
+            background: root.checked || !Theme.dark ? #ffffff : Theme.muted;
+        }
+    }
+    if root.focused: FocusRing {
+        width: 100%;
+        height: 100%;
+    }
+    touch := TouchArea {
+        clicked => {
+            root.toggled();
+        }
+    }
+}
+
 component MenuButton {
     property <[{choice: ThemeChoice, name: string, note: string}]> choices: [
         { choice: ThemeChoice.system, name: "System", note: Theme.windows ? "(follows Windows)" : "(follows the desktop)" },
@@ -1396,8 +1464,11 @@ component MenuButton {
     // Its one button, empty for none. It is the menu's last item, so it never takes another
     // button's place when it comes or goes.
     property <string> net-label: NetHelper.bundled == "" ? "" : NetHelper.error != "" ? "Try again" : NetHelper.running == "" ? "Enable…" : NetHelper.outdated ? "Update to " + NetHelper.bundled : "";
+    // The Shortcut section's items, after the themes: Change shortcut… and its switch.
+    property <int> shortcut-count: Shortcut.shown ? 2 : 0;
+    property <int> first-action: self.choices.length + self.shortcut-count;
     // Where the switch and the Network button are among the menu's items.
-    property <int> auto-index: self.choices.length + self.actions.length;
+    property <int> auto-index: self.first-action + self.actions.length;
     property <int> count: self.auto-index + 1 + (self.net-label != "" ? 1 : 0);
     // The button gone (the helper answers now), the keyboard leaves it for good.
     changed net-label => {
@@ -1409,7 +1480,8 @@ component MenuButton {
         }
     }
     callback chosen(ThemeChoice);
-    // The item the keyboard is on: a theme, then a version item, then the Network button.
+    // The item the keyboard is on: a theme, a shortcut item, a version item, then the Network
+    // button.
     property <int> current;
     // The keyboard is on the Network button (kept when the Version section's items change).
     property <bool> on-net;
@@ -1417,15 +1489,15 @@ component MenuButton {
     // keyboard stays on Check for updates instead of landing on Update.
     property <VersionAction> focus-action;
     changed actions => {
-        if root.current >= root.choices.length {
-            root.current = root.on-net && root.net-label != "" ? root.auto-index + 1 : root.choices.length + root.index-of(root.focus-action);
+        if root.current >= root.first-action {
+            root.current = root.on-net && root.net-label != "" ? root.auto-index + 1 : root.first-action + root.index-of(root.focus-action);
         }
     }
 
     // Greyed items are skipped: Version's while checking or updating, Network's while enabling.
     pure function enabled-at(i: int) -> bool {
-        if i >= root.choices.length && i < root.auto-index {
-            return root.actions[i - root.choices.length].enabled;
+        if i >= root.first-action && i < root.auto-index {
+            return root.actions[i - root.first-action].enabled;
         }
         i != root.auto-index + 1 || !NetHelper.enabling
     }
@@ -1445,7 +1517,7 @@ component MenuButton {
     }
 
     function remember() {
-        let i = root.current - root.choices.length;
+        let i = root.current - root.first-action;
         root.on-net = root.current > root.auto-index;
         if i >= 0 && !root.on-net {
             root.focus-action = i >= root.actions.length ? VersionAction.auto : root.actions[i].action;
@@ -1457,7 +1529,7 @@ component MenuButton {
     height: 100%;
     accessible-role: button;
     accessible-label: "Menu";
-    accessible-description: (self.net-shown ? "Theme, version and network helper" : "Theme and version") + (self.has-update ? ", update to " + Updates.latest + " available" : "");
+    accessible-description: "Theme" + (Shortcut.shown ? ", shortcut" : "") + (self.net-shown ? ", version and network helper" : " and version") + (self.has-update ? ", update to " + Updates.latest + " available" : "");
     accessible-action-default => {
         root.open(false);
     }
@@ -1468,8 +1540,23 @@ component MenuButton {
         }
         root.keyboard = keyboard;
         root.offered = root.has-update;
+        root.stop-recording();
         root.current = Theme.choice == ThemeChoice.system ? 0 : Theme.choice == ThemeChoice.light ? 1 : Theme.choice == ThemeChoice.dark ? 2 : 3;
         menu.show();
+    }
+
+    // A key while recording the shortcut: Escape alone stops, Ctrl, Alt, Shift or Win show as
+    // held, any other key goes to the app, which takes it if it can be a shortcut.
+    function record(event: KeyEvent) -> EventResult {
+        let m = event.modifiers;
+        if event.text == Key.Escape && !m.control && !m.alt && !m.meta {
+            root.stop-recording();
+        } else if event.text == Key.Control || event.text == Key.ControlR || event.text == Key.Alt || event.text == Key.AltGr || event.text == Key.Shift || event.text == Key.ShiftR || event.text == Key.Meta || event.text == Key.MetaR {
+            Shortcut.held = (m.meta ? "Win+" : "") + (m.control ? "Ctrl+" : "") + (m.alt ? "Alt+" : "") + (m.shift ? "Shift+" : "") + "…";
+        } else {
+            Shortcut.pressed(event.text, m.control, m.alt, m.shift, m.meta);
+        }
+        accept
     }
 
     function close() {
@@ -1477,6 +1564,32 @@ component MenuButton {
         if root.keyboard {
             area.take-focus();
         }
+    }
+
+    function start-recording() {
+        Shortcut.held = "";
+        Shortcut.recording = true;
+        Shortcut.record(true);
+    }
+
+    function stop-recording() {
+        if Shortcut.recording {
+            Shortcut.recording = false;
+            Shortcut.record(false);
+        }
+    }
+
+    // The menu closed while recording (a click outside it): no keys are taken after.
+    property <bool> menu-open: menu.is-open;
+    changed menu-open => {
+        if !self.menu-open {
+            root.stop-recording();
+        }
+    }
+
+    function switch-shortcut() {
+        Shortcut.on = !Shortcut.on;
+        Shortcut.switched(Shortcut.on);
     }
 
     function choose(choice: ThemeChoice) {
@@ -1560,6 +1673,9 @@ component MenuButton {
             // Up and Down across both sections, skipping greyed items; Home, End, Enter, Space and
             // Escape.
             function key(event: KeyEvent) -> EventResult {
+                if Shortcut.recording {
+                    return root.record(event);
+                }
                 let count = root.count;
                 if event.text == Key.UpArrow || event.text == Key.DownArrow {
                     let step = event.text == Key.UpArrow ? -1 : 1;
@@ -1576,14 +1692,18 @@ component MenuButton {
                     root.keyboard = true;
                     if root.current < root.choices.length {
                         root.choose(root.choices[root.current].choice);
+                    } else if root.current == root.choices.length && Shortcut.shown {
+                        root.start-recording();
+                    } else if root.current < root.first-action {
+                        root.switch-shortcut();
                     } else if root.current == root.auto-index {
                         root.act(VersionAction.auto);
                     } else if root.current > root.auto-index {
                         if root.net-label != "" && !NetHelper.enabling {
                             NetHelper.enable();
                         }
-                    } else if root.actions[root.current - root.choices.length].enabled {
-                        root.act(root.actions[root.current - root.choices.length].action);
+                    } else if root.actions[root.current - root.first-action].enabled {
+                        root.act(root.actions[root.current - root.first-action].action);
                     }
                     return accept;
                 } else if event.text == Key.Escape {
@@ -1597,6 +1717,8 @@ component MenuButton {
                 // The screen reader's focus follows into the section it moved to.
                 if root.current < root.choices.length {
                     themes.focus();
+                } else if root.current < root.first-action {
+                    shortcut.focus();
                 } else if root.current <= root.auto-index {
                     version.focus();
                 } else {
@@ -1689,6 +1811,105 @@ component MenuButton {
                         background: Theme.line;
                     }
                 }
+                if Shortcut.shown: HorizontalLayout {
+                    padding-left: 10px;
+                    height: 24px;
+                    Muted {
+                        text: "Shortcut";
+                        font-size: Theme.small;
+                        font-weight: Theme.picnic ? 800 : 400;
+                    }
+                }
+                // The keys, and while recording the ones held so far, in a key cap.
+                if Shortcut.shown: VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 8px;
+                    padding-bottom: 4px;
+                    spacing: 2px;
+                    accessible-role: text;
+                    accessible-label: "Open SebWatch with";
+                    accessible-description: Shortcut.keys + (Shortcut.error != "" ? ". " + Shortcut.error : "");
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Label {
+                            text: "Open SebWatch with";
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 0;
+                            border-width: 1px;
+                            border-radius: Theme.picnic ? 0 : 3px;
+                            border-color: Shortcut.recording ? Theme.accent : Theme.button-line;
+                            background: Theme.button;
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                padding-top: 2px;
+                                padding-bottom: 2px;
+                                Label {
+                                    text: Shortcut.recording ? (Shortcut.held != "" ? Shortcut.held : "…") : Shortcut.keys;
+                                    color: Shortcut.recording ? Theme.accent : Theme.fg;
+                                }
+                            }
+                        }
+                    }
+                    if Shortcut.error != "": Label {
+                        text: Shortcut.error;
+                        wrap: word-wrap;
+                        color: Theme.negative;
+                    }
+                }
+                shortcut := FocusScope {
+                    accessible-role: groupbox;
+                    accessible-label: "Shortcut";
+                    accessible-delegate-focus: root.current - root.choices.length;
+                    accessible-item-count: root.shortcut-count;
+                    key-pressed(event) => {
+                        box.key(event)
+                    }
+                    // A layout, so the popup grows to fit the section.
+                    VerticalLayout {
+                        if Shortcut.shown: VerticalLayout {
+                            VerticalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 2px;
+                                padding-bottom: 4px;
+                                MenuAction {
+                                    text: Shortcut.recording ? "Press the new shortcut" : "Change shortcut…";
+                                    primary: Shortcut.recording || Shortcut.error != "";
+                                    focused: root.current == root.choices.length && root.keyboard;
+                                    accessible-item-index: 0;
+                                    clicked => {
+                                        root.keyboard = false;
+                                        root.start-recording();
+                                    }
+                                }
+                            }
+                            MenuSwitch {
+                                text: "Use the shortcut";
+                                checked: Shortcut.on;
+                                focused: root.current == root.choices.length + 1 && root.keyboard;
+                                accessible-item-index: 1;
+                                toggled => {
+                                    root.keyboard = false;
+                                    root.switch-shortcut();
+                                }
+                            }
+                        }
+                    }
+                }
+                if Shortcut.shown: Rectangle {
+                    height: 9px;
+                    Rectangle {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        height: 1px;
+                        background: Theme.line;
+                    }
+                }
                 HorizontalLayout {
                     padding-left: 10px;
                     height: 24px;
@@ -1747,7 +1968,7 @@ component MenuButton {
                 version := FocusScope {
                     accessible-role: groupbox;
                     accessible-label: "Version";
-                    accessible-delegate-focus: root.current - root.choices.length;
+                    accessible-delegate-focus: root.current - root.first-action;
                     accessible-item-count: root.actions.length + 1;
                     key-pressed(event) => {
                         box.key(event)
@@ -1763,7 +1984,7 @@ component MenuButton {
                                 text: a.label;
                                 enabled: a.enabled;
                                 primary: a.strong;
-                                focused: i + root.choices.length == root.current && root.keyboard;
+                                focused: i + root.first-action == root.current && root.keyboard;
                                 accessible-item-index: i;
                                 clicked => {
                                     root.keyboard = false;
@@ -1771,48 +1992,15 @@ component MenuButton {
                                 }
                             }
                         }
-                        Rectangle {
-                            height: 26px;
-                            border-radius: Theme.picnic ? 0 : 3px;
-                            background: auto.has-hover ? Theme.hover : transparent;
-                            accessible-role: switch;
-                            accessible-label: "Check automatically";
+                        MenuSwitch {
+                            text: "Check automatically";
+                            checked: Updates.auto-check;
+                            focused: root.current == root.auto-index && root.keyboard;
                             accessible-description: "At every start and once a day";
-                            accessible-checkable: true;
-                            accessible-checked: Updates.auto-check;
                             accessible-item-index: root.actions.length;
-                            accessible-action-default => {
+                            toggled => {
+                                root.keyboard = false;
                                 root.act(VersionAction.auto);
-                            }
-                            Label {
-                                x: 10px;
-                                text: "Check automatically";
-                            }
-                            Rectangle {
-                                x: parent.width - self.width - 8px;
-                                width: 26px;
-                                height: 14px;
-                                border-radius: Theme.picnic ? 0 : 7px;
-                                background: Updates.auto-check ? Theme.accent : Theme.track;
-                                border-width: Theme.picnic ? 2px : 0;
-                                border-color: Theme.outline;
-                                Rectangle {
-                                    x: Updates.auto-check ? parent.width - self.width - 2px : 2px;
-                                    width: 10px;
-                                    height: 10px;
-                                    border-radius: Theme.picnic ? 0 : 5px;
-                                    background: Updates.auto-check || !Theme.dark ? #ffffff : Theme.muted;
-                                }
-                            }
-                            if root.current == root.auto-index && root.keyboard: FocusRing {
-                                width: 100%;
-                                height: 100%;
-                            }
-                            auto := TouchArea {
-                                clicked => {
-                                    root.keyboard = false;
-                                    root.act(VersionAction.auto);
-                                }
                             }
                         }
                     }

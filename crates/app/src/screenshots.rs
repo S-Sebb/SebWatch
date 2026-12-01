@@ -19,7 +19,9 @@ use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel};
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 
-use crate::{Hover, MainWindow, NetHelper, Theme, ThemeChoice, UpdateState, Updates, WindowFrame};
+use crate::{
+    Hover, MainWindow, NetHelper, Shortcut, Theme, ThemeChoice, UpdateState, Updates, WindowFrame,
+};
 
 struct Offscreen {
     window: Rc<MinimalSoftwareWindow>,
@@ -767,6 +769,34 @@ fn screenshots() {
         }
         helper.set_bundled("".into());
         crate::present(&ui, crate::sample::snapshot());
+        // #120: the Shortcut section, as on Windows: the keys, recording new ones, keys taken.
+        let shortcut = ui.global::<Shortcut>();
+        shortcut.set_shown(true);
+        shortcut.set_keys("Win+Esc".into());
+        for (file, recording, held, error) in [
+            ("normal", false, "", ""),
+            ("recording", true, "Ctrl+Alt+…", ""),
+            (
+                "taken",
+                false,
+                "",
+                "Ctrl+Shift+Esc is taken by another app.",
+            ),
+        ] {
+            shot.pointer(menu.0, menu.1, true);
+            shortcut.set_recording(recording);
+            shortcut.set_held(held.into());
+            shortcut.set_error(error.into());
+            shot.save(
+                &shot.render(),
+                &dir.join(format!("shortcut-{file}-{name}.png")),
+            );
+            // Escape while recording would only stop it.
+            shortcut.set_recording(false);
+            shot.tap(Key::Escape);
+        }
+        shortcut.set_shown(false);
+        shortcut.set_error("".into());
         updates.set_running("0.2.1".into());
 
         updates.set_state(UpdateState::Available);
@@ -1408,6 +1438,58 @@ fn one_click_acts() {
         ui.get_strip(),
         "Could not kill qemu-system-x86_64: Nothing to end: it has exited.",
         "one click on the question's Kill acts"
+    );
+}
+
+/// #120: Change shortcut… records the next keys with Ctrl, Alt or Win; Escape alone stops
+/// recording, while Win+Esc is recorded.
+#[test]
+fn shortcut_records_keys() {
+    let (shot, ui) = sample_window();
+    let shortcut = ui.global::<Shortcut>();
+    shortcut.set_shown(true);
+    shortcut.set_keys("Win+Esc".into());
+    let pressed = Rc::new(std::cell::RefCell::new(Vec::new()));
+    shortcut.on_pressed({
+        let pressed = pressed.clone();
+        move |text, ctrl, alt, shift, win| {
+            pressed
+                .borrow_mut()
+                .push((text.to_string(), ctrl, alt, shift, win));
+        }
+    });
+    // Home to the first theme, then Down past the other three to Change shortcut….
+    let button = ElementHandle::find_by_accessible_label(&ui, "Menu")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+        .expect("the menu button");
+    let (at, size) = (button.absolute_position(), button.size());
+    shot.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, true);
+    shot.tap(Key::Home);
+    for _ in 0..4 {
+        shot.tap(Key::DownArrow);
+    }
+    shot.tap(Key::Return);
+    assert!(shortcut.get_recording());
+    shot.key(Key::Control, true);
+    shot.key(Key::Alt, true);
+    assert_eq!(shortcut.get_held(), "Ctrl+Alt+…");
+    shot.tap("k");
+    shot.key(Key::Alt, false);
+    shot.key(Key::Control, false);
+    assert_eq!(*pressed.borrow(), [("k".into(), true, true, false, false)]);
+
+    // The app stops recording once it takes keys; here, Escape alone stops it.
+    shot.tap(Key::Escape);
+    assert!(!shortcut.get_recording(), "Escape alone stops recording");
+    assert_eq!(pressed.borrow().len(), 1);
+    shot.tap(Key::Return);
+    shot.key(Key::Meta, true);
+    shot.tap(Key::Escape);
+    shot.key(Key::Meta, false);
+    assert_eq!(
+        pressed.borrow()[1..],
+        [("\u{1b}".into(), false, false, false, true)],
+        "Win+Esc is recorded"
     );
 }
 

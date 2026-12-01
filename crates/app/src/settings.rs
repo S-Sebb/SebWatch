@@ -1,7 +1,8 @@
-//! The chosen theme, table order, window size, update check, bars card page and Disk page drive,
-//! kept in `sebwatch/settings` in the user's settings folder (`$XDG_CONFIG_HOME`) as `theme=<name>`, `sort=<column>[ ascending]`,
-//! `size=<width>x<height>` (logical pixels), `update-check=off`, `page=<ram|gpu|disk>` and
-//! `drive=<mount point>` lines.
+//! The chosen theme, table order, window size, update check, bars card page, Disk page drive and,
+//! on Windows, global shortcut, kept in `sebwatch/settings` in the user's settings folder
+//! (`$XDG_CONFIG_HOME`, `%APPDATA%`) as `theme=<name>`, `sort=<column>[ ascending]`,
+//! `size=<width>x<height>` (logical pixels), `update-check=off`, `page=<ram|gpu|disk>`,
+//! `drive=<mount point>`, `shortcut=<keys>` (`Win+Esc`) and `use-shortcut=off` lines.
 
 use std::path::PathBuf;
 
@@ -9,7 +10,11 @@ use crate::ThemeChoice;
 use crate::model::{Column, Sort};
 
 fn path() -> Option<PathBuf> {
-    Some(crate::platform::files::config_dir()?.join("sebwatch/settings"))
+    Some(
+        crate::platform::files::config_dir()?
+            .join("sebwatch")
+            .join("settings"),
+    )
 }
 
 const THEMES: [(ThemeChoice, &str); 4] = [
@@ -148,6 +153,28 @@ pub fn save_sort(sort: Sort) {
 /// On unless turned off.
 fn parse_update_check(text: &str) -> bool {
     get(text, "update-check") != "off"
+}
+
+/// The global shortcut's keys as the menu names them; None when nothing is saved yet.
+#[cfg(windows)]
+pub fn shortcut() -> Option<String> {
+    Some(get(&read(), "shortcut").to_string()).filter(|keys| !keys.is_empty())
+}
+
+#[cfg(windows)]
+pub fn save_shortcut(keys: &str) {
+    save("shortcut", keys);
+}
+
+/// On unless turned off.
+#[cfg(windows)]
+pub fn shortcut_on() -> bool {
+    get(&read(), "use-shortcut") != "off"
+}
+
+#[cfg(windows)]
+pub fn save_shortcut_on(on: bool) {
+    save("use-shortcut", if on { "on" } else { "off" });
 }
 
 /// Whether SebWatch checks for updates on its own.

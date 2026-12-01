@@ -54,6 +54,10 @@ pub fn first_instance() -> bool {
     })
 }
 
+/// Nothing to set up: a second start raises the window through KWin, and KGlobalAccel starts
+/// SebWatch for Win+Esc (`bind_win_esc`), so the menu has no Shortcut section.
+pub fn serve(_window: &crate::MainWindow) {}
+
 /// Gives up being the running SebWatch, so the one an update starts doesn't find this one.
 pub fn release() {
     if let Some(connection) = OWNER.get() {

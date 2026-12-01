@@ -1,57 +1,36 @@
 #!/usr/bin/env bash
 # The software renderer fallback and the minimised pause (#136) on TCSBackEnd (Windows Server, no
-# OpenGL 2.0 driver), in a Remote Desktop session of a user made for this run (swtest-<time>):
-# FreeRDP inside headless gamescope on yanglab16, so nothing shows anywhere. The machine is shared:
-# the run touches only its own user, session, task and folder, removes them by name and SID, and
-# checks they are gone. The game backend in the Administrator session is never touched.
+# OpenGL 2.0 driver), in a throwaway user's Remote Desktop session (scripts/windows-session.sh).
 # Checks: the exe is a GUI-subsystem program (no console window); the window opens (femtovg fails,
 # Slint falls back); startup with the failed GL attempt against SLINT_BACKEND=winit-software (no
 # attempt), 4 starts each; no readings while minimised, readings again once restored; no
 # "refreshing even while hidden". A capture of the session in SebChat's theme over the wallpaper,
 # as Remote Desktop sends it, shows the transparent margin and the shadow (judged by eye).
-# The test build prints "sebwatch-test: read" per reading, from the NVIDIA reader's stub, which every
-# reading calls while it finds no GPU (patched into a copy, never committed).
-# Builds sebwatch.exe in a MinGW container (podman), then runs the rest under tcs-run (device lock,
-# VPN). Usage: scripts/test-windows-renderer   SCALE=125 sets the session's scaling.
+# The test build prints "sebwatch-test: read" per reading, from the start of the memory reading,
+# which every reading of the apps calls (patched into a copy, never committed).
+# Usage: scripts/test-windows-renderer   SCALE=125 sets the session's scaling.
 # One line per check; logs in target/logs/windows-renderer/. Exit 0 only if all pass.
 set -uo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 logs=$repo/target/logs/windows-renderer
-exe=$logs/sebwatch.exe
+. "$repo/scripts/windows-session.sh"
 
-if [ -z "${IN_TCS_RUN:-}" ]; then
-    mkdir -p "$logs"
-    command -v podman >/dev/null || { echo "MISSING: podman (to build sebwatch.exe)"; exit 1; }
-    command -v tcs-run >/dev/null || { echo "MISSING: tcs-run (yanglab16, for TCSBackEnd)"; exit 1; }
-    cache=$HOME/t3-apps/SebWatch/cache
-    [ -x "$cache/toolchain/rust/bin/cargo" ] || { echo "MISSING: $cache/toolchain"; exit 1; }
-    src=$cache/test-windows-renderer-src
-    rm -rf "$src" && mkdir -p "$src"
-    git -C "$repo" ls-files -z | (cd "$repo" && xargs -0 tar -c) | tar -x -C "$src"
-    python3 - "$src/crates/core/src/windows/host.rs" >"$logs/patch.log" 2>&1 <<'EOF' || { echo "FAIL patch (see $logs/patch.log)"; exit 1; }
+patch_reads() {
+    python3 - "$1/crates/core/src/windows/host.rs" <<'EOF'
 import sys
 p = sys.argv[1]
 s = open(p).read()
-old = """    fn nvidia(&mut self, _window: Duration) -> Option<Nvidia> {
-        None"""
-assert old in s, "nvidia() stub changed: update the test patch"
-s = s.replace(old, """    fn nvidia(&mut self, _window: Duration) -> Option<Nvidia> {
-        eprintln!("sebwatch-test: read");
-        None""")
+old = """    fn memory(&mut self) -> io::Result<MemorySnapshot> {
+"""
+assert old in s, "memory() changed: update the test patch"
+s = s.replace(old, old + """        eprintln!("sebwatch-test: read");
+""")
 open(p, "w").write(s)
 EOF
-    if ! podman image exists localhost/sebwatch-mingw; then
-        printf 'FROM docker.io/library/ubuntu:24.04\nRUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 ca-certificates && rm -rf /var/lib/apt/lists/*\n' |
-            timeout 900 podman build -t localhost/sebwatch-mingw - >"$logs/image.log" 2>&1 || { echo "FAIL build image (see $logs/image.log)"; exit 1; }
-    fi
-    if ! timeout 1200 podman run --rm --userns=keep-id -v "$cache:$cache" -w "$src" -e CARGO_HOME="$cache/cargo" \
-        -e CARGO_TARGET_DIR="$cache/target-windows-renderer" -e PATH="$cache/toolchain/rust/bin:/usr/bin:/bin" \
-        localhost/sebwatch-mingw cargo build --release --target x86_64-pc-windows-gnu -p sebwatch >"$logs/build.log" 2>&1; then
-        echo "FAIL build (see $logs/build.log)"; exit 1
-    fi
-    cp "$cache/target-windows-renderer/x86_64-pc-windows-gnu/release/sebwatch.exe" "$exe"
-    rm -rf "$src"
-    echo "PASS build"
+}
+
+if [ -z "${IN_TCS_RUN:-}" ]; then
+    build_exe "$logs" patch_reads
     # A window app: Windows opens no console for it (PE optional header Subsystem 2, not 3).
     subsystem=$(python3 -c 'import struct, sys
 d = open(sys.argv[1], "rb").read(4096)
@@ -59,149 +38,14 @@ pe = struct.unpack_from("<I", d, 0x3C)[0]
 print(struct.unpack_from("<H", d, pe + 24 + 68)[0])' "$exe")
     if [ "$subsystem" = 2 ]; then echo "PASS no console window (GUI subsystem)"; console=0
     else echo "FAIL no console window: PE subsystem $subsystem"; console=1; fi
-    cd "$repo" && exec tcs-run env IN_TCS_RUN=1 CONSOLE="$console" SCALE="${SCALE:-100}" bash "$0"
+    # Not exec: the exe goes once tcs-run returns, even when it never got the device.
+    trap 'rm -f "$exe"' EXIT
+    cd "$repo" && tcs-run env IN_TCS_RUN=1 exe="$exe" CONSOLE="$console" SCALE="${SCALE:-100}" bash "$0"
+    exit
 fi
 
-# Under tcs-run: the lock is held, the VPN up.
-for tool in gamescope xfreerdp iconv; do
-    command -v $tool >/dev/null || { echo "MISSING: $tool (tcs-run's image)"; exit 1; }
-done
-timeout 60 ssh -o BatchMode=yes TCSBackEnd 'echo ok' >/dev/null 2>&1 || { echo "MISSING: ssh TCSBackEnd fails"; exit 1; }
-
-tps() { # Windows PowerShell on TCSBackEnd, script on stdin, UTF-8 out
-    local enc
-    enc=$( (echo '[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference="SilentlyContinue"'; cat) | iconv -t UTF-16LE | base64 -w0)
-    timeout "${T:-120}" ssh TCSBackEnd "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $enc" | tr -d '\r'
-}
-backend() { echo '(Get-Process TaikoLocalServer -ErrorAction SilentlyContinue | ForEach-Object { "pid $($_.Id)" }) -join ","' | tps; }
-
-before=$(backend)
-# This run's own user, folder and task: the machine is shared, so cleanup touches only these.
-name=swtest-$(date +%m%d%H%M%S)
-dir="C:\\$name"
-pw="Sw-$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')9!"
-sid= created= session_id=
-cleanup() {
-    [ -n "${rdp:-}" ] && { pkill -P "$rdp" 2>/dev/null; kill "$rdp" 2>/dev/null; }
-    [ -n "${tunnel:-}" ] && kill "$tunnel" 2>/dev/null
-    [ -n "$created" ] || return 0
-    # Logging the session off ends every process the run started in it.
-    T=300 tps >"$logs/cleanup.log" 2>&1 <<EOF
-\$name = '$name'; \$dir = '$dir'; \$sid = '$sid'; \$session = '$session_id'
-Get-ScheduledTask -TaskName \$name -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:\$false
-# The session recorded at logon (or, if the run stopped before that, this run's user's), logged
-# off only while it is still this user's.
-\$line = (query user \$name 2>\$null) | Select-Object -Skip 1 -First 1
-if (-not \$session -and \$line) { \$session = ((\$line.Trim() -split '\s+') | Where-Object { \$_ -match '^\d+\$' })[0] }
-if (\$session -and (\$line -match "\s\$session\s")) { "logoff session \$session"; logoff \$session }
-for (\$i = 0; \$i -lt 60 -and (Get-CimInstance Win32_UserProfile | Where-Object { \$_.SID -eq \$sid -and \$_.Loaded }); \$i++) { Start-Sleep 2 }
-Get-CimInstance Win32_UserProfile | Where-Object SID -EQ \$sid | Remove-CimInstance
-Get-LocalUser -SID \$sid -ErrorAction SilentlyContinue | Remove-LocalUser
-Remove-Item -Recurse -Force \$dir -ErrorAction SilentlyContinue
-\$left = @()
-if (Get-ScheduledTask -TaskName \$name -ErrorAction SilentlyContinue) { \$left += 'task' }
-if (Get-LocalUser -SID \$sid -ErrorAction SilentlyContinue) { \$left += 'user' }
-if ((Get-CimInstance Win32_UserProfile | Where-Object SID -EQ \$sid)) { \$left += 'profile' }
-if (Test-Path \$dir) { \$left += 'folder' }
-"left: \$(if (\$left) { \$left -join ',' } else { 'nothing' })"
-EOF
-}
-trap cleanup EXIT
-
-# The SID comes back the moment the user exists, so a setup that fails later still cleans up.
-# (awk reads to the end: closing the pipe early would cut the setup off.)
-sid=$(tps 2>"$logs/setup.log" <<EOF | tee -a "$logs/setup.log" | awk '/^S-1-5-/ && !s { s = $0 } END { print s }'
-if ((Get-LocalUser '$name' -ErrorAction SilentlyContinue) -or (Get-ScheduledTask -TaskName '$name' -ErrorAction SilentlyContinue) -or (Test-Path '$dir')) { throw 'exists' }
-(New-LocalUser '$name' -Password (ConvertTo-SecureString '$pw' -AsPlainText -Force) -PasswordNeverExpires).SID.Value
-Add-LocalGroupMember -SID S-1-5-32-555 -Member '$name'
-New-Item -ItemType Directory '$dir\out' -Force | Out-Null
-icacls '$dir' /grant '${name}:(OI)(CI)M' | Out-Null
-EOF
-)
-[ -n "$sid" ] || { echo "FAIL setup: no user made (see $logs/setup.log)"; exit 1; }
-created=1
-scp -q "$exe" "$repo/scripts/test-windows-renderer.ps1" "TCSBackEnd:C:/$name/" 2>>"$logs/setup.log" || { echo "FAIL setup (see $logs/setup.log)"; exit 1; }
-
-# The test user's session, at the scale asked for.
-ssh -N -o ExitOnForwardFailure=yes -L 13389:127.0.0.1:3389 TCSBackEnd 2>"$logs/tunnel.log" & tunnel=$!
-for _ in $(seq 1 40); do ss -ltn | grep -q '127.0.0.1:13389 ' && break; sleep 0.5; done
-# The session as Remote Desktop sends it, after DWM composited it, captured when shot.req appears.
-# The root window of gamescope's Xwayland reads back nothing, so this reads FreeRDP's own window.
-capture='
-import sys
-from Xlib import X, display
-d = display.Display()
-def biggest(w):
-    best = (0, None)
-    for c in w.query_tree().children:
-        g = c.get_geometry()
-        if c.get_attributes().map_state == X.IsViewable and g.width * g.height > best[0]:
-            best = (g.width * g.height, c)
-    return best[1]
-w = biggest(d.screen().root)
-g = w.get_geometry()
-img = w.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xFFFFFFFF).data
-rgb = bytearray(g.width * g.height * 3)
-rgb[0::3], rgb[1::3], rgb[2::3] = img[2::4], img[1::4], img[0::4]
-open(sys.argv[1], "wb").write(b"P6 %d %d 255\n" % (g.width, g.height) + bytes(rgb))
-print(w.get_wm_name(), g.width, g.height)
-'
-rm -f "$logs/shot.req" "$logs/shot.png"
-gamescope --backend headless -W 1280 -H 800 -- bash -c '
-    (while [ ! -e "$0/shot.req" ]; do sleep 1; done; python3 -c "$1" "$0/shot.ppm" >"$0/shot.log" 2>&1 &&
-        magick "$0/shot.ppm" "$0/shot.png" 2>>"$0/shot.log"; rm -f "$0/shot.ppm") &
-    shift 2; exec xfreerdp "$@"' "$logs" "$capture" _ /v:127.0.0.1:13389 /u:"$name" /p:"$pw" /cert:ignore /gdi:sw \
-    /size:1280x800 /scale-desktop:"${SCALE:-100}" /audio-mode:none -clipboard >"$logs/freerdp.log" 2>&1 & rdp=$!
-session=
-for _ in $(seq 1 60); do
-    session=$(echo "query user '$name' 2>\$null" | tps)
-    grep -qE 'Active|运行中' <<<"$session" && break
-    sleep 5
-done
-grep -qE 'Active|运行中' <<<"$session" || { echo "FAIL session: no logon in 5 min (see $logs/freerdp.log)"; exit 1; }
-# The session's ID: the first number on its line (the session name column can be empty).
-session_id=$(awk 'NR > 1 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+$/) { print $i; exit } }' <<<"$session")
-echo "$session" >"$logs/session.txt"
-echo "PASS session (scale ${SCALE:-100} %)"
-
-# The checks run in the test user's session, as that user.
-T=60 tps >>"$logs/setup.log" 2>&1 <<EOF
-\$a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File $dir\test-windows-renderer.ps1 $dir'
-\$p = New-ScheduledTaskPrincipal -UserId '$name' -LogonType Interactive
-Register-ScheduledTask '$name' -Action \$a -Principal \$p | Out-Null
-Start-ScheduledTask '$name'
-EOF
-shot=
-done=
-for _ in $(seq 1 120); do
-    ready=$(echo "\"\$(Test-Path $dir\\out\\shot-ready.txt) \$(Test-Path $dir\\out\\done.txt)\"" | tps)
-    if [ -z "$shot" ] && [[ $ready == True* ]]; then sleep 3; touch "$logs/shot.req"; shot=1; fi
-    [[ $ready == *" True" ]] && { done=1; break; }
-    sleep 5
-done
-sleep 3
-if [ -s "$logs/shot.png" ] && [ "$(magick "$logs/shot.png" -format '%[fx:maxima.r+maxima.g+maxima.b]' info: 2>/dev/null)" != 0 ]; then
-    echo "INFO capture: $logs/shot.png (judge the shadow and margin by eye)"
-else
-    echo "SKIP capture: empty or none (see $logs/shot.log)"
-fi
-echo "Get-Content $dir\\out\\results.txt; Get-ChildItem $dir\\out\\*.err | ForEach-Object { \"== \$(\$_.Name)\"; Get-Content \$_ -Tail 20 }" |
-    tps >"$logs/results.txt"
-grep -E '^(PASS|FAIL|SKIP|INFO) ' "$logs/results.txt"
-status=${CONSOLE:-1}
-[ -n "$done" ] || { echo "FAIL run: not done in 10 min (see $logs/results.txt)"; status=1; }
-grep -qE '^FAIL ' "$logs/results.txt" && status=1
-# A run cut short passes nothing: every check must have said PASS.
-for check in 'window opens' 'minimised pause' 'restored' 'no "refreshing'; do
-    grep -q "^PASS $check" "$logs/results.txt" || { echo "FAIL missing: $check"; status=1; }
-done
-
-trap - EXIT
-cleanup
-after=$(backend)
-if [ "$before" = "$after" ] && grep -q 'left: nothing' "$logs/cleanup.log"; then
-    echo "PASS as found (backend $after)"
-else
-    echo "FAIL as found: backend '$before' -> '$after' (see $logs/cleanup.log)"; status=1
-fi
+run_in_session "$logs" "$repo/scripts/test-windows-renderer.ps1" \
+    'window opens' 'minimised pause' 'restored' 'no "refreshing'
+status=$?
+[ "${CONSOLE:-1}" = 0 ] || status=1
 exit $status

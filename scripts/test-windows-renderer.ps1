@@ -49,6 +49,16 @@ function Launch($name, $backend) {
     @{ p = $p; h = $h; err = $err; ms = $clock.ElapsedMilliseconds }
 }
 
+# Ends a start, and waits for it to be gone: a later start would otherwise find it running.
+function Quit($a, $name) {
+    if ($a.p.HasExited) { return }
+    Stop-Process -Id $a.p.Id -Force
+    if (-not $a.p.WaitForExit(10000)) {
+        taskkill /PID $a.p.Id /T /F | Out-Null
+        throw "$name still running 10 s after it was stopped"
+    }
+}
+
 try {
     # Startup: with the failed OpenGL attempt (default) and straight to software, each going first
     # in turn. The first start after the copy is slow either way (a cold start, likely a scan).
@@ -62,9 +72,11 @@ try {
                 Line "FAIL window ($mode, start $i): none in 30 s, exited $($a.p.HasExited)"
             } else {
                 $times[$mode] += $a.ms
+                Line "INFO window ($mode, start $i): $($a.ms) ms"
             }
             Start-Sleep 2
-            if (-not $a.p.HasExited) { Stop-Process -Id $a.p.Id -Force }
+            # Gone before the next start, which would otherwise find this one.
+            Quit $a "start-$mode-$i"
             Start-Sleep 1
         }
     }
@@ -91,7 +103,7 @@ try {
     if ($after -ge 2) { $r = 'PASS' } else { $r = 'FAIL' }
     Line "$r restored: $after readings in 5 s"
 
-    Stop-Process -Id $a.p.Id -Force
+    Quit $a 'minimise'
 
     # In SebChat's theme, whose 9 px hard shadow sits on a transparent margin, left up for the
     # screen capture over Remote Desktop (DWM's composite, as the user sees it).
