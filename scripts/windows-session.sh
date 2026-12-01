@@ -121,7 +121,9 @@ print(w.get_wm_name(), g.width, g.height)
     local session=
     # FreeRDP's default 9 s gives up while a new user's first logon is still being set up; a
     # FreeRDP that gave up anyway ends the wait at once.
-    for _ in $(seq 1 60); do
+    # Bounded by time: each tps call can take 15 s over the VPN.
+    local until=$((SECONDS + 300))
+    while [ $SECONDS -lt $until ]; do
         kill -0 "$rdp" 2>/dev/null || { echo "FAIL session: FreeRDP exited (see $logs/freerdp.log)"; return 1; }
         session=$(echo "query user '$name' 2>\$null" | tps)
         grep -qE 'Active|运行中' <<<"$session" && break
@@ -141,7 +143,8 @@ Register-ScheduledTask '$name' -Action \$a -Principal \$p | Out-Null
 Start-ScheduledTask '$name'
 EOF
     local shot= done= ready
-    for _ in $(seq 1 120); do
+    until=$((SECONDS + 600))
+    while [ $SECONDS -lt $until ]; do
         ready=$(echo "\"\$(Test-Path $dir\\out\\shot-ready.txt) \$(Test-Path $dir\\out\\done.txt)\"" | tps)
         if [ -z "$shot" ] && [[ $ready == True* ]]; then sleep 3; touch "$logs/shot.req"; shot=1; fi
         [[ $ready == *" True" ]] && { done=1; break; }
