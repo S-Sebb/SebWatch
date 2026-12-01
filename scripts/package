@@ -78,7 +78,8 @@ msi)
     wix_version=5.0.2
     tools=$PWD/target/tools/wix-$wix_version
     wix=$tools/wix.exe
-    if [ ! -x "$wix" ]; then
+    if [ ! -x "$wix" ] || ! MSYS_NO_PATHCONV=1 "$wix" --version >/dev/null 2>&1; then
+        rm -rf "$tools"
         mkdir -p "$tools"
         MSYS_NO_PATHCONV=1 dotnet tool install --tool-path "$(winpath "$tools")" wix --version "$wix_version" >&2
     fi
