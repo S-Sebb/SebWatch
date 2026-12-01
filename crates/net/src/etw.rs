@@ -376,9 +376,16 @@ impl PidCounter {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+struct PidOwner {
+    pid: u32,
+    pid_gen: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum FileKeyOwner {
-    Single(u32),
-    /// Multiple distinct non-System PIDs used this `FileKey`; leave System I/O unattributed.
+    Single(PidOwner),
+    /// Multiple distinct non-System process lifetimes used this `FileKey`; leave System I/O
+    /// unattributed.
     Ambiguous,
 }
 
@@ -400,8 +407,8 @@ pub struct Store {
     threads: HashMap<u32, u32>,
     /// Bounded negative cache of dead TIDs so `OpenThread` isn't repeated on every event.
     unknown_tids: HashSet<u32>,
-    /// Per-open `FileObject -> (opener_pid, seq)` from `FileIo_Create` (removed on Close).
-    file_objects: HashMap<u64, (u32, u64)>,
+    /// Per-open `FileObject -> (owner, seq)` from `FileIo_Create` (removed on Close).
+    file_objects: HashMap<u64, (PidOwner, u64)>,
     /// Per-file `FileKey -> (owner, seq)` correlated from Read/Write/Cleanup/Close (retained past
     /// handle close for Cache Manager lazy-writer flushes; cleared on `FileDelete` or LRU cap).
     file_keys: HashMap<u64, (FileKeyOwner, u64)>,
@@ -493,14 +500,15 @@ impl Store {
             Event::FileCreate { file_object, ttid } => {
                 let owner = self.non_system_owner(header_pid, ttid);
                 match owner {
-                    Some(pid) => {
+                    Some(owner) => {
                         if self.file_objects.len() >= self.max_file_objects
                             && !self.file_objects.contains_key(&file_object)
                         {
                             evict_by_seq(&mut self.file_objects, self.max_file_objects);
                         }
                         self.file_seq = self.file_seq.wrapping_add(1);
-                        self.file_objects.insert(file_object, (pid, self.file_seq));
+                        self.file_objects
+                            .insert(file_object, (owner, self.file_seq));
                     }
                     None => {
                         // A System open reusing a `FILE_OBJECT` address must drop any old app owner.
@@ -515,13 +523,14 @@ impl Store {
                 close_object,
             } => {
                 let from_object = (file_object != 0)
-                    .then(|| self.file_objects.get(&file_object).map(|&(pid, _)| pid))
-                    .flatten();
+                    .then(|| self.file_objects.get(&file_object).map(|&(owner, _)| owner))
+                    .flatten()
+                    .filter(|&owner| self.owner_matches_current(owner));
                 let owner = from_object.or_else(|| self.non_system_owner(header_pid, ttid));
                 if file_key != 0
-                    && let Some(pid) = owner
+                    && let Some(owner) = owner
                 {
-                    self.bind_file_key(file_key, pid);
+                    self.bind_file_key(file_key, owner);
                 }
                 if close_object && file_object != 0 {
                     self.file_objects.remove(&file_object);
@@ -581,21 +590,34 @@ impl Store {
         }
     }
 
-    fn non_system_owner(&self, header_pid: u32, ttid: Option<u32>) -> Option<u32> {
-        if valid_pid(header_pid) && header_pid != SYSTEM_PID {
-            return Some(header_pid);
-        }
-        ttid.and_then(|t| self.threads.get(&t).copied())
-            .filter(|&p| valid_pid(p) && p != SYSTEM_PID)
+    fn current_pid_gen(&self, pid: u32) -> u64 {
+        self.pid_gen.get(&pid).copied().unwrap_or(0)
     }
 
-    fn bind_file_key(&mut self, file_key: u64, pid: u32) {
+    fn owner_matches_current(&self, owner: PidOwner) -> bool {
+        self.current_pid_gen(owner.pid) == owner.pid_gen
+    }
+
+    fn non_system_owner(&self, header_pid: u32, ttid: Option<u32>) -> Option<PidOwner> {
+        let pid = if valid_pid(header_pid) && header_pid != SYSTEM_PID {
+            Some(header_pid)
+        } else {
+            ttid.and_then(|t| self.threads.get(&t).copied())
+                .filter(|&p| valid_pid(p) && p != SYSTEM_PID)
+        }?;
+        Some(PidOwner {
+            pid,
+            pid_gen: self.current_pid_gen(pid),
+        })
+    }
+
+    fn bind_file_key(&mut self, file_key: u64, owner: PidOwner) {
         self.file_seq = self.file_seq.wrapping_add(1);
         let seq = self.file_seq;
-        if let Some((owner, last_seq)) = self.file_keys.get_mut(&file_key) {
+        if let Some((existing, last_seq)) = self.file_keys.get_mut(&file_key) {
             *last_seq = seq;
-            if *owner != FileKeyOwner::Single(pid) {
-                *owner = FileKeyOwner::Ambiguous;
+            if *existing != FileKeyOwner::Single(owner) {
+                *existing = FileKeyOwner::Ambiguous;
             }
             return;
         }
@@ -603,7 +625,7 @@ impl Store {
             evict_by_seq(&mut self.file_keys, self.max_file_keys);
         }
         self.file_keys
-            .insert(file_key, (FileKeyOwner::Single(pid), seq));
+            .insert(file_key, (FileKeyOwner::Single(owner), seq));
     }
 
     fn resolve_disk_pid(
@@ -645,12 +667,14 @@ impl Store {
         // Buffered writes flushed asynchronously by Cache Manager lazy-writer threads run under
         // System (PID 4); when `IssuingThreadId` resolves to System or is unresolved, look up
         // `DiskIo`'s `file_key` (offset 24) and attribute it only when a single non-System owner
-        // is known for that file.
+        // is known for that file AND its `pid_gen` still matches (preventing a reused PID from
+        // inheriting an exited process's delayed flush).
         if (resolved.is_none() || resolved == Some(SYSTEM_PID))
             && file_key != 0
-            && let Some(&(FileKeyOwner::Single(owner_pid), _)) = self.file_keys.get(&file_key)
+            && let Some(&(FileKeyOwner::Single(owner), _)) = self.file_keys.get(&file_key)
+            && self.owner_matches_current(owner)
         {
-            resolved = Some(owner_pid);
+            resolved = Some(owner.pid);
         }
 
         resolved.filter(|&p| valid_pid(p))
@@ -666,9 +690,20 @@ impl Store {
             }
             !expired
         });
-        for pid in stale {
-            self.net.remove(&pid);
-            self.disk.remove(&pid);
+        if !stale.is_empty() {
+            let mut stale_owners = HashSet::with_capacity(stale.len());
+            for pid in stale {
+                let pid_gen = self.current_pid_gen(pid);
+                stale_owners.insert((pid, pid_gen));
+                self.net.remove(&pid);
+                self.disk.remove(&pid);
+                self.pid_gen.remove(&pid);
+            }
+            self.file_objects
+                .retain(|_, (owner, _)| !stale_owners.contains(&(owner.pid, owner.pid_gen)));
+            self.file_keys.retain(|_, (owner, _)| {
+                !matches!(owner, FileKeyOwner::Single(o) if stale_owners.contains(&(o.pid, o.pid_gen)))
+            });
         }
         if self.net.len() > self.max_pids {
             evict_pids(&mut self.net, &self.exited, self.max_pids);
@@ -676,23 +711,37 @@ impl Store {
         if self.disk.len() > self.max_pids {
             evict_pids(&mut self.disk, &self.exited, self.max_pids);
         }
-        // Keep `pid_gen` bounded; `next_pid_gen` is globally monotonic so a future `ProcessStart`
-        // for any pruned PID still receives a strictly larger generation.
-        if self.pid_gen.len() > self.max_pids.saturating_mul(2) {
-            self.pid_gen
-                .retain(|pid, _| self.net.contains_key(pid) || self.disk.contains_key(pid));
+        // Keep `pid_gen` bounded under the hard cap while preserving non-exited PIDs and any PID
+        // with retained counters; `next_pid_gen` is globally monotonic so a future `ProcessStart`
+        // still receives a strictly larger generation.
+        let pid_gen_cap = self.max_pids.saturating_mul(2);
+        if self.pid_gen.len() > pid_gen_cap {
+            self.pid_gen.retain(|pid, _| {
+                !self.exited.contains_key(pid)
+                    || self.net.contains_key(pid)
+                    || self.disk.contains_key(pid)
+            });
+            if self.pid_gen.len() > pid_gen_cap {
+                let mut evictable: Vec<(u64, u32)> = self
+                    .pid_gen
+                    .iter()
+                    .filter(|&(&pid, _)| {
+                        !self.net.contains_key(&pid) && !self.disk.contains_key(&pid)
+                    })
+                    .map(|(&pid, &g)| (g, pid))
+                    .collect();
+                evictable.sort_unstable();
+                let drop_count = self.pid_gen.len().saturating_sub(pid_gen_cap);
+                for &(_, pid) in evictable.iter().take(drop_count) {
+                    self.pid_gen.remove(&pid);
+                }
+            }
         }
     }
 
     /// Builds a protocol-1 [`Counters`] snapshot ready to write to a named pipe client.
     pub fn snapshot(&mut self, version: &str, now: Instant) -> Counters {
         self.prune(now);
-        let pid_gen: HashMap<u32, u64> = self
-            .pid_gen
-            .iter()
-            .filter(|&(&pid, _)| self.net.contains_key(&pid) || self.disk.contains_key(&pid))
-            .map(|(&pid, &generation)| (pid, generation))
-            .collect();
         Counters {
             version: version.into(),
             generation: Some(self.generation),
@@ -703,7 +752,7 @@ impl Store {
                 .map(|(&pid, c)| ((0, pid), c.bytes()))
                 .collect(),
             disk: Some(self.disk.iter().map(|(&pid, c)| (pid, c.bytes())).collect()),
-            pid_gen,
+            pid_gen: self.pid_gen.clone(),
             cached: false,
         }
     }
@@ -1351,5 +1400,114 @@ mod tests {
         assert!(snap.processes.len() <= 4);
         assert!(!snap.processes.contains_key(&(0, 1)));
         assert!(snap.processes.contains_key(&(0, 6)));
+    }
+
+    #[test]
+    fn snapshot_emits_pid_gen_for_zero_io_pids_and_prunes_after_exit() {
+        let t0 = Instant::now();
+        let mut store = Store::new(1);
+        let no_os = |_| None;
+
+        // PID 500 starts with no disk or network activity yet: snapshot must still emit its
+        // pid_gen so clients record the true generation before its first I/O arrives.
+        store.apply(Event::ProcessStart { pid: 500 }, 500, 0, t0, no_os);
+        let s1 = store.snapshot("0.3.0", t0);
+        assert!(s1.pid_gen.get(&500).copied().unwrap_or(0) > 0);
+        assert!(!s1.processes.contains_key(&(0, 500)));
+        assert!(!s1.disk.as_ref().unwrap().contains_key(&500));
+
+        // After exit and retention expiry, pid_gen is pruned too.
+        store.apply(Event::ProcessEnd { pid: 500 }, 500, 0, t0, no_os);
+        assert!(
+            store
+                .snapshot("0.3.0", t0 + Duration::from_secs(2))
+                .pid_gen
+                .contains_key(&500)
+        );
+        assert!(
+            !store
+                .snapshot("0.3.0", t0 + EXITED_RETENTION)
+                .pid_gen
+                .contains_key(&500)
+        );
+    }
+
+    #[test]
+    fn delayed_system_flush_after_pid_reuse_does_not_credit_new_process() {
+        let t0 = Instant::now();
+        let mut store = Store::new(1);
+        let no_os = |_| None;
+        let obj_a = 0xffff_b000_0000_1111u64;
+        let key_a = 0xffff_c000_0000_2222u64;
+
+        // System thread 44 -> PID 4.
+        store.apply(Event::ThreadStart { pid: 4, tid: 44 }, 4, 44, t0, no_os);
+
+        // App A starts on PID 700, creates and writes a file, closes it, and exits.
+        store.apply(Event::ProcessStart { pid: 700 }, 700, 0, t0, no_os);
+        store.apply(
+            Event::FileCreate {
+                file_object: obj_a,
+                ttid: None,
+            },
+            700,
+            0,
+            t0,
+            no_os,
+        );
+        store.apply(
+            Event::FileBindKey {
+                file_object: obj_a,
+                file_key: key_a,
+                ttid: None,
+                close_object: true,
+            },
+            700,
+            0,
+            t0,
+            no_os,
+        );
+        store.apply(Event::ProcessEnd { pid: 700 }, 700, 0, t0, no_os);
+
+        // Post-exit lazy-writer flush BEFORE PID 700 is reused still attributes to A's retained
+        // counter (same pid_gen).
+        store.apply(
+            Event::DiskWrite {
+                issuing_tid: Some(44),
+                file_key: key_a,
+                bytes: 4096,
+            },
+            4,
+            44,
+            t0 + Duration::from_secs(1),
+            no_os,
+        );
+        let s1 = store.snapshot("0.3.0", t0 + Duration::from_secs(1));
+        assert_eq!(s1.disk.as_ref().unwrap().get(&700), Some(&(0, 4096)));
+
+        // App B reuses PID 700 (`ProcessStart` bumps pid_gen and clears counters).
+        store.apply(
+            Event::ProcessStart { pid: 700 },
+            700,
+            0,
+            t0 + Duration::from_secs(2),
+            no_os,
+        );
+        // Delayed System flush on A's FileKey must NOT be credited to B; it stays on System (4).
+        store.apply(
+            Event::DiskWrite {
+                issuing_tid: Some(44),
+                file_key: key_a,
+                bytes: 65_536,
+            },
+            4,
+            44,
+            t0 + Duration::from_secs(3),
+            no_os,
+        );
+        let s2 = store.snapshot("0.3.0", t0 + Duration::from_secs(3));
+        let disk = s2.disk.as_ref().unwrap();
+        assert!(!disk.contains_key(&700));
+        assert_eq!(disk.get(&4), Some(&(0, 65_536)));
     }
 }

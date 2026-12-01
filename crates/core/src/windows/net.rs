@@ -42,6 +42,11 @@ pub struct EtwTracker {
     /// Last helper `pid_gen` observed for each live process `(pid, create_time)`: detects PID
     /// reuse that happened in the helper between the process-table read and the pipe snapshot.
     seen_pid_gen: HashMap<(u32, u64), u64>,
+    /// Last `(create_time, pid_gen)` observed per PID (retained while live or still present in
+    /// the helper snapshot): detects the reverse race where the NT process table sees a reused
+    /// PID before ETW delivers its `ProcessStart` (helper still holds the exited process's
+    /// counters under the old `pid_gen`).
+    last_pid_identity: HashMap<u32, (u64, u64)>,
     /// Last group of each live process `(pid, create_time)` so a child exiting between refreshes
     /// has its final retained delta folded into its surviving app once.
     seen_group: HashMap<(u32, u64), GroupKey>,
@@ -135,6 +140,7 @@ impl EtwTracker {
             self.seen_net.clear();
             self.seen_disk.clear();
             self.seen_pid_gen.clear();
+            self.last_pid_identity.clear();
             self.seen_group.clear();
             self.group_net.clear();
             self.proc_net.clear();
@@ -159,6 +165,28 @@ impl EtwTracker {
             let cur_disk = raw_disk_for_pid(&raw, p.pid);
             let cur_gen = raw_pid_gen(&raw, p.pid);
 
+            // Reverse race: NT table already shows a new process (`create_time` changed) on a
+            // reused PID before ETW has delivered `ProcessStart` (`pid_gen` still equals the
+            // exited process's). Do not credit the exited process's counters to the replacement
+            // until `pid_gen` advances.
+            let awaiting_etw_start = !restarted
+                && self
+                    .last_pid_identity
+                    .get(&p.pid)
+                    .is_some_and(|&(prev_ct, prev_gen)| {
+                        prev_ct != p.create_time && cur_gen == prev_gen
+                    });
+
+            // Forward race: `pid_gen` changed for an existing `(pid, create_time)`, meaning the
+            // helper already saw `ProcessStart` for a new occupant of `pid` between our table
+            // read and pipe read. Skip delta so the new process's bytes are not credited to the
+            // old one.
+            let recycled_mid_read = !restarted
+                && self
+                    .seen_pid_gen
+                    .get(&key)
+                    .is_some_and(|&prev_gen| prev_gen != cur_gen);
+
             if let Some(group) = groups.get(&p.pid) {
                 live_groups.insert(group.clone());
                 next_seen_group.insert(key, group.clone());
@@ -170,15 +198,7 @@ impl EtwTracker {
                 let g_net = self.group_net.entry(group.clone()).or_default();
                 let g_disk = self.group_disk.entry(group.clone()).or_default();
 
-                // If `pid_gen` changed for an existing `(pid, create_time)`, the helper already
-                // saw `ProcessStart` for a new occupant of `pid` between our table read and pipe
-                // read: skip delta so the new process's bytes are not credited to the old one.
-                let recycled_mid_read = self
-                    .seen_pid_gen
-                    .get(&key)
-                    .is_some_and(|&prev_gen| prev_gen != cur_gen);
-
-                if !restarted && !recycled_mid_read {
+                if !restarted && !recycled_mid_read && !awaiting_etw_start {
                     let prev_net = self.seen_net.get(&key).copied().unwrap_or_default();
                     let dn = (
                         cur_net.0.saturating_sub(prev_net.0),
@@ -207,9 +227,22 @@ impl EtwTracker {
                 }
             }
 
-            next_seen_net.insert(key, cur_net);
-            next_seen_disk.insert(key, cur_disk);
-            next_seen_pid_gen.insert(key, cur_gen);
+            if !awaiting_etw_start && !recycled_mid_read {
+                next_seen_net.insert(key, cur_net);
+                next_seen_disk.insert(key, cur_disk);
+                next_seen_pid_gen.insert(key, cur_gen);
+                self.last_pid_identity
+                    .insert(p.pid, (p.create_time, cur_gen));
+            } else if recycled_mid_read {
+                // Keep the old generation on the stale `(pid, create_time)` entry and leave
+                // `last_pid_identity` pointing at the old process so the next tick's new
+                // `create_time` sees `cur_gen != prev_gen` and credits cleanly.
+                next_seen_net.insert(key, cur_net);
+                next_seen_disk.insert(key, cur_disk);
+                if let Some(&prev_gen) = self.seen_pid_gen.get(&key) {
+                    next_seen_pid_gen.insert(key, prev_gen);
+                }
+            }
         }
 
         // Fold final deltas from recently exited children whose PIDs are still inside the
@@ -245,6 +278,14 @@ impl EtwTracker {
                 }
             }
         }
+
+        let raw_net_pids: HashSet<u32> = raw.processes.keys().map(|&(_, pid)| pid).collect();
+        self.last_pid_identity.retain(|pid, _| {
+            live_pids.contains(pid)
+                || raw.pid_gen.contains_key(pid)
+                || raw.disk.as_ref().is_some_and(|d| d.contains_key(pid))
+                || raw_net_pids.contains(pid)
+        });
 
         self.seen_net = next_seen_net;
         self.seen_disk = next_seen_disk;
@@ -292,6 +333,7 @@ impl EtwTracker {
         self.seen_net.clear();
         self.seen_disk.clear();
         self.seen_pid_gen.clear();
+        self.last_pid_identity.clear();
         self.seen_group.clear();
         self.group_net.clear();
         self.group_disk.clear();
@@ -982,5 +1024,136 @@ mod tests {
         );
         assert!(tracker.available());
         assert_ne!(tracker.net().unwrap().generation, first.generation);
+    }
+
+    #[test]
+    fn zero_io_process_with_pid_gen_does_not_drop_its_first_io_tick() {
+        let app = GroupKey::from("exe:app.exe");
+        let groups = HashMap::from([(10, app.clone())]);
+        let table = [proc_entry(10, 100)];
+        let mut tracker = EtwTracker::default();
+
+        // Tick 1: PID 10 started with pid_gen=7 and has 0 I/O so far (helper emits pid_gen even
+        // when net/disk counters are absent).
+        tracker.update(
+            Ok(helper_reply_with_gen(1, &[], &[], &[(10, 7)])),
+            &table,
+            &groups,
+        );
+        let id = tracker.net_id(&app).unwrap();
+        let n1 = tracker.net().unwrap();
+        let d1 = CpuIoSample::from([(
+            app.clone(),
+            CpuIo {
+                usage_usec: 0,
+                io: tracker.disk(&app),
+            },
+        )]);
+
+        // Tick 2: PID 10 performs its first real network + disk I/O under the same pid_gen=7.
+        // Its bytes must be credited in full (not treated as a pid_gen mismatch).
+        tracker.update(
+            Ok(helper_reply_with_gen(
+                1,
+                &[(10, (4_000, 1_000))],
+                &[(10, (8_000, 2_000))],
+                &[(10, 7)],
+            )),
+            &table,
+            &groups,
+        );
+        let n2 = tracker.net().unwrap();
+        let d2 = CpuIoSample::from([(
+            app.clone(),
+            CpuIo {
+                usage_usec: 0,
+                io: tracker.disk(&app),
+            },
+        )]);
+        assert_eq!(
+            net::rates(&n1.groups, &n2.groups, 1.0)[&id],
+            (4000.0, 1000.0)
+        );
+        assert_eq!(
+            accounting::rates(&d1, &d2, Duration::from_secs(1))[&app].io,
+            Some((8000.0, 2000.0))
+        );
+    }
+
+    #[test]
+    fn nt_table_ahead_of_etw_pid_reuse_does_not_credit_old_lifetime_counters() {
+        let app_a = GroupKey::from("exe:a.exe");
+        let app_b = GroupKey::from("exe:b.exe");
+        let mut tracker = EtwTracker::default();
+
+        // Tick 1: App A runs PID 42 (create_time=100, pid_gen=5) with large lifetime counters.
+        let t1 = [proc_entry(42, 100)];
+        let g1 = HashMap::from([(42, app_a.clone())]);
+        tracker.update(
+            Ok(helper_reply_with_gen(
+                1,
+                &[(42, (50_000, 10_000))],
+                &[(42, (80_000, 20_000))],
+                &[(42, 5)],
+            )),
+            &t1,
+            &g1,
+        );
+
+        // Tick 2: App A exited and App B reused PID 42 (create_time=200), already visible in the
+        // NT process table, while ETW has NOT yet delivered ProcessStart (helper still holds App
+        // A's counters under old pid_gen=5). App B must NOT be credited with App A's counters.
+        let t2 = [proc_entry(42, 200)];
+        let g2 = HashMap::from([(42, app_b.clone())]);
+        tracker.update(
+            Ok(helper_reply_with_gen(
+                1,
+                &[(42, (55_000, 10_000))],
+                &[(42, (90_000, 20_000))],
+                &[(42, 5)],
+            )),
+            &t2,
+            &g2,
+        );
+        let id_b = tracker.net_id(&app_b).unwrap();
+        let n2 = tracker.net().unwrap();
+        assert_eq!(n2.groups.get(&id_b), Some(&(0, 0)));
+        assert_eq!(tracker.disk(&app_b), Some((0, 0)));
+        let d2 = CpuIoSample::from([(
+            app_b.clone(),
+            CpuIo {
+                usage_usec: 0,
+                io: tracker.disk(&app_b),
+            },
+        )]);
+
+        // Tick 3: ETW delivers ProcessStart (pid_gen=6) and App B transfers 1_500 net / 3_000 disk.
+        // App B's own bytes are immediately credited in full.
+        tracker.update(
+            Ok(helper_reply_with_gen(
+                1,
+                &[(42, (1_500, 500))],
+                &[(42, (3_000, 1_000))],
+                &[(42, 6)],
+            )),
+            &t2,
+            &g2,
+        );
+        let n3 = tracker.net().unwrap();
+        let d3 = CpuIoSample::from([(
+            app_b.clone(),
+            CpuIo {
+                usage_usec: 0,
+                io: tracker.disk(&app_b),
+            },
+        )]);
+        assert_eq!(
+            net::rates(&n2.groups, &n3.groups, 1.0)[&id_b],
+            (1500.0, 500.0)
+        );
+        assert_eq!(
+            accounting::rates(&d2, &d3, Duration::from_secs(1))[&app_b].io,
+            Some((3000.0, 1000.0))
+        );
     }
 }

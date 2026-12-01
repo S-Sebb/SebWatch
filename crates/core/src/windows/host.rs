@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::disk::{Folder, Mount, Progress, Space};
 use crate::host::Host;
 use crate::model::{
-    AppName, CLOSED_APPS, Capabilities, CpuIoSample, GroupKey, Igpu, IgpuAppUsage, IgpuUsage,
-    Labels, MemorySnapshot, Nvidia, NvidiaGpu, NvidiaUsage, ProcessRow, ProcessSample,
+    AppName, CLOSED_APPS, Capabilities, CpuIo, CpuIoSample, GroupKey, Igpu, IgpuAppUsage,
+    IgpuUsage, Labels, MemorySnapshot, Nvidia, NvidiaGpu, NvidiaUsage, ProcessRow, ProcessSample,
     SERVICE_ICON, Totals, Zswap,
 };
 use crate::net;
@@ -42,6 +42,9 @@ pub struct Windows {
     disk: Lazy<Query>,
     /// The last disk counters read.
     disk_read: Option<(u64, u64)>,
+    /// Whole-system CPU (`GetSystemTimes`) and PDH disk captured alongside `refresh()` so a
+    /// subsequent ETW named-pipe wait cannot skew their timestamp relative to `cpu_now`.
+    whole_cpu_io: Option<CpuIo>,
     /// Per-app and per-process disk and network counters from the `SebWatchHelper` ETW service.
     etw: EtwTracker,
     /// Tracks whether `etw` was already read in this refresh by `cpu_io` or `net` so whichever
@@ -161,6 +164,12 @@ impl Windows {
         let reading = win_net::read(win_net::PIPE);
         self.etw.update(reading, &self.table, &self.groups);
         self.etw_fresh = caller;
+    }
+
+    fn sample_whole_cpu_io(&mut self) -> Option<CpuIo> {
+        let read = self.disk.get(cpu::disk_query).and_then(cpu::disk);
+        let disk = cpu::disk_or_last(read, &mut self.disk_read);
+        cpu::busy().ok().map(|busy| cpu::cpu_io(busy, disk))
     }
 
     /// Every card's use, read anew unless the last reading is from this refresh.
@@ -293,6 +302,7 @@ impl Host for Windows {
             cpu: Cpu::default(),
             disk: Lazy::NotBuilt,
             disk_read: None,
+            whole_cpu_io: None,
             etw: EtwTracker::default(),
             etw_fresh: EtwFresh::Stale,
             perf: None,
@@ -315,6 +325,7 @@ impl Host for Windows {
         self.pdh.get(Counters::new)?;
         let _ = self.disk.get(cpu::disk_query);
         self.refresh()?;
+        self.whole_cpu_io = self.sample_whole_cpu_io();
         let perf = *self.perf.insert(memory::performance()?);
         let system = self.pdh.get(Counters::new)?.system(&perf)?;
         Ok(memory::snapshot(&self.table, &self.groups, &system))
@@ -324,6 +335,7 @@ impl Host for Windows {
     fn totals(&mut self) -> io::Result<Totals> {
         let _ = self.disk.get(cpu::disk_query);
         self.refresh()?;
+        self.whole_cpu_io = self.sample_whole_cpu_io();
         let perf = *self.perf.insert(memory::performance()?);
         Ok(Totals {
             total: perf.total,
@@ -362,10 +374,12 @@ impl Host for Windows {
                 counters.io = self.etw.disk(group);
             }
         }
-        let read = self.disk.get(cpu::disk_query).and_then(cpu::disk);
-        let disk = cpu::disk_or_last(read, &mut self.disk_read);
-        if let Ok(busy) = cpu::busy() {
-            sample.insert(GroupKey::default(), cpu::cpu_io(busy, disk));
+        if let Some(whole) = self
+            .whole_cpu_io
+            .take()
+            .or_else(|| self.sample_whole_cpu_io())
+        {
+            sample.insert(GroupKey::default(), whole);
         }
         sample
     }

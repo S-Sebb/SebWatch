@@ -230,17 +230,19 @@ impl Reader {
         }
     }
 
-    /// Rates from the network helper plus whether they came from cached counters on a tolerated
-    /// transient error; None when the helper isn't installed or doesn't answer. The first answer,
-    /// and the first after the counters restarted, is the baseline and shows no traffic.
-    fn read_net(&mut self) -> Option<(NetRates, bool)> {
+    /// Rates from the network helper, whether they came from cached counters on a tolerated
+    /// transient error, and the instant the helper replied; None when the helper isn't installed
+    /// or doesn't answer. The first answer, and the first after the counters restarted, is the
+    /// baseline and shows no traffic.
+    fn read_net(&mut self) -> Option<(NetRates, bool, Instant)> {
         let Ok(counters) = self.host.net() else {
             self.net = None;
             return None;
         };
+        let now = Instant::now();
         let cached = counters.cached;
-        let rates = net_rates_step(&mut self.net, counters, Instant::now());
-        Some((rates, cached))
+        let rates = net_rates_step(&mut self.net, counters, now);
+        Some((rates, cached, now))
     }
 
     /// The NVIDIA GPU this refresh: read anew when due (`nvml_due`), else the last reading.
@@ -261,23 +263,26 @@ impl Reader {
     /// CPU and disk rates of `groups` since the last call, and the whole CPU and disk use: the
     /// whole system's (the empty key) where the host reads it, else the groups' sums; None when
     /// no group's CPU, or no group's disk, could be read. The first call shows no use: rates
-    /// need two samples.
+    /// need two samples. `cpu_now` timestamps CPU and whole-system counters separately from
+    /// `disk_now` (which follows the helper's reply on Windows so pipe latency cannot skew CPU
+    /// rates).
     fn rates<'a>(
         &mut self,
         groups: impl IntoIterator<Item = &'a GroupKey>,
+        cpu_now: Instant,
+        disk_now: Instant,
         app_disk_cached: bool,
-    ) -> (Instant, BTreeMap<GroupKey, Rates>, Option<f32>, Option<u64>) {
-        let now = Instant::now();
+    ) -> (BTreeMap<GroupKey, Rates>, Option<f32>, Option<u64>) {
         let sample = self.host.cpu_io(groups);
         let mut rates = match &self.last {
-            Some((then, before)) => accounting::rates(before, &sample, now - *then),
+            Some((then, before)) => accounting::rates(before, &sample, cpu_now - *then),
             None => BTreeMap::new(),
         };
         apply_app_disk_rates(
             &mut self.last_app_disk,
             &sample,
             &mut rates,
-            now,
+            disk_now,
             app_disk_cached,
         );
         let whole = GroupKey::default();
@@ -297,8 +302,8 @@ impl Reader {
                 )
             }
         };
-        self.last = Some((now, sample));
-        (now, rates, cpu.map(|c| c as f32), disk)
+        self.last = Some((cpu_now, sample));
+        (rates, cpu.map(|c| c as f32), disk)
     }
 
     /// A process's details line: "<user> · started <when> · <command line>", the user only when
@@ -321,14 +326,31 @@ impl Reader {
             return self.read_unsplit(interval);
         }
         let mem = self.host.memory()?;
-        // Read helper counters before `cpu_io`: on Windows both share one ETW pipe read, and
-        // `app_disk_cached` tells `rates` not to advance per-app disk timestamps on a tolerated
-        // transient pipe error.
-        let net_reading = self.read_net();
-        let app_disk_cached = net_reading.as_ref().is_some_and(|(_, cached)| *cached);
-        let traffic = net_reading.map(|(rates, _)| rates);
-        let (now, rates, cpu_used, disk_per_s) =
-            self.rates(mem.apps.iter().flat_map(|a| &a.groups), app_disk_cached);
+        // Capture CPU's timestamp right after `memory()` (before any helper pipe wait): on
+        // Windows `memory()` already captured app CPU, whole-system CPU, and PDH whole disk, so
+        // up to 1 s of ETW pipe latency cannot skew CPU rates; on Linux `cpu_io` runs right here
+        // before `read_net()`.
+        let now = Instant::now();
+        let (rates, cpu_used, disk_per_s, traffic) = if cfg!(windows) {
+            let net_reading = self.read_net();
+            let app_disk_cached = net_reading.as_ref().is_some_and(|(_, cached, _)| *cached);
+            let (traffic, disk_now) = match net_reading {
+                Some((rates, _, at)) => (Some(rates), at),
+                None => (None, now),
+            };
+            let (rates, cpu_used, disk_per_s) = self.rates(
+                mem.apps.iter().flat_map(|a| &a.groups),
+                now,
+                disk_now,
+                app_disk_cached,
+            );
+            (rates, cpu_used, disk_per_s, traffic)
+        } else {
+            let (rates, cpu_used, disk_per_s) =
+                self.rates(mem.apps.iter().flat_map(|a| &a.groups), now, now, false);
+            let traffic = self.read_net().map(|(rates, _, _)| rates);
+            (rates, cpu_used, disk_per_s, traffic)
+        };
         // A sleeping NVIDIA GPU is idle: 0%, and no VRAM figure without waking it.
         let GpuReading {
             gpu,
@@ -540,8 +562,9 @@ impl Reader {
     /// CPU and disk counters, which cover the whole system.
     fn read_unsplit(&mut self, interval: Duration) -> io::Result<Snapshot> {
         let totals = self.host.totals()?;
+        let taken = Instant::now();
         // The empty key: the whole system's counters.
-        let (taken, _, cpu_used, disk_per_s) = self.rates(&[GroupKey::default()], false);
+        let (_, cpu_used, disk_per_s) = self.rates(&[GroupKey::default()], taken, taken, false);
         let GpuReading {
             gpu,
             asleep,
