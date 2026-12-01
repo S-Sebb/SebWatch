@@ -1999,6 +1999,46 @@ fn sebchat_lines_up_with_breeze() {
     }
 }
 
+/// #121: the Maximise button tells Windows where it lies, for Snap layouts: where it is drawn in
+/// each theme, short of the 6 px top resize edge unless maximised, and again after a theme change.
+#[test]
+fn maximise_button_place() {
+    let (shot, ui) = sample_window();
+    let frame = ui.global::<WindowFrame>();
+    let place = || {
+        [
+            frame.get_maximize_x(),
+            frame.get_maximize_y(),
+            frame.get_maximize_width(),
+            frame.get_maximize_height(),
+        ]
+    };
+    for (choice, windows) in [
+        (ThemeChoice::Light, false),
+        (ThemeChoice::Light, true),
+        (ThemeChoice::Sebchat, true),
+    ] {
+        for maximized in [false, true] {
+            ui.global::<Theme>().set_choice(choice);
+            ui.global::<Theme>().set_windows(windows);
+            frame.set_maximized(maximized);
+            shot.render();
+            let label = if maximized { "Restore" } else { "Maximise" };
+            let button = ElementHandle::find_by_accessible_label(&ui, label)
+                .next()
+                .unwrap();
+            let (p, s) = (button.absolute_position(), button.size());
+            let top = if maximized { p.y } else { p.y.max(6.0) };
+            assert_eq!(
+                place(),
+                [p.x, top, s.width, p.y + s.height - top],
+                "{choice:?}, Windows {windows}, maximised {maximized}"
+            );
+        }
+    }
+    frame.set_maximized(false);
+}
+
 /// #114: Windows Light and Dark draw Segoe UI but lay everything out where Breeze Light does:
 /// every element a screen reader sees, in each page (the Disk page also zoomed in, with its path),
 /// at the default size and the smallest. The one exception is a run of texts on a line: there a
@@ -2025,6 +2065,8 @@ fn windows_lines_up_with_breeze() {
             })
             .find_all()
             .iter()
+            // Below the title bar, which is Windows 11's own (#121).
+            .filter(|e| e.absolute_position().y >= 33.0)
             .map(|e| {
                 let (p, s) = (e.absolute_position(), e.size());
                 (

@@ -11,7 +11,12 @@ use slint::{ComponentHandle, LogicalPosition, Weak};
 
 use crate::{MainWindow, ResizeEdge, WindowFrame};
 
+#[cfg(windows)]
+mod windows;
+
 pub fn decorate(window: &MainWindow) {
+    #[cfg(windows)]
+    windows::decorate(window);
     let frame = window.global::<WindowFrame>();
     let weak = window.as_weak();
     frame.on_drag(move || {

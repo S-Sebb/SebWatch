@@ -1559,6 +1559,14 @@ component MenuButton {
         accept
     }
 
+    // On Windows a press on Maximise goes to the frame, not to the popup's click outside.
+    property <bool> maximize-pressed: WindowFrame.maximize-pressed;
+    changed maximize-pressed => {
+        if self.maximize-pressed {
+            menu.close();
+        }
+    }
+
     function close() {
         menu.close();
         if root.keyboard {
@@ -1616,26 +1624,28 @@ component MenuButton {
         }
     }
 
+    // In Windows Light and Dark, a caption button like the others.
     Rectangle {
-        background: area.pressed ? Theme.selection : area.has-hover ? Theme.hover : transparent;
-        border-radius: Theme.picnic ? 0 : 3px;
-        border-width: area.has-hover && !Theme.picnic ? 1px : 0;
+        background: Theme.fluent ? (area.pressed ? WindowFrame.caption-pressed : area.has-hover ? WindowFrame.caption-hover : transparent) : area.pressed ? Theme.selection : area.has-hover ? Theme.hover : transparent;
+        border-radius: Theme.picnic || Theme.fluent ? 0 : 3px;
+        border-width: area.has-hover && !Theme.picnic && !Theme.fluent ? 1px : 0;
         border-color: Theme.accent;
     }
 
-    // Three lines; square pixels in SebChat.
+    // Three lines; square pixels in SebChat, Windows 11's thin 14 px glyph in Windows Light and
+    // Dark.
     for i in 3: Rectangle {
         x: (root.width - self.width) / 2;
-        y: (root.height - 12px) / 2 + i * 5px;
-        width: 16px;
-        height: Theme.picnic ? 3px : 1.5px;
+        y: Theme.fluent ? (root.height - 10px) / 2 + i * 4.5px : (root.height - 12px) / 2 + i * 5px;
+        width: Theme.fluent ? 14px : 16px;
+        height: Theme.picnic ? 3px : Theme.fluent ? 1px : 1.5px;
         background: Theme.fg;
     }
     // An update is out.
-    // Inside SebChat's button frame.
+    // Inside SebChat's button frame; at the glyph's corner on a caption button.
     if root.has-update: UpdateDot {
-        x: root.width - self.width - (Theme.picnic ? 5px : 2px);
-        y: Theme.picnic ? 5px : 2px;
+        x: Theme.fluent ? root.width / 2 + 7px - self.width / 2 : root.width - self.width - (Theme.picnic ? 5px : 2px);
+        y: Theme.fluent ? 7px : Theme.picnic ? 5px : 2px;
     }
     if area.has-focus && root.keyboard: FocusRing {
         width: 100%;
@@ -4417,12 +4427,13 @@ export component MainWindow inherits Window {
                     width: page.visible-width;
                     height: page.content-height;
                     // SebChat's 3 px outline and its 44 px title bar take the room from this margin,
-                    // so the cards keep Breeze's size in a window of the same size (#132).
+                    // so the cards keep Breeze's size in a window of the same size (#132); Windows
+                    // 11's title bar, 2 px taller than Breeze's with its line, takes it from the top.
                     padding: 16px;
                     padding-left: Theme.picnic ? 14px : 16px;
                     padding-right: self.padding-left;
-                    padding-top: Theme.picnic ? 6px : 16px;
-                    padding-bottom: self.padding-top;
+                    padding-top: Theme.picnic ? 6px : Theme.fluent ? 14px : 16px;
+                    padding-bottom: Theme.picnic ? 6px : 16px;
                     spacing: root.gap;
                     // Readings failing: KDE's inline warning (KMessageWidget) above the bars.
                     if root.warning != "": HorizontalLayout {
