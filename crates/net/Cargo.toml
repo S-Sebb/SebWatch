@@ -24,5 +24,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_Services",
     "Win32_System_Threading",
+    # Required by `EVENT_TRACE_LOGFILEW` in `windows-sys`.
     "Win32_System_Time",
 ] }

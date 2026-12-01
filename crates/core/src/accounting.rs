@@ -37,9 +37,14 @@ pub fn rates(
             let rates = match prev.get(group) {
                 Some(before) if secs > 0.0 => Rates {
                     cpu_cores: now.usage_usec.saturating_sub(before.usage_usec) as f64 / 1e6 / secs,
-                    io: now.io.zip(before.io).map(|((r, w), (r0, w0))| {
-                        let per_sec = |n: u64, n0: u64| n.saturating_sub(n0) as f64 / secs;
-                        (per_sec(r, r0), per_sec(w, w0))
+                    io: now.io.map(|(r, w)| match before.io {
+                        Some((r0, w0)) => (
+                            r.saturating_sub(r0) as f64 / secs,
+                            w.saturating_sub(w0) as f64 / secs,
+                        ),
+                        // Disk counters appeared on this refresh (e.g. Windows ETW helper started):
+                        // treat as the baseline so the cell shows 0 instead of n/a.
+                        None => (0.0, 0.0),
                     }),
                 },
                 _ => Rates {
@@ -110,5 +115,33 @@ pub fn drill_down(
         groups,
         not_attributed: app_ram.saturating_sub(processes_ram),
         over_charge: processes_ram.saturating_sub(app_ram),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CpuIo;
+
+    #[test]
+    fn disk_appearing_on_an_existing_group_baselines_at_zero_instead_of_none() {
+        let app = GroupKey::from("exe:app.exe");
+        let prev = CpuIoSample::from([(
+            app.clone(),
+            CpuIo {
+                usage_usec: 1_000_000,
+                io: None,
+            },
+        )]);
+        let cur = CpuIoSample::from([(
+            app.clone(),
+            CpuIo {
+                usage_usec: 2_000_000,
+                io: Some((50_000, 10_000)),
+            },
+        )]);
+        let r = rates(&prev, &cur, Duration::from_secs(2));
+        assert_eq!(r[&app].cpu_cores, 0.5);
+        assert_eq!(r[&app].io, Some((0.0, 0.0)));
     }
 }

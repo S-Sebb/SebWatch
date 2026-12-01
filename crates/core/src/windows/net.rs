@@ -1,6 +1,7 @@
 //! The Windows side of the privileged ETW helper (`crates/net`): reads per-PID disk and
-//! non-loopback network counters over `\\.\pipe\sebwatch-net`, maps them onto Windows
-//! [`GroupKey`]s, and maintains monotonic per-group accumulators across process exits, PID reuse
+//! non-loopback network counters over `\\.\pipe\sebwatch-net` (verifying the pipe is owned by
+//! `LocalSystem` or `Administrators`), maps them onto Windows [`GroupKey`]s, and maintains
+//! identity-aware monotonic accumulators across process exits, PID reuse, transient pipe errors
 //! and helper restarts.
 
 use std::collections::{HashMap, HashSet};
@@ -17,12 +18,17 @@ pub const PIPE: &str = r"\\.\pipe\sebwatch-net";
 /// The MSI installer (#122) registers `sebwatch-net.exe` under this service name.
 pub const SERVICE_NAME: &str = "SebWatchHelper";
 
+/// Consecutive helper read failures tolerated before dropping state and hiding columns.
+const MAX_TRANSIENT_FAILURES: u8 = 3;
+
 /// Aggregates per-PID ETW helper counters into Windows [`GroupKey`]s and tracks helper
 /// availability for [`crate::model::Capabilities::app_disk`] and [`crate::host::Host::net`].
 #[derive(Default)]
 pub struct EtwTracker {
-    /// True while the last helper read succeeded (`Capabilities::app_disk`).
+    /// True while the helper is considered available (`Capabilities::app_disk`).
     available: bool,
+    /// Consecutive read failures since the last good reading while `available` was true.
+    consecutive_failures: u8,
     /// Last helper `generation` observed; a change establishes a fresh baseline.
     generation: Option<u64>,
     /// Next non-zero `u64` id for [`crate::host::Host::net_id`].
@@ -33,20 +39,29 @@ pub struct EtwTracker {
     seen_net: HashMap<(u32, u64), Bytes>,
     /// Last raw helper disk counters per live process `(pid, create_time)`.
     seen_disk: HashMap<(u32, u64), Bytes>,
+    /// Last group of each live process `(pid, create_time)` so a child exiting between refreshes
+    /// has its final retained delta folded into its surviving app once.
+    seen_group: HashMap<(u32, u64), GroupKey>,
     /// Monotonic cumulative net counters per live group (never drops when a child exits).
     group_net: HashMap<GroupKey, Bytes>,
     /// Monotonic cumulative disk counters per live group (never drops on child exit or helper
     /// restart).
     group_disk: HashMap<GroupKey, Bytes>,
+    /// Identity-aware monotonic net counters per live `(group_id, pid)` so PID reuse in the same
+    /// group never subtracts the exited process's higher counter.
+    proc_net: HashMap<(u64, u32), Bytes>,
+    /// Identity-aware monotonic disk counters per live `pid` so PID reuse never subtracts the
+    /// exited process's higher counter.
+    proc_disk: HashMap<u32, Bytes>,
     /// Output generation emitted in [`Counters::generation`]; increments on every helper restart
     /// or reconnect so callers treat that answer as a new baseline.
     out_generation: u64,
-    /// Last projected [`Counters`] ready for [`crate::host::Host::net`], or the last error.
+    /// Last projected [`Counters`] ready for [`crate::host::Host::net`].
     last_net: Option<Counters>,
 }
 
 impl EtwTracker {
-    /// Whether the helper answered the last reading (`Capabilities::app_disk`).
+    /// Whether the helper is available (`Capabilities::app_disk`).
     pub fn available(&self) -> bool {
         self.available
     }
@@ -84,11 +99,26 @@ impl EtwTracker {
         table: &[NtProcess],
         groups: &HashMap<u32, GroupKey>,
     ) {
-        let Ok(raw) = reading else {
+        let valid = match reading {
+            Ok(raw) if !raw.version.trim().is_empty() && raw.disk.is_some() => Ok(raw),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "helper reply missing version or disk counters",
+            )),
+            Err(e) => Err(e),
+        };
+        let Ok(raw) = valid else {
+            if self.available {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if self.consecutive_failures < MAX_TRANSIENT_FAILURES {
+                    return;
+                }
+            }
             self.clear();
             return;
         };
 
+        self.consecutive_failures = 0;
         let restarted = !self.available || self.generation != raw.generation;
         self.available = true;
         self.generation = raw.generation;
@@ -96,46 +126,65 @@ impl EtwTracker {
             self.out_generation = self.out_generation.wrapping_add(1).max(1);
             self.seen_net.clear();
             self.seen_disk.clear();
+            self.seen_group.clear();
             self.group_net.clear();
+            self.proc_net.clear();
+            self.proc_disk.clear();
         }
 
         let mut next_seen_net = HashMap::with_capacity(table.len());
         let mut next_seen_disk = HashMap::with_capacity(table.len());
+        let mut next_seen_group = HashMap::with_capacity(table.len());
+        let mut live_keys: HashSet<(u32, u64)> = HashSet::with_capacity(table.len());
+        let mut live_pids: HashSet<u32> = HashSet::with_capacity(table.len());
         let mut live_groups: HashSet<GroupKey> = HashSet::new();
-        let mut out_processes: HashMap<(u64, u32), Bytes> = HashMap::new();
-        let mut out_disk: HashMap<u32, Bytes> = HashMap::new();
+        let mut live_proc_net_keys: HashSet<(u64, u32)> = HashSet::new();
+        let mut live_proc_disk_keys: HashSet<u32> = HashSet::new();
 
         for p in table {
             let key = (p.pid, p.create_time);
+            live_keys.insert(key);
+            live_pids.insert(p.pid);
             let cur_net = raw_net_for_pid(&raw, p.pid);
             let cur_disk = raw_disk_for_pid(&raw, p.pid);
 
             if let Some(group) = groups.get(&p.pid) {
                 live_groups.insert(group.clone());
+                next_seen_group.insert(key, group.clone());
                 let group_id = self.ensure_group_id(group);
+                live_proc_net_keys.insert((group_id, p.pid));
+                live_proc_disk_keys.insert(p.pid);
+
                 // Ensure every live group has an entry so idle apps show "0" rather than "n/a".
                 let g_net = self.group_net.entry(group.clone()).or_default();
                 let g_disk = self.group_disk.entry(group.clone()).or_default();
 
                 if !restarted {
                     let prev_net = self.seen_net.get(&key).copied().unwrap_or_default();
-                    g_net.0 = g_net.0.saturating_add(cur_net.0.saturating_sub(prev_net.0));
-                    g_net.1 = g_net.1.saturating_add(cur_net.1.saturating_sub(prev_net.1));
+                    let dn = (
+                        cur_net.0.saturating_sub(prev_net.0),
+                        cur_net.1.saturating_sub(prev_net.1),
+                    );
+                    g_net.0 = g_net.0.saturating_add(dn.0);
+                    g_net.1 = g_net.1.saturating_add(dn.1);
+                    if dn != (0, 0) {
+                        let pn = self.proc_net.entry((group_id, p.pid)).or_default();
+                        pn.0 = pn.0.saturating_add(dn.0);
+                        pn.1 = pn.1.saturating_add(dn.1);
+                    }
 
                     let prev_disk = self.seen_disk.get(&key).copied().unwrap_or_default();
-                    g_disk.0 = g_disk
-                        .0
-                        .saturating_add(cur_disk.0.saturating_sub(prev_disk.0));
-                    g_disk.1 = g_disk
-                        .1
-                        .saturating_add(cur_disk.1.saturating_sub(prev_disk.1));
-                }
-
-                if cur_net != (0, 0) {
-                    out_processes.insert((group_id, p.pid), cur_net);
-                }
-                if cur_disk != (0, 0) {
-                    out_disk.insert(p.pid, cur_disk);
+                    let dd = (
+                        cur_disk.0.saturating_sub(prev_disk.0),
+                        cur_disk.1.saturating_sub(prev_disk.1),
+                    );
+                    g_disk.0 = g_disk.0.saturating_add(dd.0);
+                    g_disk.1 = g_disk.1.saturating_add(dd.1);
+                    if dd != (0, 0) {
+                        let pd = self.proc_disk.entry(p.pid).or_default();
+                        pd.0 = pd.0.saturating_add(dd.0);
+                        pd.1 = pd.1.saturating_add(dd.1);
+                    }
                 }
             }
 
@@ -143,11 +192,44 @@ impl EtwTracker {
             next_seen_disk.insert(key, cur_disk);
         }
 
+        // Fold final deltas from recently exited children whose PIDs are still inside the
+        // helper's exit-retention window (and have not yet been reused) into their surviving app.
+        if !restarted {
+            for (key @ (pid, _), group) in &self.seen_group {
+                if live_keys.contains(key)
+                    || live_pids.contains(pid)
+                    || !live_groups.contains(group)
+                {
+                    continue;
+                }
+                let prev_net = self.seen_net.get(key).copied().unwrap_or_default();
+                let cur_net = raw_net_for_pid(&raw, *pid);
+                if let Some(g_net) = self.group_net.get_mut(group) {
+                    g_net.0 = g_net.0.saturating_add(cur_net.0.saturating_sub(prev_net.0));
+                    g_net.1 = g_net.1.saturating_add(cur_net.1.saturating_sub(prev_net.1));
+                }
+                let prev_disk = self.seen_disk.get(key).copied().unwrap_or_default();
+                let cur_disk = raw_disk_for_pid(&raw, *pid);
+                if let Some(g_disk) = self.group_disk.get_mut(group) {
+                    g_disk.0 = g_disk
+                        .0
+                        .saturating_add(cur_disk.0.saturating_sub(prev_disk.0));
+                    g_disk.1 = g_disk
+                        .1
+                        .saturating_add(cur_disk.1.saturating_sub(prev_disk.1));
+                }
+            }
+        }
+
         self.seen_net = next_seen_net;
         self.seen_disk = next_seen_disk;
+        self.seen_group = next_seen_group;
         self.group_ids.retain(|g, _| live_groups.contains(g));
         self.group_net.retain(|g, _| live_groups.contains(g));
         self.group_disk.retain(|g, _| live_groups.contains(g));
+        self.proc_net.retain(|k, _| live_proc_net_keys.contains(k));
+        self.proc_disk
+            .retain(|k, _| live_proc_disk_keys.contains(k));
 
         let out_groups: HashMap<u64, Bytes> = self
             .group_ids
@@ -159,8 +241,8 @@ impl EtwTracker {
             version: raw.version,
             generation: Some(self.out_generation),
             groups: out_groups,
-            processes: out_processes,
-            disk: Some(out_disk),
+            processes: self.proc_net.clone(),
+            disk: Some(self.proc_disk.clone()),
         });
     }
 
@@ -176,12 +258,16 @@ impl EtwTracker {
 
     fn clear(&mut self) {
         self.available = false;
+        self.consecutive_failures = 0;
         self.generation = None;
         self.group_ids.clear();
         self.seen_net.clear();
         self.seen_disk.clear();
+        self.seen_group.clear();
         self.group_net.clear();
         self.group_disk.clear();
+        self.proc_net.clear();
+        self.proc_disk.clear();
         self.last_net = None;
     }
 }
@@ -208,7 +294,13 @@ mod native {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY,
-        GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        ERROR_SUCCESS, GENERIC_READ, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, SECURITY_ANONYMOUS,
@@ -225,10 +317,12 @@ mod native {
     /// Sanity cap on a single helper snapshot (16 MiB).
     const MAX_REPLY: usize = 16 << 20;
 
-    /// Reads one snapshot of counters from the Windows ETW helper at `pipe`.
+    /// Reads one snapshot of counters from the Windows ETW helper at `pipe`, verifying the pipe
+    /// is owned by `LocalSystem` or `Administrators` before trusting its data.
     pub fn read(pipe: &str) -> io::Result<Counters> {
         let deadline = Instant::now() + TIMEOUT;
         let handle = open_pipe(pipe, deadline)?;
+        verify_pipe_owner(handle.0)?;
         let bytes = read_all(handle.0, deadline)?;
         let text =
             String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -242,6 +336,57 @@ mod native {
             unsafe {
                 CloseHandle(self.0);
             }
+        }
+    }
+
+    /// Rejects unprivileged pipe squatters when `SebWatchHelper` is not running: only a pipe
+    /// owned by `LocalSystem` (`S-1-5-18`, the Windows service) or `BUILTIN\Administrators`
+    /// (`S-1-5-32-544`, elevated `--console`) is trusted.
+    fn verify_pipe_owner(pipe: HANDLE) -> io::Result<()> {
+        let mut owner_sid: PSID = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `pipe` was opened with `GENERIC_READ` (which includes `READ_CONTROL`); `sd` is
+        // freed via `LocalFree` below.
+        let status = unsafe {
+            GetSecurityInfo(
+                pipe,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let trusted = !owner_sid.is_null()
+            && (sid_is_well_known(owner_sid, WinLocalSystemSid)
+                || sid_is_well_known(owner_sid, WinBuiltinAdministratorsSid));
+        // SAFETY: `sd` was allocated by `GetSecurityInfo`.
+        unsafe {
+            LocalFree(sd as HLOCAL);
+        }
+        if !trusted {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "helper pipe is not owned by LocalSystem or Administrators",
+            ));
+        }
+        Ok(())
+    }
+
+    fn sid_is_well_known(sid: PSID, kind: WELL_KNOWN_SID_TYPE) -> bool {
+        let mut buf = [0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(8)];
+        let mut size = (buf.len() * 8) as u32;
+        let target = buf.as_mut_ptr().cast();
+        // SAFETY: `buf` is 8-byte aligned and holds at least `SECURITY_MAX_SID_SIZE` bytes;
+        // `sid` is a valid SID returned by `GetSecurityInfo`.
+        unsafe {
+            CreateWellKnownSid(kind, ptr::null_mut(), target, &mut size) != 0
+                && EqualSid(sid, target) != 0
         }
     }
 
@@ -419,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregates_pids_into_groups_and_survives_child_exit_and_pid_reuse() {
+    fn aggregates_pids_folds_departed_child_final_delta_and_handles_pid_reuse_in_process_rows() {
         let app = GroupKey::from("exe:app.exe");
         let idle = GroupKey::from("exe:idle.exe");
         let mut tracker = EtwTracker::default();
@@ -454,25 +599,32 @@ mod tests {
             },
         )]);
 
-        // Tick 2 (1 s): PID 10 grows, new child PID 11 starts with activity.
+        // Tick 2 (1 s): PID 10 transfers 10 MB, new child PID 11 starts with activity.
+        const MB: u64 = 1_000_000;
         let t2 = [proc_entry(10, 1), proc_entry(11, 3), proc_entry(20, 2)];
         tracker.update(
             Ok(helper_reply(
                 100,
-                &[(10, (7_000, 1_500)), (11, (500, 250))],
-                &[(10, (48_000, 12_000)), (11, (2_000, 1_000))],
+                &[(10, (5_000 + 10 * MB, 1_000)), (11, (500, 250))],
+                &[(10, (40_000 + 10 * MB, 10_000)), (11, (2_000, 1_000))],
             )),
             &t2,
             &groups,
         );
         let n2 = tracker.net().unwrap();
         assert_eq!(n2.generation, n1.generation);
-        let net_group_rates = net::rates(&n1.groups, &n2.groups, 1.0);
-        // PID 10 (+2000, +500) + PID 11 (+500, +250) = (2500, 750).
-        assert_eq!(net_group_rates[&id_app], (2_500.0, 750.0));
-        let net_proc_rates = net::rates(&n1.processes, &n2.processes, 1.0);
-        assert_eq!(net_proc_rates[&(id_app, 10)], (2_000.0, 500.0));
-        assert_eq!(net_proc_rates[&(id_app, 11)], (500.0, 250.0));
+        assert_eq!(
+            net::rates(&n1.groups, &n2.groups, 1.0)[&id_app],
+            ((10 * MB + 500) as f64, 250.0)
+        );
+        assert_eq!(
+            net::rates(&n1.processes, &n2.processes, 1.0)[&(id_app, 10)],
+            ((10 * MB) as f64, 0.0)
+        );
+        assert_eq!(
+            net::rates(n1.disk.as_ref().unwrap(), n2.disk.as_ref().unwrap(), 1.0)[&10],
+            ((10 * MB) as f64, 0.0)
+        );
         let d2 = CpuIoSample::from([(
             app.clone(),
             CpuIo {
@@ -480,45 +632,75 @@ mod tests {
                 io: tracker.disk(&app),
             },
         )]);
-        let disk_rates = accounting::rates(&d1, &d2, Duration::from_secs(1));
-        // PID 10 (+8000, +2000) + PID 11 (+2000, +1000) = (10000, 3000).
-        assert_eq!(disk_rates[&app].io, Some((10_000.0, 3_000.0)));
+        assert_eq!(
+            accounting::rates(&d1, &d2, Duration::from_secs(1))[&app].io,
+            Some(((10 * MB + 2_000) as f64, 1_000.0))
+        );
 
-        // Tick 3 (1 s): PID 10 exits, PID 11 keeps working, PID 20 is reused with new create_time
-        // (helper reset PID 20 on ProcessStart and new PID 20 did 600 B disk write).
-        let t3 = [proc_entry(11, 3), proc_entry(20, 99)];
+        // Tick 3 (1 s):
+        // - PID 10 (10 MB) exits and is IMMEDIATELY REUSED in the SAME app with create_time = 99;
+        //   helper reset PID 10 on ProcessStart and the new PID 10 transferred 1 MB (< 10 MB!).
+        //   Both the app total AND the process row for PID 10 must show 1 MB/s (not 0!).
+        // - Child PID 11 wrote a final +500 net / +1500 disk and EXITED (still in helper's 15 s
+        //   retention window, PID 11 not reused): its final delta folds into `app` once!
+        let t3 = [proc_entry(10, 99), proc_entry(20, 2)];
         tracker.update(
             Ok(helper_reply(
                 100,
-                &[(11, (800, 350))],
-                &[(11, (3_500, 1_500)), (20, (0, 600))],
+                &[(10, (MB, 0)), (11, (1_000, 250))],
+                &[(10, (MB, 0)), (11, (3_500, 1_000))],
             )),
             &t3,
             &groups,
         );
         let n3 = tracker.net().unwrap();
-        let net_group_rates = net::rates(&n2.groups, &n3.groups, 1.0);
-        // Group total didn't drop when PID 10 exited: PID 11's (+300, +100) still counts.
-        assert_eq!(net_group_rates[&id_app], (300.0, 100.0));
-        let d3 = CpuIoSample::from([
-            (
-                app.clone(),
-                CpuIo {
-                    usage_usec: 0,
-                    io: tracker.disk(&app),
-                },
-            ),
-            (
-                idle.clone(),
-                CpuIo {
-                    usage_usec: 0,
-                    io: tracker.disk(&idle),
-                },
-            ),
-        ]);
-        let disk_rates = accounting::rates(&d2, &d3, Duration::from_secs(1));
-        assert_eq!(disk_rates[&app].io, Some((1_500.0, 500.0)));
-        assert_eq!(tracker.disk(&idle), Some((0, 600)));
+        assert_eq!(
+            net::rates(&n2.groups, &n3.groups, 1.0)[&id_app],
+            ((MB + 500) as f64, 0.0)
+        );
+        assert_eq!(
+            net::rates(&n2.processes, &n3.processes, 1.0)[&(id_app, 10)],
+            (MB as f64, 0.0)
+        );
+        assert_eq!(
+            net::rates(n2.disk.as_ref().unwrap(), n3.disk.as_ref().unwrap(), 1.0)[&10],
+            (MB as f64, 0.0)
+        );
+        let d3 = CpuIoSample::from([(
+            app.clone(),
+            CpuIo {
+                usage_usec: 0,
+                io: tracker.disk(&app),
+            },
+        )]);
+        assert_eq!(
+            accounting::rates(&d2, &d3, Duration::from_secs(1))[&app].io,
+            Some(((MB + 1_500) as f64, 0.0))
+        );
+
+        // Tick 4: departed PID 11 is still in helper's retention window, must NOT be counted twice.
+        tracker.update(
+            Ok(helper_reply(
+                100,
+                &[(10, (MB, 0)), (11, (1_000, 250))],
+                &[(10, (MB, 0)), (11, (3_500, 1_000))],
+            )),
+            &t3,
+            &groups,
+        );
+        let n4 = tracker.net().unwrap();
+        assert_eq!(net::rates(&n3.groups, &n4.groups, 1.0)[&id_app], (0.0, 0.0));
+        let d4 = CpuIoSample::from([(
+            app.clone(),
+            CpuIo {
+                usage_usec: 0,
+                io: tracker.disk(&app),
+            },
+        )]);
+        assert_eq!(
+            accounting::rates(&d3, &d4, Duration::from_secs(1))[&app].io,
+            Some((0.0, 0.0))
+        );
     }
 
     #[test]
@@ -574,10 +756,8 @@ mod tests {
             },
         )]);
         let n3 = tracker.net().unwrap();
-        // Outgoing generation changed so callers treat n3 as a fresh baseline.
         assert_ne!(n3.generation, n2.generation);
         assert_ne!(n3.generation, n1.generation);
-        // Group disk stayed monotonic: zero rate on the restart tick, no drop and no spike.
         assert_eq!(
             accounting::rates(&d2, &d3, Duration::from_secs(1))[&app].io,
             Some((0.0, 0.0))
@@ -607,22 +787,34 @@ mod tests {
     }
 
     #[test]
-    fn unavailability_toggles_app_disk_capability_and_recovers_cleanly() {
+    fn transient_failures_keep_state_while_sustained_loss_and_invalid_replies_hide_columns() {
         let app = GroupKey::from("exe:app.exe");
         let groups = HashMap::from([(10, app.clone())]);
         let table = [proc_entry(10, 1)];
         let mut tracker = EtwTracker::default();
 
-        // Absent at startup (e.g. portable zip).
+        // Absent at startup (portable zip): immediately unavailable.
         tracker.update(
             Err(io::Error::new(io::ErrorKind::NotFound, "no pipe")),
             &table,
             &groups,
         );
         assert!(!tracker.available());
-        assert_eq!(tracker.disk(&app), None);
-        assert_eq!(tracker.net_id(&app), None);
         assert!(tracker.net().is_err());
+
+        // Reply missing disk capability (e.g. malformed or non-Windows server) is rejected.
+        tracker.update(
+            Ok(Counters {
+                version: "0.3.0".into(),
+                generation: Some(1),
+                groups: HashMap::new(),
+                processes: HashMap::new(),
+                disk: None,
+            }),
+            &table,
+            &groups,
+        );
+        assert!(!tracker.available());
 
         // Helper starts: app_disk turns on and net() answers.
         tracker.update(
@@ -631,16 +823,36 @@ mod tests {
             &groups,
         );
         assert!(tracker.available());
-        assert!(tracker.disk(&app).is_some());
-        assert!(tracker.net_id(&app).is_some());
         let first_gen = tracker.net().unwrap().generation;
 
-        // Helper stops: app_disk turns off again.
+        // 1 or 2 transient pipe glitches keep columns visible and baselines intact.
+        for _ in 0..(MAX_TRANSIENT_FAILURES - 1) {
+            tracker.update(
+                Err(io::Error::new(io::ErrorKind::TimedOut, "busy")),
+                &table,
+                &groups,
+            );
+            assert!(tracker.available());
+            assert_eq!(tracker.net().unwrap().generation, first_gen);
+        }
+
+        // Next good reading resets the failure counter and keeps the same generation.
         tracker.update(
-            Err(io::Error::new(io::ErrorKind::NotFound, "gone")),
+            Ok(helper_reply(1, &[(10, (500, 200))], &[(10, (900, 400))])),
             &table,
             &groups,
         );
+        assert!(tracker.available());
+        assert_eq!(tracker.net().unwrap().generation, first_gen);
+
+        // MAX_TRANSIENT_FAILURES consecutive failures clear state and hide columns.
+        for _ in 0..MAX_TRANSIENT_FAILURES {
+            tracker.update(
+                Err(io::Error::new(io::ErrorKind::NotFound, "gone")),
+                &table,
+                &groups,
+            );
+        }
         assert!(!tracker.available());
         assert_eq!(tracker.disk(&app), None);
         assert_eq!(tracker.net_id(&app), None);

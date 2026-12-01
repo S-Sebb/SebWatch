@@ -30,11 +30,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_DISK_IO, EVENT_TRACE_FLAG_NETWORK_TCPIP,
-    EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_FLAG_THREAD, EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
-    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
-    ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_DISK_IO, EVENT_TRACE_FLAG_FILE_IO_INIT,
+    EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_FLAG_THREAD,
+    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW,
+    WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -119,7 +120,7 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
                 let value = args
                     .get(i + 1)
                     .ok_or_else(|| "usage: sebwatch-net [--console] [--pipe <name>]".to_string())?;
-                pipe = Some(etw::normalize_pipe_name(value));
+                pipe = Some(normalize_pipe_name(value));
                 i += 2;
             }
             _ => {
@@ -289,9 +290,12 @@ fn run_helper(pipe_name: &str, session_name: &str, as_service: bool) -> io::Resu
     STOP_EVENT.store(stop_event.raw() as usize, Ordering::Release);
     let _clear_stop = Defer::new(|| STOP_EVENT.store(0, Ordering::Release));
 
-    let generation = fresh_generation();
-    let etw = EtwSession::start(session_name, generation)?;
+    // Claim the named pipe (`FILE_FLAG_FIRST_PIPE_INSTANCE`) FIRST so it acts as our
+    // single-instance lock before touching any ETW session (e.g. a stray `--console` invocation
+    // must never stop the live `SebWatchHelper` service's `SebWatchETW` session).
     let pipe = PipeServer::create(pipe_name)?;
+    let generation = fresh_generation();
+    let etw = EtwSession::start(session_name, generation, stop_event.raw())?;
 
     if as_service {
         report_service_status(SERVICE_RUNNING, 0, 0, 0);
@@ -302,9 +306,14 @@ fn run_helper(pipe_name: &str, session_name: &str, as_service: bool) -> io::Resu
     if as_service {
         report_service_status(SERVICE_STOP_PENDING, 0, 2, 5_000);
     }
+    let etw_failed = etw.failed();
     drop(pipe);
     drop(etw);
-    serve_result
+    serve_result?;
+    if etw_failed {
+        return Err(io::Error::other("ETW trace session stopped unexpectedly"));
+    }
+    Ok(())
 }
 
 fn fresh_generation() -> u64 {
@@ -336,6 +345,7 @@ impl<F: FnOnce()> Drop for Defer<F> {
 struct EtwState {
     store: Mutex<Store>,
     stopping: AtomicBool,
+    failed: AtomicBool,
 }
 
 struct EtwSession {
@@ -349,7 +359,7 @@ struct EtwSession {
 }
 
 impl EtwSession {
-    fn start(name: &str, generation: u64) -> io::Result<Self> {
+    fn start(name: &str, generation: u64, stop_event: HANDLE) -> io::Result<Self> {
         let session_name = wide(name);
         let session_guid = session_guid_for(name);
 
@@ -395,6 +405,7 @@ impl EtwSession {
         let state = Arc::new(EtwState {
             store: Mutex::new(Store::new(generation)),
             stopping: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         });
 
         let mut logger_name = session_name.clone();
@@ -417,6 +428,8 @@ impl EtwSession {
         }
 
         let handle_val = trace_handle.Value;
+        let worker_state = Arc::clone(&state);
+        let stop_raw = stop_event as usize;
         let worker = match thread::Builder::new()
             .name("sebwatch-etw".into())
             .spawn(move || {
@@ -424,6 +437,16 @@ impl EtwSession {
                 // SAFETY: `h` was opened by `OpenTraceW` and `state` remains alive until join.
                 unsafe {
                     ProcessTrace(&h, 1, ptr::null(), ptr::null());
+                }
+                // If `ProcessTrace` exited without us stopping it (e.g. external `logman stop`),
+                // wake the pipe server so the service exits with an error instead of serving
+                // frozen counters indefinitely.
+                if !worker_state.stopping.load(Ordering::Acquire) {
+                    worker_state.failed.store(true, Ordering::Release);
+                    // SAFETY: `stop_event` outlives `EtwSession`, which joins this thread in Drop.
+                    unsafe {
+                        SetEvent(stop_raw as HANDLE);
+                    }
                 }
             }) {
             Ok(worker) => worker,
@@ -446,6 +469,10 @@ impl EtwSession {
             worker: Some(worker),
             closed: false,
         })
+    }
+
+    fn failed(&self) -> bool {
+        self.state.failed.load(Ordering::Acquire)
     }
 
     fn format_snapshot(&self) -> String {
@@ -509,6 +536,7 @@ impl TraceProperties {
         props.Wnode.Guid = guid;
         props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
         props.EnableFlags = EVENT_TRACE_FLAG_DISK_IO
+            | EVENT_TRACE_FLAG_FILE_IO_INIT
             | EVENT_TRACE_FLAG_NETWORK_TCPIP
             | EVENT_TRACE_FLAG_PROCESS
             | EVENT_TRACE_FLAG_THREAD;
@@ -697,6 +725,12 @@ impl PipeServer {
 
     fn serve(&self, etw: &EtwSession, stop_event: HANDLE) -> io::Result<()> {
         loop {
+            // Check stop before accepting so a stop signalled during a client write or by an
+            // unexpected ETW worker exit takes effect immediately.
+            // SAFETY: `stop_event` is valid for the duration of `serve`.
+            if unsafe { WaitForSingleObject(stop_event, 0) } == WAIT_OBJECT_0 {
+                return Ok(());
+            }
             match self.accept_one(stop_event)? {
                 Accept::Stopped => return Ok(()),
                 Accept::Retry => continue,
@@ -914,14 +948,14 @@ impl Flusher {
         if wait == WAIT_OBJECT_0 {
             return;
         }
-        // Timeout or service stop: mark cancelled and retry `CancelIoEx` until the flusher
-        // finishes so it never overlaps with `DisconnectNamedPipe` or the next connection.
+        // Timeout or service stop: mark cancelled and retry `CancelIoEx` with a strict upper
+        // bound so a stalled client can never hang SCM stop.
         {
             let (lock, _) = &*self.shared;
             let mut cmd = lock.lock().unwrap_or_else(|p| p.into_inner());
             cmd.cancelled = true;
         }
-        loop {
+        for _ in 0..50 {
             // SAFETY: cancels any pending I/O on `self.pipe` across threads in this process.
             unsafe {
                 CancelIoEx(self.pipe, ptr::null());
@@ -930,22 +964,42 @@ impl Flusher {
                 }
             }
         }
+        // Still blocked: break the pipe connection directly to force `FlushFileBuffers` out.
+        // SAFETY: `self.pipe` stays open until `Drop` after `Flusher::shutdown`.
+        unsafe {
+            DisconnectNamedPipe(self.pipe);
+            CancelIoEx(self.pipe, ptr::null());
+            WaitForSingleObject(self.done_event.raw(), 500);
+        }
     }
 
     fn shutdown(&mut self) {
         {
             let (lock, cv) = &*self.shared;
             let mut cmd = lock.lock().unwrap_or_else(|p| p.into_inner());
+            cmd.cancelled = true;
             cmd.exit = true;
             cv.notify_one();
         }
-        // SAFETY: wakes any in-flight flush if one were somehow active.
+        // SAFETY: break any in-flight flush before joining the worker.
         unsafe {
+            DisconnectNamedPipe(self.pipe);
             CancelIoEx(self.pipe, ptr::null());
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+/// Normalizes a `--pipe` CLI argument: a bare name like `sebwatch-test` becomes
+/// `\\.\pipe\sebwatch-test`, while a full `\\.\pipe\...` path is kept as-is.
+fn normalize_pipe_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with(r"\\.\pipe\") {
+        name.to_string()
+    } else {
+        format!(r"\\.\pipe\{}", name.trim_start_matches('\\'))
     }
 }
 
@@ -985,4 +1039,22 @@ impl Drop for EventHandle {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_pipe_name;
+
+    #[test]
+    fn normalizes_pipe_names() {
+        assert_eq!(
+            normalize_pipe_name("sebwatch-net"),
+            r"\\.\pipe\sebwatch-net"
+        );
+        assert_eq!(
+            normalize_pipe_name(r"\\.\pipe\custom-test"),
+            r"\\.\pipe\custom-test"
+        );
+        assert_eq!(normalize_pipe_name(r"\\.\PIPE\Upper"), r"\\.\PIPE\Upper");
+    }
 }

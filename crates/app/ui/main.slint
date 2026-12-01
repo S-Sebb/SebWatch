@@ -3476,18 +3476,22 @@ component Table {
         root.reveal();
     }
 
-    // Left or Right along the headers, over a column a PC without that GPU hides.
-    // Up to three columns in a row can be hidden: Download, Upload and the Intel or AMD GPU's.
+    // Left or Right along the headers, skipping hidden columns.
+    // On Windows without the helper and without an integrated GPU, up to four columns in a row
+    // can be hidden (Disk, Download, Upload and the Intel/AMD GPU).
     function move-column(by: int) {
         root.column = max(0, min(Columns.titles.length, root.column + by));
-        if root.column > 0 && Columns.widths[root.column - 1] == 0 {
-            root.column += by;
+        if root.column > 0 && root.column <= Columns.titles.length && Columns.widths[root.column - 1] == 0 {
+            root.column = max(0, min(Columns.titles.length, root.column + by));
         }
-        if root.column > 0 && Columns.widths[root.column - 1] == 0 {
-            root.column += by;
+        if root.column > 0 && root.column <= Columns.titles.length && Columns.widths[root.column - 1] == 0 {
+            root.column = max(0, min(Columns.titles.length, root.column + by));
         }
-        if root.column > 0 && Columns.widths[root.column - 1] == 0 {
-            root.column += by;
+        if root.column > 0 && root.column <= Columns.titles.length && Columns.widths[root.column - 1] == 0 {
+            root.column = max(0, min(Columns.titles.length, root.column + by));
+        }
+        if root.column > 0 && root.column <= Columns.titles.length && Columns.widths[root.column - 1] == 0 {
+            root.column = max(0, min(Columns.titles.length, root.column + by));
         }
         root.reveal-column();
     }
@@ -3677,7 +3681,7 @@ component Table {
                     root.column = Columns.titles.length;
                     root.reveal-column();
                 } else if event.text == Key.Return || event.text == " " {
-                    if root.column > 0 {
+                    if root.column > 0 && Columns.widths[root.column - 1] > 0 {
                         root.sort(root.column - 1);
                     }
                 } else {

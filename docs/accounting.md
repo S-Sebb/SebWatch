@@ -313,35 +313,42 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
 Windows exposes per-process physical disk I/O and per-process TCP/UDP byte counts only through
 privileged kernel ETW, so `sebwatch-net.exe` runs as the **`SebWatchHelper`** Windows Service
 (installed unconditionally by the per-machine MSI, #122; `--console` and `--pipe <name>` run it
-in the foreground for standalone tests). It opens a dedicated real-time kernel trace session
-(`SebWatchETW` with `EVENT_TRACE_SYSTEM_LOGGER_MODE`, so it never collides with `NT Kernel Logger`)
-and serves cumulative protocol-1 counters over `\\.\pipe\sebwatch-net` (`FILE_FLAG_FIRST_PIPE_INSTANCE`,
-`PIPE_ACCESS_OUTBOUND`, `PIPE_REJECT_REMOTE_CLIENTS`, protected DACL granting `LocalSystem` and
-`Administrators` full control and `Authenticated Users` read-only access; clients connect
-read-only with `SECURITY_ANONYMOUS`).
+in the foreground for standalone tests). It claims `\\.\pipe\sebwatch-net` first
+(`FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_ACCESS_OUTBOUND`, `PIPE_REJECT_REMOTE_CLIENTS`, protected
+DACL granting `LocalSystem` and `Administrators` full control and `Authenticated Users` read-only
+access) so a stray invocation cannot stop the live service's trace, and then opens a dedicated
+real-time kernel trace session (`SebWatchETW` with `EVENT_TRACE_SYSTEM_LOGGER_MODE`, so it never
+collides with `NT Kernel Logger`). Clients connect read-only with `SECURITY_ANONYMOUS` and verify
+with `GetSecurityInfo` that the pipe is owned by `LocalSystem` or `Administrators`.
 
 | Column | Source |
 |---|---|
-| Disk (app and process) | ETW `DiskIo` Read (10) and Write (11) `TransferSize`, bytes/s. Completions often fire in DPC/System context, so each transfer is attributed to `IssuingThreadId`, mapped to its PID through `Thread` (`Start`/`DCStart`/`End`) events with an `OpenThread` + `GetProcessIdOfThread` fallback |
-| Download | ETW `TcpIp` and `UdpIp` IPv4 (11) and IPv6 (27) Receive `size` per `PID`, bytes/s |
-| Upload | ETW `TcpIp` and `UdpIp` IPv4 (10) and IPv6 (26) Send `size` per `PID`, bytes/s |
+| Disk (app and process) | ETW `DiskIo` Read (10) and Write (11) `TransferSize`, bytes/s. Completions often fire in DPC/System context, so each transfer is attributed to `IssuingThreadId` (mapped via `Thread` `Start`/`DCStart`/`End` events with a negatively-cached `OpenThread` + `GetProcessIdOfThread` fallback). When `IssuingThreadId` resolves to `System` (`PID 4`, Cache Manager lazy-writer flushes of buffered writes) or is unresolved, `FileObject` is matched against `FileIo` Create (64) / Close (66) to attribute the I/O to the non-System process that opened the file |
+| Download | ETW `TcpIp` and `UdpIp` IPv4 (11) and IPv6 (27) Receive `size` field per `PID`, bytes/s |
+| Upload | ETW `TcpIp` and `UdpIp` IPv4 (10) and IPv6 (26) Send `size` field per `PID`, bytes/s |
 
 - **Protocol**: speaks the same OS-neutral protocol 1 as Linux, adding `capabilities disk` and
   `disk <pid> <read> <write>` lines alongside `process <pid> 0 <rx> <tx>` (Linux helpers omit
   `disk` lines and remain 100% compatible).
 - **Per app and per process**: `sebwatch-core` maps each PID onto its Windows `GroupKey` from the
-  current process table and keeps monotonic per-group accumulators keyed by `(PID, CreateTime)`
-  (as for CPU), so exiting children never drop an app's counter. In the helper, `Process Start`
-  clears a reused PID's counters immediately and exited PIDs are pruned after 15 s. When the
-  helper restarts (`generation` changes), per-PID baselines reset cleanly without spikes or drops.
+  current process table and keeps identity-aware monotonic accumulators keyed by
+  `(PID, CreateTime)` for both apps and process rows, so exiting children never drop an app's
+  counter and a reused PID never subtracts the exited process's higher counter. In the helper,
+  `Process Start` clears a reused PID's counters immediately and exited PIDs are retained for 15 s
+  before pruning; when an already-seen child exits between refreshes and its PID has not yet been
+  reused, its final retained delta is folded into its surviving app once. Short-lived children that
+  both start and exit between two refreshes without ever appearing in a process table are not
+  attributed to an app. When the helper restarts (`generation` changes), baselines reset cleanly
+  without spikes or drops; up to two consecutive transient pipe errors keep the last state before
+  hiding the columns.
 - **Not counted and ETW specifics**:
   - Loopback is excluded: IPv4 `127.0.0.0/8`, IPv6 `::1` and `::ffff:127.0.0.0/104`, and
     self-to-self packets where `saddr == daddr` (non-unspecified).
-  - `TcpIp`/`UdpIp` report transport payload sizes (excluding IP/TCP headers, unlike Linux's
-    `cgroup_skb`) and cover TCP and UDP only (no ICMP or raw sockets).
-  - `DiskIo` counts physical storage I/O rather than cached RAM reads/writes. Lazy writes flushed
-    by the cache manager and pagefile I/O may be attributed to `System` (`PID 4`, in no app), so
-    the whole-disk PDH tile (`PhysicalDisk(_Total)`) can exceed the apps' sum.
+  - `TcpIp`/`UdpIp` report ETW's `size` field for TCP and UDP only (no ICMP or raw sockets).
+  - `DiskIo` counts physical storage I/O rather than cached RAM reads/writes. Files opened before
+    the helper started (missing `FileIo` Create), pagefile I/O, and NTFS metadata writes flushed
+    by `System` (`PID 4`, in no app) stay outside any app, so the whole-disk PDH tile
+    (`PhysicalDisk(_Total)`) can exceed the apps' sum.
 - **Without the helper** (portable zip, or the service is stopped): `Capabilities::app_disk` is
   `false` and `Host::net()` returns an error, so the Disk, Download and Upload columns stay
   hidden while the Disk tile continues to read PDH `PhysicalDisk(_Total)`. There is no in-app
@@ -641,7 +648,7 @@ opened then and held, so a PID reused later is never touched.
   refresh that didn't happen (the window minimised, a failed reading) is a gap, not a line
   across it; a sleeping GPU's tiles have no graph.
 - **Zero, unavailable and stale.** "0" is a reading of zero and "—" a figure that doesn't apply
-  (a process's disk, an app's GPU when it uses none). A figure that couldn't be read says so: a
+  (a process's disk on Linux, an app's GPU when it uses none). A figure that couldn't be read says so: a
   group without `io.stat` (the io controller off) has disk "n/a" (on Seb's PC, the services in
   systemd's `session.slice`: plasmashell, KWin, the portals, WirePlumber); on Linux the Disk tile
   sums the groups that have it, and with none anywhere says "unavailable" (on Windows: until the
@@ -666,5 +673,6 @@ opened then and held, so a PID reused later is never touched.
   adb (4130302)") and those whose memory couldn't be read ("Unreadable: …"), "Network: exited
   processes" when it has traffic, and "Shared pages: +X" (processes share pages with other
   apps', and the kernel charges each shared page to one app). An app of several groups lists each group, then its
-  processes; disk is known per group, so a process shows none. Download and Upload are known
+  processes; on Linux disk is known per group so a process shows none, whereas on Windows with the
+  ETW helper running each process shows its own disk rate. Download and Upload are known
   per process (see Network); "Not attributed to processes" shows the rest of the app's traffic.
