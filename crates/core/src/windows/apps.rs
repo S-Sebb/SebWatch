@@ -7,10 +7,10 @@
 //! 3. else its parent's group, so a browser's renderers join the browser and a build started
 //!    in an app's terminal counts under that app;
 //! 4. else, where the parent is a shell (Explorer, the service host, the session starters), has
-//!    exited (even if a handle still keeps it in the table) or is the kernel, or where the parent is a command shell (cmd, PowerShell, a
-//!    console host) and the process is a windowed program (Chrome or Notepad started from
-//!    cmd, unlike a compiler), its own image: `exe:<lowercased image path>`, or the process's
-//!    name where its path can't be read. That merges every such process of one program into
+//!    exited (even if a handle still keeps it listed) or is the kernel, or where the parent
+//!    is a command shell (cmd, PowerShell, a console host) and the process is a windowed
+//!    program (Chrome or Notepad started from cmd, unlike a compiler), its own image:
+//!    `exe:<lowercased image path>`, or the process's name where its path can't be read. That merges every such process of one program into
 //!    one app (two Chrome windows, Chrome's re-parented children).
 //!
 //! The kernel's own entries (the idle process, System, Registry, Memory Compression, Secure
@@ -100,12 +100,11 @@ fn resolve(
     } else {
         // A windowed program a command shell started, but not the shell's own console window.
         let own_app = x.windowed && !COMMAND_SHELLS.contains(&lower(&p.name).as_str());
-        // A parent created after the child is another process under a reused PID; one
-        // without threads has exited, though a handle still keeps it listed.
+        // A parent created after the child is another process under a reused PID.
         let parent = by_pid
             .get(&p.parent)
             .filter(|parent| {
-                parent.pid != p.pid && parent.create_time <= p.create_time && parent.threads > 0
+                parent.pid != p.pid && parent.create_time <= p.create_time && !parent.exited
             })
             .filter(|parent| {
                 let name = lower(&parent.name);
@@ -255,6 +254,7 @@ mod tests {
             session: 1,
             create_time,
             threads: 1,
+            exited: false,
             name: name.into(),
             private_working_set: 0,
             working_set: 0,
@@ -407,19 +407,25 @@ mod tests {
 
     #[test]
     fn an_exited_parent_still_listed_is_none() {
-        // A launcher a build started, gone after starting its app; a handle someone still
-        // holds (its console host) keeps it in the table.
+        // A launcher a build started, gone after starting its app, which a handle someone
+        // still holds keeps in the table; and a live parent without threads.
         let mut launcher = process(11, 10, "launcher.exe", 6);
         launcher.threads = 0;
+        launcher.exited = true;
+        let mut live = process(20, 1, "host.exe", 8);
+        live.threads = 0;
         let table = [
             process(10, 1, "cargo.exe", 5),
             launcher,
             process(12, 11, "app.exe", 7),
+            live,
+            process(21, 20, "child.exe", 9),
         ];
         let groups = group(&table, &HashMap::new());
         let of = |pid| groups[&pid].as_os_str().to_str().unwrap();
         assert_eq!(of(11), "exe:cargo.exe");
         assert_eq!(of(12), "exe:app.exe");
+        assert_eq!(of(21), "exe:host.exe");
     }
 
     #[test]

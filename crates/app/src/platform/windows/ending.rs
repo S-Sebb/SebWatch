@@ -711,6 +711,7 @@ mod tests {
             session: 1,
             create_time,
             threads: 1,
+            exited: false,
             name: "app.exe".into(),
             private_working_set: 0,
             working_set: 0,
