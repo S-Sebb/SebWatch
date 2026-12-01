@@ -14,10 +14,16 @@ use sebwatch_core::net;
 
 use crate::model::{App, Closed, Exited, Igpu, Part, Snapshot, Unreadable};
 
+type AppDiskSnapshot = (Instant, BTreeMap<GroupKey, (u64, u64)>);
+
 pub struct Reader {
     host: Native,
     /// The last CPU and disk counters, to turn the next ones into rates.
     last: Option<(Instant, CpuIoSample)>,
+    /// The last fresh per-app disk counters and timestamp, kept separate from `last` so a
+    /// tolerated transient helper outage (`Counters::cached`) doesn't advance the baseline
+    /// timestamp and cause a rate spike on recovery.
+    last_app_disk: Option<AppDiskSnapshot>,
     /// The last process sample of each expanded app, for its processes' CPU.
     drills: HashMap<String, (Instant, ProcessSample)>,
     cores: u32,
@@ -25,11 +31,12 @@ pub struct Reader {
     gpu: Option<(Instant, Nvidia)>,
     /// This user's home folder, for processes' details lines.
     home: String,
-    /// The network helper's last counters, to turn the next ones into rates.
+    /// The network helper's last fresh counters, to turn the next ones into rates.
     net: Option<(Instant, net::Counters)>,
 }
 
-/// Network rates since the last refresh, bytes/s received and sent, from the helper.
+/// Network (and on Windows, per-process disk) rates since the last refresh, bytes/s, from the
+/// helper.
 #[derive(Default)]
 struct NetRates {
     /// The helper's, empty when it didn't say.
@@ -37,6 +44,9 @@ struct NetRates {
     cgroups: HashMap<u64, (f64, f64)>,
     /// Keyed by (cgroup id, PID).
     processes: HashMap<(u64, u32), (f64, f64)>,
+    /// Per-process disk bytes/s (read, write), Some when the helper reports disk I/O (Windows
+    /// ETW). None on Linux.
+    disk: Option<HashMap<u32, (f64, f64)>>,
 }
 
 impl NetRates {
@@ -50,6 +60,11 @@ impl NetRates {
             version: cur.version.clone(),
             cgroups: net::rates(&prev.groups, &cur.groups, secs),
             processes: net::rates(&prev.processes, &cur.processes, secs),
+            disk: cur.disk.as_ref().map(|cur_disk| {
+                let empty = HashMap::new();
+                let prev_disk = prev.disk.as_ref().unwrap_or(&empty);
+                net::rates(prev_disk, cur_disk, secs)
+            }),
         }
     }
 
@@ -63,6 +78,13 @@ impl NetRates {
     fn process(&self, id: Option<u64>, pid: u32) -> (u64, u64) {
         id.and_then(|id| self.processes.get(&(id, pid)))
             .map_or((0, 0), |&(rx, tx)| (rx as u64, tx as u64))
+    }
+
+    /// A process's disk use (read + write bytes/s) when the helper reports per-process disk I/O
+    /// (Windows ETW); `None` when it doesn't (Linux).
+    fn process_disk(&self, pid: u32) -> Option<u64> {
+        let map = self.disk.as_ref()?;
+        Some(map.get(&pid).map_or(0, |&(r, w)| (r + w) as u64))
     }
 }
 
@@ -124,11 +146,80 @@ fn sum_known(figures: impl Iterator<Item = Option<u64>>) -> Option<u64> {
     })
 }
 
+/// Compute network (and optional per-process disk) rates from `counters` at `now`, advancing
+/// `last` only on fresh readings (`!counters.cached`). When `counters.cached` is true (a
+/// tolerated transient helper error), return zero rates and leave `last`'s timestamp untouched so
+/// the next fresh sample divides accumulated bytes by the full elapsed interval.
+fn net_rates_step(
+    last: &mut Option<(Instant, net::Counters)>,
+    counters: net::Counters,
+    now: Instant,
+) -> NetRates {
+    if counters.cached {
+        return NetRates::between(&counters, &counters, 0.0);
+    }
+    let (prev, secs) = match last.as_ref() {
+        Some((then, prev)) if prev.generation == counters.generation => {
+            (prev, (now - *then).as_secs_f64())
+        }
+        _ => (&counters, 0.0),
+    };
+    let rates = NetRates::between(prev, &counters, secs);
+    *last = Some((now, counters));
+    rates
+}
+
+/// Apply per-app (non-whole-system) disk rates from `sample` onto `rates`. While `cached` is
+/// true, keep `last_app_disk` untouched and report 0 B/s so recovery divides accumulated bytes
+/// by the full elapsed interval rather than a single refresh.
+fn apply_app_disk_rates(
+    last_app_disk: &mut Option<AppDiskSnapshot>,
+    sample: &CpuIoSample,
+    rates: &mut BTreeMap<GroupKey, Rates>,
+    now: Instant,
+    cached: bool,
+) {
+    let whole = GroupKey::default();
+    let cur: BTreeMap<GroupKey, (u64, u64)> = sample
+        .iter()
+        .filter(|(k, _)| **k != whole)
+        .filter_map(|(k, c)| c.io.map(|io| (k.clone(), io)))
+        .collect();
+    if cur.is_empty() {
+        if !cached {
+            *last_app_disk = None;
+        }
+        return;
+    }
+    if cached {
+        for k in cur.keys() {
+            rates.entry(k.clone()).or_default().io = Some((0.0, 0.0));
+        }
+        return;
+    }
+    let prev = last_app_disk.as_ref();
+    for (k, &(r, w)) in &cur {
+        let io_rate = match prev.and_then(|(then, map)| {
+            let secs = (now - *then).as_secs_f64();
+            (secs > 0.0).then(|| map.get(k).map(|&(r0, w0)| (r0, w0, secs)))?
+        }) {
+            Some((r0, w0, secs)) => (
+                r.saturating_sub(r0) as f64 / secs,
+                w.saturating_sub(w0) as f64 / secs,
+            ),
+            None => (0.0, 0.0),
+        };
+        rates.entry(k.clone()).or_default().io = Some(io_rate);
+    }
+    *last_app_disk = Some((now, cur));
+}
+
 impl Reader {
     pub fn new() -> Self {
         Self {
             host: Native::new(),
             last: None,
+            last_app_disk: None,
             drills: HashMap::new(),
             cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
             gpu: None,
@@ -139,23 +230,19 @@ impl Reader {
         }
     }
 
-    /// Rates from the network helper, None when it isn't installed or doesn't answer. The first
-    /// answer, and the first after the counters restarted, is the baseline and shows no traffic.
-    fn read_net(&mut self) -> Option<NetRates> {
+    /// Rates from the network helper, whether they came from cached counters on a tolerated
+    /// transient error, and the instant the helper replied; None when the helper isn't installed
+    /// or doesn't answer. The first answer, and the first after the counters restarted, is the
+    /// baseline and shows no traffic.
+    fn read_net(&mut self) -> Option<(NetRates, bool, Instant)> {
         let Ok(counters) = self.host.net() else {
             self.net = None;
             return None;
         };
         let now = Instant::now();
-        let (prev, secs) = match &self.net {
-            Some((then, prev)) if prev.generation == counters.generation => {
-                (prev, (now - *then).as_secs_f64())
-            }
-            _ => (&counters, 0.0),
-        };
-        let rates = NetRates::between(prev, &counters, secs);
-        self.net = Some((now, counters));
-        Some(rates)
+        let cached = counters.cached;
+        let rates = net_rates_step(&mut self.net, counters, now);
+        Some((rates, cached, now))
     }
 
     /// The NVIDIA GPU this refresh: read anew when due (`nvml_due`), else the last reading.
@@ -176,17 +263,28 @@ impl Reader {
     /// CPU and disk rates of `groups` since the last call, and the whole CPU and disk use: the
     /// whole system's (the empty key) where the host reads it, else the groups' sums; None when
     /// no group's CPU, or no group's disk, could be read. The first call shows no use: rates
-    /// need two samples.
+    /// need two samples. `cpu_now` timestamps CPU and whole-system counters separately from
+    /// `disk_now` (which follows the helper's reply on Windows so pipe latency cannot skew CPU
+    /// rates).
     fn rates<'a>(
         &mut self,
         groups: impl IntoIterator<Item = &'a GroupKey>,
-    ) -> (Instant, BTreeMap<GroupKey, Rates>, Option<f32>, Option<u64>) {
-        let now = Instant::now();
+        cpu_now: Instant,
+        disk_now: Instant,
+        app_disk_cached: bool,
+    ) -> (BTreeMap<GroupKey, Rates>, Option<f32>, Option<u64>) {
         let sample = self.host.cpu_io(groups);
-        let rates = match &self.last {
-            Some((then, before)) => accounting::rates(before, &sample, now - *then),
+        let mut rates = match &self.last {
+            Some((then, before)) => accounting::rates(before, &sample, cpu_now - *then),
             None => BTreeMap::new(),
         };
+        apply_app_disk_rates(
+            &mut self.last_app_disk,
+            &sample,
+            &mut rates,
+            disk_now,
+            app_disk_cached,
+        );
         let whole = GroupKey::default();
         let (cpu, disk) = match sample.get(&whole) {
             Some(counters) => {
@@ -204,8 +302,8 @@ impl Reader {
                 )
             }
         };
-        self.last = Some((now, sample));
-        (now, rates, cpu.map(|c| c as f32), disk)
+        self.last = Some((cpu_now, sample));
+        (rates, cpu.map(|c| c as f32), disk)
     }
 
     /// A process's details line: "<user> · started <when> · <command line>", the user only when
@@ -224,13 +322,35 @@ impl Reader {
 
     /// `expanded` holds the keys of the apps whose processes are shown.
     pub fn read(&mut self, interval: Duration, expanded: &HashSet<String>) -> io::Result<Snapshot> {
-        let capabilities = self.host.capabilities();
-        if !capabilities.splits_by_app {
+        if !self.host.capabilities().splits_by_app {
             return self.read_unsplit(interval);
         }
         let mem = self.host.memory()?;
-        let (now, rates, cpu_used, disk_per_s) =
-            self.rates(mem.apps.iter().flat_map(|a| &a.groups));
+        // Capture CPU's timestamp right after `memory()` (before any helper pipe wait): on
+        // Windows `memory()` already captured app CPU, whole-system CPU, and PDH whole disk, so
+        // up to 1 s of ETW pipe latency cannot skew CPU rates; on Linux `cpu_io` runs right here
+        // before `read_net()`.
+        let now = Instant::now();
+        let (rates, cpu_used, disk_per_s, traffic) = if cfg!(windows) {
+            let net_reading = self.read_net();
+            let app_disk_cached = net_reading.as_ref().is_some_and(|(_, cached, _)| *cached);
+            let (traffic, disk_now) = match net_reading {
+                Some((rates, _, at)) => (Some(rates), at),
+                None => (None, now),
+            };
+            let (rates, cpu_used, disk_per_s) = self.rates(
+                mem.apps.iter().flat_map(|a| &a.groups),
+                now,
+                disk_now,
+                app_disk_cached,
+            );
+            (rates, cpu_used, disk_per_s, traffic)
+        } else {
+            let (rates, cpu_used, disk_per_s) =
+                self.rates(mem.apps.iter().flat_map(|a| &a.groups), now, now, false);
+            let traffic = self.read_net().map(|(rates, _, _)| rates);
+            (rates, cpu_used, disk_per_s, traffic)
+        };
         // A sleeping NVIDIA GPU is idle: 0%, and no VRAM figure without waking it.
         let GpuReading {
             gpu,
@@ -239,7 +359,9 @@ impl Reader {
         } = self.read_gpu(interval);
         let igpu = self.host.igpu();
         let igpu_vram = vram_of_igpu(gpu.is_some() || asleep || unavailable, igpu.as_ref());
-        let traffic = self.read_net();
+        // Read after `net` and `cpu_io`: on Windows, `app_disk` follows whether the ETW helper
+        // answered this refresh.
+        let capabilities = self.host.capabilities();
 
         let rate = |group: &GroupKey| rates.get(group).copied().unwrap_or_default();
         // Processes are read only for expanded apps; one that folds up forgets its last sample.
@@ -332,8 +454,9 @@ impl Reader {
                             ram: p.ram,
                             swap: p.swap,
                             cpu: p.cpu_cores as f32,
-                            // Known per group only; an app of one group shows it on the app's row.
-                            disk_per_s: None,
+                            // Known per process when the helper counts disk (Windows ETW); None on
+                            // Linux, where cgroup `io.stat` is per group only.
+                            disk_per_s: traffic.as_ref().and_then(|t| t.process_disk(p.pid)),
                             net_per_s: traffic
                                 .as_ref()
                                 .map(|t| t.process(net_id(&group.group), p.pid)),
@@ -439,8 +562,9 @@ impl Reader {
     /// CPU and disk counters, which cover the whole system.
     fn read_unsplit(&mut self, interval: Duration) -> io::Result<Snapshot> {
         let totals = self.host.totals()?;
+        let taken = Instant::now();
         // The empty key: the whole system's counters.
-        let (taken, _, cpu_used, disk_per_s) = self.rates(&[GroupKey::default()]);
+        let (_, cpu_used, disk_per_s) = self.rates(&[GroupKey::default()], taken, taken, false);
         let GpuReading {
             gpu,
             asleep,
@@ -575,14 +699,17 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::time::Duration;
+    use std::collections::{BTreeMap, HashMap};
+    use std::time::{Duration, Instant};
 
-    use sebwatch_core::model::{Nvidia, NvidiaGpu, NvidiaUsage};
-
-    use super::{NetRates, home_as_tilde, nvml_due, sum_known};
+    use sebwatch_core::model::{
+        CpuIo, CpuIoSample, GroupKey, Nvidia, NvidiaGpu, NvidiaUsage, Rates,
+    };
     use sebwatch_core::net::Counters;
-    use std::collections::HashMap;
+
+    use super::{
+        NetRates, apply_app_disk_rates, home_as_tilde, net_rates_step, nvml_due, sum_known,
+    };
 
     #[test]
     fn a_burst_between_the_helpers_two_reads_counts_once_for_its_app() {
@@ -595,6 +722,7 @@ mod tests {
             generation: Some(1),
             groups: HashMap::from([(7, (group, 0))]),
             processes: HashMap::from([((7, 100), (process, 0))]),
+            ..Counters::default()
         };
         let answers = [
             answer(0, 0),
@@ -609,6 +737,129 @@ mod tests {
         let process: u64 = rates.iter().map(|r| r.process(Some(7), 100).0).sum();
         assert_eq!(app, 200 * MB);
         assert_eq!(process, 200 * MB);
+        assert_eq!(rates[0].process_disk(100), None);
+    }
+
+    #[test]
+    fn helper_disk_counters_yield_per_process_disk_rates() {
+        let prev = Counters {
+            version: "0.3.0".into(),
+            generation: Some(1),
+            disk: Some(HashMap::from([(10, (1000, 2000))])),
+            ..Counters::default()
+        };
+        let cur = Counters {
+            version: "0.3.0".into(),
+            generation: Some(1),
+            disk: Some(HashMap::from([(10, (5000, 4000)), (20, (600, 400))])),
+            ..Counters::default()
+        };
+        let rates = NetRates::between(&prev, &cur, 2.0);
+        // PID 10: (4000 read + 2000 write) / 2 s = 3000 B/s.
+        assert_eq!(rates.process_disk(10), Some(3000));
+        // PID 20: new since prev -> (600 + 400) / 2 s = 500 B/s.
+        assert_eq!(rates.process_disk(20), Some(500));
+        // Idle process not in disk map -> Some(0), not None.
+        assert_eq!(rates.process_disk(30), Some(0));
+    }
+
+    #[test]
+    fn cached_helper_reading_preserves_timestamps_across_recovery() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let t2 = t0 + Duration::from_secs(4);
+
+        // Network + per-process disk: 4000 bytes over 4 s with a cached tick at t1 must recover
+        // at 1000 B/s (4000 / 4 s), not 2000 B/s (4000 / 2 s).
+        let mut last_net = None;
+        let c0 = Counters {
+            version: "0.3.0".into(),
+            generation: Some(1),
+            groups: HashMap::from([(1, (1000, 0))]),
+            processes: HashMap::from([((1, 10), (1000, 0))]),
+            disk: Some(HashMap::from([(10, (1000, 0))])),
+            ..Counters::default()
+        };
+        let _ = net_rates_step(&mut last_net, c0.clone(), t0);
+
+        let mut c1_cached = c0;
+        c1_cached.cached = true;
+        let r1 = net_rates_step(&mut last_net, c1_cached, t1);
+        assert_eq!(r1.group(Some(1)), (0, 0));
+        assert_eq!(r1.process_disk(10), Some(0));
+
+        let c2 = Counters {
+            version: "0.3.0".into(),
+            generation: Some(1),
+            groups: HashMap::from([(1, (5000, 0))]),
+            processes: HashMap::from([((1, 10), (5000, 0))]),
+            disk: Some(HashMap::from([(10, (5000, 0))])),
+            ..Counters::default()
+        };
+        let r2 = net_rates_step(&mut last_net, c2, t2);
+        assert_eq!(r2.group(Some(1)), (1000, 0));
+        assert_eq!(r2.process_disk(10), Some(1000));
+
+        // Per-app disk: same 4000 bytes over 4 s with a cached tick at t1 must recover at
+        // 1000 B/s, while leaving whole-system disk untouched.
+        let app = GroupKey::from("exe:app.exe");
+        let whole = GroupKey::default();
+        let mut last_app_disk = None;
+        let sample = |app_bytes, whole_bytes| {
+            CpuIoSample::from([
+                (
+                    app.clone(),
+                    CpuIo {
+                        usage_usec: 0,
+                        io: Some((app_bytes, 0)),
+                    },
+                ),
+                (
+                    whole.clone(),
+                    CpuIo {
+                        usage_usec: 0,
+                        io: Some((whole_bytes, 0)),
+                    },
+                ),
+            ])
+        };
+
+        let mut rates0: BTreeMap<GroupKey, Rates> = BTreeMap::new();
+        apply_app_disk_rates(
+            &mut last_app_disk,
+            &sample(1000, 1000),
+            &mut rates0,
+            t0,
+            false,
+        );
+        assert_eq!(rates0[&app].io, Some((0.0, 0.0)));
+
+        let mut rates1 = BTreeMap::from([(
+            whole.clone(),
+            Rates {
+                cpu_cores: 0.0,
+                io: Some((500.0, 0.0)),
+            },
+        )]);
+        apply_app_disk_rates(
+            &mut last_app_disk,
+            &sample(1000, 2000),
+            &mut rates1,
+            t1,
+            true,
+        );
+        assert_eq!(rates1[&app].io, Some((0.0, 0.0)));
+        assert_eq!(rates1[&whole].io, Some((500.0, 0.0)));
+
+        let mut rates2 = BTreeMap::new();
+        apply_app_disk_rates(
+            &mut last_app_disk,
+            &sample(5000, 3000),
+            &mut rates2,
+            t2,
+            false,
+        );
+        assert_eq!(rates2[&app].io, Some((1000.0, 0.0)));
     }
 
     #[test]

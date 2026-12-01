@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::disk::{Folder, Mount, Progress, Space};
 use crate::host::Host;
 use crate::model::{
-    AppName, CLOSED_APPS, Capabilities, CpuIoSample, GroupKey, Igpu, IgpuAppUsage, IgpuUsage,
-    Labels, MemorySnapshot, Nvidia, NvidiaGpu, NvidiaUsage, ProcessRow, ProcessSample,
+    AppName, CLOSED_APPS, Capabilities, CpuIo, CpuIoSample, GroupKey, Igpu, IgpuAppUsage,
+    IgpuUsage, Labels, MemorySnapshot, Nvidia, NvidiaGpu, NvidiaUsage, ProcessRow, ProcessSample,
     SERVICE_ICON, Totals, Zswap,
 };
 use crate::net;
@@ -20,6 +20,7 @@ use super::cpu::{self, Cpu};
 use super::gpu::{self, Adapter, Card, GpuQuery};
 use super::memory::{self, Counters, Performance};
 use super::naming;
+use super::net::{self as win_net, EtwTracker};
 use super::ntprocess::{self, NtProcess};
 use super::pdh::{Lazy, Query};
 
@@ -41,8 +42,23 @@ pub struct Windows {
     disk: Lazy<Query>,
     /// The last disk counters read.
     disk_read: Option<(u64, u64)>,
+    /// Whole-system CPU (`GetSystemTimes`) and PDH disk captured alongside `refresh()` so a
+    /// subsequent ETW named-pipe wait cannot skew their timestamp relative to `cpu_now`.
+    whole_cpu_io: Option<CpuIo>,
+    /// Per-app and per-process disk and network counters from the `SebWatchHelper` ETW service.
+    etw: EtwTracker,
+    /// Tracks whether `etw` was already read in this refresh by `cpu_io` or `net` so whichever
+    /// runs second reuses the same snapshot without a second pipe round-trip.
+    etw_fresh: EtwFresh,
     /// `GetPerformanceInfo` as the last memory reading read it, for the page file and commit.
     perf: Option<Performance>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EtwFresh {
+    Stale,
+    FromCpuIo,
+    FromNet,
 }
 
 /// The GPUs and their counters; never built on a machine without a hardware GPU.
@@ -130,7 +146,30 @@ impl Windows {
         }
         self.groups = apps::group(&self.table, &extra);
         self.cpu.update(&self.table, &self.groups);
+        self.etw_fresh = EtwFresh::Stale;
         Ok(())
+    }
+
+    /// Reads the Windows ETW helper once per refresh regardless of whether `cpu_io` or `net` runs
+    /// first, while standalone loops calling only one of them always read fresh.
+    fn poll_etw(&mut self, caller: EtwFresh) {
+        let reuse = matches!(
+            (self.etw_fresh, caller),
+            (EtwFresh::FromCpuIo, EtwFresh::FromNet) | (EtwFresh::FromNet, EtwFresh::FromCpuIo)
+        );
+        if reuse {
+            self.etw_fresh = EtwFresh::Stale;
+            return;
+        }
+        let reading = win_net::read(win_net::PIPE);
+        self.etw.update(reading, &self.table, &self.groups);
+        self.etw_fresh = caller;
+    }
+
+    fn sample_whole_cpu_io(&mut self) -> Option<CpuIo> {
+        let read = self.disk.get(cpu::disk_query).and_then(cpu::disk);
+        let disk = cpu::disk_or_last(read, &mut self.disk_read);
+        cpu::busy().ok().map(|busy| cpu::cpu_io(busy, disk))
     }
 
     /// Every card's use, read anew unless the last reading is from this refresh.
@@ -241,10 +280,6 @@ fn windowed(path: &str) -> bool {
     read.is_ok() && apps::windowed(&head) == Some(true)
 }
 
-fn unsupported() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, "not read on Windows yet")
-}
-
 impl Host for Windows {
     const LABELS: Labels = Labels {
         swap: "Page file",
@@ -267,6 +302,9 @@ impl Host for Windows {
             cpu: Cpu::default(),
             disk: Lazy::NotBuilt,
             disk_read: None,
+            whole_cpu_io: None,
+            etw: EtwTracker::default(),
+            etw_fresh: EtwFresh::Stale,
             perf: None,
         }
     }
@@ -276,8 +314,7 @@ impl Host for Windows {
             splits_by_app: !self.pdh.failed(),
             app_swap_and_cache: false,
             app_cpu: true,
-            // Until the ETW helper reads it (#124).
-            app_disk: false,
+            app_disk: self.etw.available(),
             processes: true,
         }
     }
@@ -288,6 +325,7 @@ impl Host for Windows {
         self.pdh.get(Counters::new)?;
         let _ = self.disk.get(cpu::disk_query);
         self.refresh()?;
+        self.whole_cpu_io = self.sample_whole_cpu_io();
         let perf = *self.perf.insert(memory::performance()?);
         let system = self.pdh.get(Counters::new)?.system(&perf)?;
         Ok(memory::snapshot(&self.table, &self.groups, &system))
@@ -297,6 +335,7 @@ impl Host for Windows {
     fn totals(&mut self) -> io::Result<Totals> {
         let _ = self.disk.get(cpu::disk_query);
         self.refresh()?;
+        self.whole_cpu_io = self.sample_whole_cpu_io();
         let perf = *self.perf.insert(memory::performance()?);
         Ok(Totals {
             total: perf.total,
@@ -324,14 +363,23 @@ impl Host for Windows {
         None
     }
 
-    /// The groups' CPU from the last table, without disk counters, and always the whole
-    /// system's CPU and disk under the empty key. The disk query is built by the last reading.
+    /// The groups' CPU from the last table, their disk counters from the ETW helper when it is
+    /// running, and always the whole system's CPU and PDH disk under the empty key. The disk
+    /// query is built by the last reading.
     fn cpu_io<'a>(&mut self, groups: impl IntoIterator<Item = &'a GroupKey>) -> CpuIoSample {
+        self.poll_etw(EtwFresh::FromCpuIo);
         let mut sample = self.cpu.sample(groups);
-        let read = self.disk.get(cpu::disk_query).and_then(cpu::disk);
-        let disk = cpu::disk_or_last(read, &mut self.disk_read);
-        if let Ok(busy) = cpu::busy() {
-            sample.insert(GroupKey::default(), cpu::cpu_io(busy, disk));
+        if self.etw.available() {
+            for (group, counters) in &mut sample {
+                counters.io = self.etw.disk(group);
+            }
+        }
+        if let Some(whole) = self
+            .whole_cpu_io
+            .take()
+            .or_else(|| self.sample_whole_cpu_io())
+        {
+            sample.insert(GroupKey::default(), whole);
         }
         sample
     }
@@ -429,11 +477,12 @@ impl Host for Windows {
     }
 
     fn net(&mut self) -> io::Result<net::Counters> {
-        Err(unsupported())
+        self.poll_etw(EtwFresh::FromNet);
+        self.etw.net()
     }
 
-    fn net_id(&self, _group: &GroupKey) -> Option<u64> {
-        None
+    fn net_id(&self, group: &GroupKey) -> Option<u64> {
+        self.etw.net_id(group)
     }
 
     fn mounts() -> Vec<Mount> {
