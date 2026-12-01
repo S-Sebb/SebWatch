@@ -133,12 +133,6 @@ public static class SebWatchUia {
         [PreserveSig] int Toggle();
     }
 
-    [ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IUIAutomationExpandCollapsePattern {
-        [PreserveSig] int Expand();
-        [PreserveSig] int Collapse();
-    }
-
     public sealed class NodeInfo {
         public int Depth;
         public string ControlType;
@@ -181,12 +175,16 @@ public static class SebWatchUia {
     private const int UIA_ToggleToggleStatePropertyId = 30086;
     private const int UIA_FullDescriptionPropertyId = 30159;
 
-    public static IUIAutomation CreateAutomation() {
-        Type t = Type.GetTypeFromCLSID(new Guid("e22ad333-b25f-460c-83d0-0581107395c9"));
-        if (t == null) {
-            t = Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e"));
+    private static readonly IUIAutomation Uia = CreateAutomation();
+
+    private static IUIAutomation CreateAutomation() {
+        try {
+            Type t8 = Type.GetTypeFromCLSID(new Guid("e22ad333-b25f-460c-83d0-0581107395c9"));
+            return (IUIAutomation)Activator.CreateInstance(t8);
+        } catch (COMException) {
+            Type t = Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e"));
+            return (IUIAutomation)Activator.CreateInstance(t);
         }
-        return (IUIAutomation)Activator.CreateInstance(t);
     }
 
     private static string ControlTypeName(int id) {
@@ -261,14 +259,14 @@ public static class SebWatchUia {
         return string.Join(".", ids);
     }
 
-    public static List<NodeInfo> Walk(IUIAutomation uia, IntPtr hwnd) {
+    public static List<NodeInfo> Walk(IntPtr hwnd) {
         List<NodeInfo> flat = new List<NodeInfo>();
         IUIAutomationElement root;
-        if (uia.ElementFromHandle(hwnd, out root) != 0 || root == null) {
+        if (Uia.ElementFromHandle(hwnd, out root) != 0 || root == null) {
             return flat;
         }
         IUIAutomationTreeWalker walker;
-        if (uia.get_ControlViewWalker(out walker) != 0 || walker == null) {
+        if (Uia.get_ControlViewWalker(out walker) != 0 || walker == null) {
             return flat;
         }
         WalkNode(walker, root, 0, null, flat);
@@ -403,7 +401,6 @@ public static class SebWatchUia {
 $ellipsis = [char]0x2026
 $script:status = 0
 $script:nodes = @()
-$uia = [SebWatchUia]::CreateAutomation()
 
 function Check([string]$name, [bool]$ok, [string]$why) {
     if ($ok) {
@@ -415,16 +412,14 @@ function Check([string]$name, [bool]$ok, [string]$why) {
 }
 
 function Dump-Tree([IntPtr]$hwnd) {
-    $list = [SebWatchUia]::Walk($uia, $hwnd)
+    $list = [SebWatchUia]::Walk($hwnd)
     $script:nodes = @($list)
     $text = [SebWatchUia]::FormatTree($list)
     [IO.File]::WriteAllText($TreePath, $text, (New-Object Text.UTF8Encoding($false)))
 }
 
 function Get-AppRows {
-    @($script:nodes | Where-Object {
-        $_.ControlType -eq 'ListItem' -and $_.Description -like '*RAM in use*'
-    })
+    Get-ListItems 'Apps'
 }
 
 function Get-Buttons {
@@ -488,8 +483,16 @@ function Select-AppRow([IntPtr]$hwnd, [int]$index) {
     $false
 }
 
+# Fail clearly if another SebWatch instance is already running in this session (single-instance mutex).
+$existing = @(Get-Process -Name 'sebwatch' -ErrorAction SilentlyContinue)
+if ($existing.Count -gt 0) {
+    $pids = ($existing | ForEach-Object { $_.Id }) -join ', '
+    Write-Output "FAIL already running: close existing sebwatch.exe before running this check (PIDs: $pids)"
+    exit 1
+}
+
 # Isolate APPDATA and LOCALAPPDATA so this run never touches a user's settings or caches.
-$tempHome = Join-Path ([IO.Path]::GetTempPath()) "sebwatch-a11y-$PID"
+$tempHome = Join-Path ([IO.Path]::GetTempPath()) ("sebwatch-a11y-" + [guid]::NewGuid().ToString('N'))
 $tempRoaming = Join-Path $tempHome 'roaming'
 $tempLocal = Join-Path $tempHome 'local'
 New-Item -ItemType Directory -Path $tempRoaming, $tempLocal -Force | Out-Null
@@ -578,8 +581,9 @@ try {
     Check 'column headers match Windows capabilities, Name first' $headersOk "headers=$($headerNames -join ', '); CPU about='$($headerAbout['CPU (cores)'])'"
 
     # 4. Bar sections: Memory bar segments exist; only clickable segments expose InvokePattern.
-    $segments = @($script:nodes | Where-Object { $_.ControlType -eq 'ListItem' -and $_.Description -like '*% of*' })
     $memSegments = Get-ListItems 'Memory'
+    $pageSegments = Get-ListItems 'Page file'
+    $barSegments = @($memSegments) + @($pageSegments)
     $segOk = $memSegments.Count -ge 3 -and (@($memSegments | Where-Object { -not $_.Name -or -not $_.Description }).Count -eq 0)
     Check 'memory bar segments have names and descriptions' $segOk "count=$($memSegments.Count)"
 
@@ -588,12 +592,18 @@ try {
         'Closed apps (cache)', 'Kernel, drivers and unattributed',
         'Used, not split by app', 'Driver and other', 'Used swap', 'In use'
     )
-    $acting = @($segments | Where-Object { $_.HasInvoke } | ForEach-Object { $_.Name } | Select-Object -Unique)
+    $acting = @($barSegments | Where-Object { $_.HasInvoke } | ForEach-Object { $_.Name } | Select-Object -Unique)
     $inertActing = @($acting | Where-Object { $inert -contains $_ })
-    Check 'only clickable bar sections expose InvokePattern' ($acting.Count -gt 0 -and $inertActing.Count -eq 0) "invokable=$($acting -join ', '); inert=$($inertActing -join ', ')"
+    $rowNames = @($rows | ForEach-Object { $_.Name })
+    $unknownActing = @($acting | Where-Object {
+        if ($_ -eq 'Other apps') { return $false }
+        $segPrefix = $_.TrimEnd($ellipsis)
+        (@($rowNames | Where-Object { $_.StartsWith($segPrefix) }).Count -eq 0)
+    })
+    Check 'only clickable bar sections expose InvokePattern' ($acting.Count -gt 0 -and $inertActing.Count -eq 0 -and $unknownActing.Count -eq 0) "invokable=$($acting -join ', '); inert=$($inertActing -join ', '); unmatched=$($unknownActing -join ', ')"
 
     # 5. App rows have names, values, collapsed state, and survive a refresh.
-    $rowsOk = $rows.Count -gt 3 -and (@($rows | Where-Object { -not $_.Name }).Count -eq 0)
+    $rowsOk = $rows.Count -gt 3 -and (@($rows | Where-Object { -not $_.Name -or $_.Description -notlike '*RAM in use*' }).Count -eq 0)
     Check 'rows have names and values' $rowsOk "count=$($rows.Count)"
 
     $collapsedOk = (@($rows | Where-Object {
@@ -602,17 +612,40 @@ try {
     $firstRowInfo = if ($rows.Count -gt 0) { "name='$($rows[0].Name)' desc='$($rows[0].Description)' expand=$($rows[0].ExpandCollapseState) sel=$($rows[0].HasSelectionItem)" } else { 'none' }
     Check 'app rows expose collapsed state and selection pattern' $collapsedOk $firstRowInfo
 
-    $beforeIds = @($rows | Where-Object { $_.RuntimeId } | ForEach-Object { $_.RuntimeId })
+    $beforeByName = @{}
+    $beforeCounts = @{}
+    foreach ($r in $rows) {
+        if ($r.Name) {
+            if ($beforeCounts.ContainsKey($r.Name)) { $beforeCounts[$r.Name]++ } else { $beforeCounts[$r.Name] = 1 }
+            $beforeByName[$r.Name] = $r.RuntimeId
+        }
+    }
     Start-Sleep -Milliseconds 2500
     Dump-Tree $hwnd
     $rows = Get-AppRows
-    $afterIds = @($rows | Where-Object { $_.RuntimeId } | ForEach-Object { $_.RuntimeId })
-    $kept = @($beforeIds | Where-Object { $afterIds -contains $_ }).Count
-    $expectedKept = [Math]::Min($beforeIds.Count, $afterIds.Count)
-    Check 'rows keep their UIA identities across a refresh' ($expectedKept -gt 0 -and $kept -eq $expectedKept) "$kept of $expectedKept kept"
+    $afterByName = @{}
+    $afterCounts = @{}
+    foreach ($r in $rows) {
+        if ($r.Name) {
+            if ($afterCounts.ContainsKey($r.Name)) { $afterCounts[$r.Name]++ } else { $afterCounts[$r.Name] = 1 }
+            $afterByName[$r.Name] = $r.RuntimeId
+        }
+    }
+    $surviving = 0
+    $kept = 0
+    foreach ($k in $beforeByName.Keys) {
+        if ($beforeCounts[$k] -eq 1 -and $afterByName.ContainsKey($k) -and $afterCounts[$k] -eq 1) {
+            $surviving++
+            if ($beforeByName[$k] -and $beforeByName[$k] -eq $afterByName[$k]) {
+                $kept++
+            }
+        }
+    }
+    Check 'rows keep their UIA identities across a refresh' ($surviving -gt 0 -and $kept -eq $surviving) "$kept of $surviving surviving rows kept their RuntimeId"
 
     # 6. Row selection via UIA: selects without expanding, End/Kill name it, kept across refresh.
     $pickedName = $null
+    $pickedId = $null
     $maxTry = [Math]::Min(15, $rows.Count)
     for ($i = 0; $i -lt $maxTry; $i++) {
         $candidate = $rows[$i].Name
@@ -627,6 +660,7 @@ try {
             $selectedRows = @(Get-AppRows | Where-Object { $_.IsSelected })
             if ($selectedRows.Count -eq 1) {
                 $pickedName = $selectedRows[0].Name
+                $pickedId = $selectedRows[0].RuntimeId
                 break
             }
         }
@@ -653,22 +687,24 @@ try {
 
     Start-Sleep -Milliseconds 3500
     Dump-Tree $hwnd
-    $selectedAfter = @(Get-AppRows | Where-Object { $_.IsSelected } | ForEach-Object { $_.Name })
-    Check 'selection stays on the row across a refresh' ($selectedAfter.Count -eq 1 -and $selectedAfter[0] -eq $pickedName) "selected=$($selectedAfter -join ', '), expected='$pickedName'"
+    $selectedAfter = @(Get-AppRows | Where-Object { $_.IsSelected })
+    $selectedAfterNames = @($selectedAfter | ForEach-Object { $_.Name })
+    $selectedAfterId = if ($selectedAfter.Count -eq 1) { $selectedAfter[0].RuntimeId } else { '' }
+    $keptSelection = ($selectedAfter.Count -eq 1) -and ($selectedAfter[0].Name -eq $pickedName) -and ($pickedId -and $selectedAfterId -eq $pickedId)
+    Check 'selection stays on the row across a refresh' $keptSelection "selected=$($selectedAfterNames -join ', '), expected='$pickedName', idBefore='$pickedId', idAfter='$selectedAfterId'"
 
     # 7. Kill confirmation: opens with Cancel focused, bar section ignored under dialog, Cancel dismisses.
-    [void][SebWatchUia]::SetForegroundWindow($hwnd)
+    $fgOk = [SebWatchUia]::SetForegroundWindow($hwnd)
     $invokedKill = Invoke-Button $hwnd $killKey
     Start-Sleep -Milliseconds 800
     Dump-Tree $hwnd
     $btns = Get-Buttons
     $dialogOk = $invokedKill -and $btns.ContainsKey('Kill') -and $btns.ContainsKey('Cancel') -and $btns['Cancel'].HasFocus
-    Check 'Kill asks first with Cancel focused' $dialogOk "invoked=$invokedKill, hasKill=$($btns.ContainsKey('Kill')), hasCancel=$($btns.ContainsKey('Cancel')), cancelFocused=$($btns['Cancel'].HasFocus)"
+    Check 'Kill asks first with Cancel focused' $dialogOk "fg=$fgOk, invoked=$invokedKill, hasKill=$($btns.ContainsKey('Kill')), hasCancel=$($btns.ContainsKey('Cancel')), cancelFocused=$($btns['Cancel'].HasFocus)"
 
     # Invoking another bar section while the Kill dialog is open must not change the target app.
-    $otherSeg = $script:nodes | Where-Object {
-        $_.ControlType -eq 'ListItem' -and $_.Description -like '*% of*' -and $_.HasInvoke `
-            -and ($inert -notcontains $_.Name) -and $_.Name -ne 'Other apps' `
+    $otherSeg = (Get-ListItems 'Memory') | Where-Object {
+        $_.HasInvoke -and ($inert -notcontains $_.Name) -and $_.Name -ne 'Other apps' `
             -and -not $pickedName.StartsWith($_.Name.TrimEnd($ellipsis))
     } | Select-Object -First 1
     $otherSegName = if ($otherSeg) { $otherSeg.Name } else { $null }
@@ -679,6 +715,8 @@ try {
         $endNow = (Get-Buttons).Keys | Where-Object { $_ -like 'End *' } | Select-Object -First 1
         $endNowSuffix = if ($endNow) { $endNow.Substring(4).TrimEnd($ellipsis) } else { '' }
         Check 'a bar section does nothing under the Kill dialog' ($null -ne $endNow -and $pickedName.StartsWith($endNowSuffix)) "invoked='$otherSegName', endNow='$endNow'"
+    } else {
+        Check 'a bar section does nothing under the Kill dialog' $false "no clickable Memory bar segment other than '$pickedName'"
     }
 
     $invokedCancel = Invoke-Button $hwnd 'Cancel'
@@ -690,8 +728,8 @@ try {
 
     # Invoking an app bar section outside the dialog selects that app's row.
     if ($otherSegName) {
-        $segNode = $script:nodes | Where-Object {
-            $_.ControlType -eq 'ListItem' -and $_.Description -like '*% of*' -and $_.HasInvoke -and $_.Name -eq $otherSegName
+        $segNode = (Get-ListItems 'Memory') | Where-Object {
+            $_.HasInvoke -and $_.Name -eq $otherSegName
         } | Select-Object -First 1
         if ($segNode) {
             try { [void][SebWatchUia]::Invoke($segNode) } catch { }
@@ -700,7 +738,11 @@ try {
             $selectedSeg = @(Get-AppRows | Where-Object { $_.IsSelected } | ForEach-Object { $_.Name })
             $prefix = $otherSegName.TrimEnd($ellipsis)
             Check 'invoking a bar section selects its app row' ($selectedSeg.Count -eq 1 -and $selectedSeg[0].StartsWith($prefix)) "invoked='$otherSegName', selected=$($selectedSeg -join ', ')"
+        } else {
+            Check 'invoking a bar section selects its app row' $false "segment '$otherSegName' not found after dismissing Kill dialog"
         }
+    } else {
+        Check 'invoking a bar section selects its app row' $false "no clickable Memory bar segment other than '$pickedName'"
     }
 
     # 8. Pause / Resume: Pause turns into Resume with Paused banner; Resume returns to Pause.
@@ -749,7 +791,7 @@ try {
     $env:APPDATA = $origAppData
     $env:LOCALAPPDATA = $origLocalAppData
     if ($proc -and -not $proc.HasExited) {
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        try { $proc.Kill() } catch { }
         try { [void]$proc.WaitForExit(5000) } catch { }
     }
     if (Test-Path $tempHome) {

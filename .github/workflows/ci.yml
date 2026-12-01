@@ -49,6 +49,7 @@ jobs:
         run: cargo run -p sebwatch-core --example windows_gpu 3
       # What a screen reader sees on Windows: dumps and checks the live UIA tree.
       - name: UIA accessibility
+        timeout-minutes: 5
         shell: powershell
         run: |
           cargo build -p sebwatch
