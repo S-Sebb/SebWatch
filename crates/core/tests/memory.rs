@@ -104,12 +104,17 @@ fn fixture_sums_exactly_to_mem_total() {
     assert_eq!(m.available, 71_680);
     // Zswap is 2048 bytes; the apps hold 1200 of it in their RAM in use.
     assert_eq!(m.zswap_pool, 848);
-    // The exited scope's 300 and user.slice's own 100 of reclaimable slab.
-    assert_eq!(m.kernel_caches, 400);
-    assert_eq!(m.kernel_and_drivers, 102_400 - 51_200 - 30_200 - 848);
+    // File cache system-wide is Active(file) 6 + Inactive(file) 2 + KReclaimable 1 KiB; the
+    // apps' 7_950 of it is theirs, the rest no group is charged for.
+    assert_eq!(m.system_caches, 9 * 1024 - 7_950);
+    assert_eq!(m.kernel_caches, 1024);
+    assert_eq!(
+        m.kernel_and_drivers,
+        102_400 - 51_200 - 30_200 - 848 - m.system_caches
+    );
     let apps_sum: u64 = m.apps.iter().map(|a| a.ram + a.file_cache).sum();
     assert_eq!(
-        apps_sum + m.free + m.zswap_pool + m.kernel_and_drivers,
+        apps_sum + m.free + m.zswap_pool + m.system_caches + m.kernel_and_drivers,
         m.total
     );
     let proc = fixtures.join("proc");
@@ -148,7 +153,7 @@ fn parts_that_claim_more_than_mem_total_take_it_off_free_then_file_cache() {
         let caches: Vec<u64> = m.apps.iter().map(|a| a.file_cache).collect();
         (parts, m.free, caches, m.kernel_caches)
     };
-    // Free covers the excess; the closed apps' 400 of kernel caches are still named.
+    // Free covers the excess; KReclaimable is still named.
     let excess = 80 * 1024 + 26_050 + 848 + 4_150 - 102_400;
     assert_eq!(
         over(100, 80),
@@ -156,7 +161,7 @@ fn parts_that_claim_more_than_mem_total_take_it_off_free_then_file_cache() {
             102_400,
             80 * 1024 - excess,
             vec![2_000, 0, 450, 1_700, 3_800],
-            400
+            1024
         )
     );
     // It doesn't: the rest comes off the biggest file cache; the closed apps keep theirs. Which
@@ -195,9 +200,46 @@ fn reclaimable_slab_is_capped_per_group_and_the_rest_is_file_cache_too() {
     assert_eq!((app.ram, app.file_cache), (100 * 1024, 200 * 1024));
     // SReclaimable is 1200 KiB, 200 KiB of it charged to the app: the other 1000 KiB is file
     // cache too, not kernel.
+    // No KReclaimable (before Linux 4.20): SReclaimable stands in.
     assert_eq!(m.system_caches, 1000 * 1024);
     assert_eq!(m.kernel_caches, 1200 * 1024);
     assert_eq!(m.kernel_and_drivers, (10_000 - 1_000 - 300 - 1_000) * 1024);
+}
+
+#[test]
+fn page_cache_and_reclaimable_kernel_memory_no_group_is_charged_for_are_file_cache() {
+    // #166: the root group's page cache and reclaimable kernel memory outside the slab are
+    // freed on their own like the apps' file cache: File cache, not Kernel, drivers and
+    // unattributed.
+    let read_with = |page_cache_kb: u64, k_reclaimable_kb: u64| {
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures = escaped_fixture(dir.path());
+        let meminfo = fixtures.join("proc/meminfo");
+        let text = std::fs::read_to_string(&meminfo)
+            .unwrap()
+            .replace(
+                "Active(file):          6 kB",
+                &format!("Active(file): {page_cache_kb} kB"),
+            )
+            .replace(
+                "KReclaimable:          1 kB",
+                &format!("KReclaimable: {k_reclaimable_kb} kB"),
+            );
+        std::fs::write(&meminfo, text).unwrap();
+        let m = read(&fixtures.join("cgroup"), &fixtures.join("proc")).unwrap();
+        let apps: u64 = m.apps.iter().map(|a| a.ram + a.file_cache).sum();
+        let parts = apps + m.free + m.zswap_pool + m.system_caches + m.kernel_and_drivers;
+        assert_eq!(parts, m.total);
+        (m.system_caches, m.kernel_and_drivers, m.kernel_caches)
+    };
+    let (caches, kernel, _) = read_with(6, 1);
+    // 4 KiB more page cache in the root group, and 2 KiB of reclaimable kernel memory outside
+    // the slab: both move from Kernel to File cache.
+    assert_eq!(read_with(10, 1), (caches + 4096, kernel - 4096, 1024));
+    assert_eq!(read_with(6, 3), (caches + 2048, kernel - 2048, 3 * 1024));
+    // More than the remainder: File cache takes all of it, Kernel stops at 0.
+    let (caches, kernel, _) = read_with(100, 1);
+    assert_eq!((kernel, caches), (0, 102_400 - 51_200 - 30_200 - 848));
 }
 
 #[test]
@@ -230,13 +272,13 @@ fn totals_come_from_meminfo_and_errors_name_the_file() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("meminfo"),
-        "MemTotal: 100 kB\nMemFree: 10 kB\nActive(file): 20 kB\nInactive(file): 5 kB\nSReclaimable: 3 kB\nZswap: 1 kB\n",
+        "MemTotal: 100 kB\nMemFree: 10 kB\nActive(file): 20 kB\nInactive(file): 5 kB\nSReclaimable: 3 kB\nKReclaimable: 4 kB\nZswap: 1 kB\n",
     )
     .unwrap();
     let t = totals(&dir).unwrap();
     assert_eq!(
-        (t.total, t.free, t.file_cache, t.zswap_pool),
-        (100 * 1024, 10 * 1024, 28 * 1024, 1024)
+        (t.total, t.free, t.file_cache, t.kernel_caches, t.zswap_pool),
+        (100 * 1024, 10 * 1024, 29 * 1024, 4 * 1024, 1024)
     );
     std::fs::remove_file(dir.join("meminfo")).unwrap();
     let error = read(&dir, &dir).unwrap_err().to_string();

@@ -4,3 +4,6 @@ MemAvailable:         70 kB
 SwapTotal:          1000 kB
 Zswap:                 2 kB
 Zswapped:             10 kB
+Active(file):          6 kB
+Inactive(file):        2 kB
+KReclaimable:          1 kB
