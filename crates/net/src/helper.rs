@@ -92,7 +92,7 @@ fn serve(listener: UnixListener) -> io::Result<()> {
             generation: Some(counter.generation()?),
             groups: counter.groups()?.into_iter().collect::<HashMap<_, _>>(),
             processes,
-            disk: None,
+            ..Counters::default()
         };
         // The socket is open to every user: one that stops reading mustn't stall the others.
         // A client that went away is no reason to stop either.

@@ -7,10 +7,11 @@
 //! `sebwatch-net 1 <helper version>`, then `generation <id>`, which changes when the counters
 //! start over from zero, optional `capabilities disk`, then one line per key:
 //! `group <id> <received> <sent>`, `process <pid> <group id> <received> <sent>` (the group its
-//! sockets belong to; `0` when the helper counts by PID without groups), and
-//! `disk <pid> <read> <write>`; the last line is `end`, so a cut-off answer shows. The app turns
-//! two answers into rates. A group's id is whatever the OS groups an app's processes by; on Linux,
-//! the cgroup directory's inode number.
+//! sockets belong to; `0` when the helper counts by PID without groups), `disk <pid> <read>
+//! <write>`, and optional `pid_gen <pid> <gen>` (monotonic per-PID generation incremented on PID
+//! reuse); the last line is `end`, so a cut-off answer shows. The app turns two answers into
+//! rates. A group's id is whatever the OS groups an app's processes by; on Linux, the cgroup
+//! directory's inode number.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -36,6 +37,12 @@ pub struct Counters {
     /// Cumulative disk bytes read and written per PID, when the helper counts disk I/O (Windows
     /// ETW). `None` when the helper counts network only (Linux, which reads cgroup `io.stat`).
     pub disk: Option<HashMap<u32, Bytes>>,
+    /// Per-PID lifetime generation (incremented when a PID is reused, e.g. on Windows ETW
+    /// `Process Start`). Empty on Linux; omitted from wire output when empty.
+    pub pid_gen: HashMap<u32, u64>,
+    /// True when the client is reusing cached counters across a tolerated transient read failure;
+    /// callers should keep the previous rate timestamp so recovery doesn't spike. Not on the wire.
+    pub cached: bool,
 }
 
 impl Counters {
@@ -57,6 +64,9 @@ impl Counters {
             for (pid, (read, write)) in disk {
                 text += &format!("disk {pid} {read} {write}\n");
             }
+        }
+        for (pid, generation) in &self.pid_gen {
+            text += &format!("pid_gen {pid} {generation}\n");
         }
         text + "end\n"
     }
@@ -114,6 +124,12 @@ impl Counters {
                             .insert(pid, (read, write));
                     }
                 }
+                (Some(&"pid_gen"), 3) => {
+                    let pid = words[1].parse::<u32>().ok();
+                    if let (Some(pid), Some(generation)) = (pid, number(2)) {
+                        counters.pid_gen.insert(pid, generation);
+                    }
+                }
                 _ => {}
             }
         }
@@ -157,25 +173,30 @@ mod tests {
             groups: HashMap::from([(4026, (10, 20)), (7, (0, 1))]),
             processes: HashMap::from([((4026, 1234), (5, 6))]),
             disk: None,
+            pid_gen: HashMap::new(),
+            cached: false,
         };
         let text = counters.format();
         assert!(text.ends_with("\nend\n"));
         assert!(!text.contains("capabilities"));
         assert!(!text.contains("disk "));
-        let text = text + "future 1 2 3\ngroup x 1 2\nprocess 9 1 2\ndisk bad 1 2\n";
+        assert!(!text.contains("pid_gen "));
+        let text = text + "future 1 2 3\ngroup x 1 2\nprocess 9 1 2\ndisk bad 1 2\npid_gen x 1\n";
         assert_eq!(Counters::parse(&text), counters);
         // Protocol 12 isn't protocol 1.
         assert_eq!(Counters::parse("sebwatch-net 12 0.9.0\n").version, "");
     }
 
     #[test]
-    fn disk_counters_round_trip_including_idle_helper() {
+    fn disk_and_pid_gen_round_trip_including_idle_helper() {
         let with_disk = Counters {
             version: "0.3.0".into(),
             generation: Some(9),
             groups: HashMap::new(),
             processes: HashMap::from([((0, 420), (100, 200))]),
             disk: Some(HashMap::from([(420, (4096, 8192)), (512, (0, 512))])),
+            pid_gen: HashMap::from([(420, 7), (512, 12)]),
+            cached: false,
         };
         let text = with_disk.format();
         assert_eq!(Counters::parse_complete(&text).unwrap(), with_disk);
@@ -187,6 +208,8 @@ mod tests {
             groups: HashMap::new(),
             processes: HashMap::new(),
             disk: Some(HashMap::new()),
+            pid_gen: HashMap::new(),
+            cached: false,
         };
         let text = idle.format();
         assert_eq!(Counters::parse_complete(&text).unwrap(), idle);

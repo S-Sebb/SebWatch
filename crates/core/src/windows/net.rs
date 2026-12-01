@@ -39,6 +39,9 @@ pub struct EtwTracker {
     seen_net: HashMap<(u32, u64), Bytes>,
     /// Last raw helper disk counters per live process `(pid, create_time)`.
     seen_disk: HashMap<(u32, u64), Bytes>,
+    /// Last helper `pid_gen` observed for each live process `(pid, create_time)`: detects PID
+    /// reuse that happened in the helper between the process-table read and the pipe snapshot.
+    seen_pid_gen: HashMap<(u32, u64), u64>,
     /// Last group of each live process `(pid, create_time)` so a child exiting between refreshes
     /// has its final retained delta folded into its surviving app once.
     seen_group: HashMap<(u32, u64), GroupKey>,
@@ -47,11 +50,13 @@ pub struct EtwTracker {
     /// Monotonic cumulative disk counters per live group (never drops on child exit or helper
     /// restart).
     group_disk: HashMap<GroupKey, Bytes>,
-    /// Identity-aware monotonic net counters per live `(group_id, pid)` so PID reuse in the same
-    /// group never subtracts the exited process's higher counter.
+    /// Monotonic per-process net counters keyed by `(group_id, pid)`, fed only by
+    /// `(pid, create_time, pid_gen)`-verified deltas so PID reuse never subtracts an exited
+    /// process's higher counter.
     proc_net: HashMap<(u64, u32), Bytes>,
-    /// Identity-aware monotonic disk counters per live `pid` so PID reuse never subtracts the
-    /// exited process's higher counter.
+    /// Monotonic per-process disk counters keyed by `pid`, fed only by
+    /// `(pid, create_time, pid_gen)`-verified deltas so PID reuse never subtracts an exited
+    /// process's higher counter.
     proc_disk: HashMap<u32, Bytes>,
     /// Output generation emitted in [`Counters::generation`]; increments on every helper restart
     /// or reconnect so callers treat that answer as a new baseline.
@@ -111,6 +116,9 @@ impl EtwTracker {
             if self.available {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 if self.consecutive_failures < MAX_TRANSIENT_FAILURES {
+                    if let Some(last) = &mut self.last_net {
+                        last.cached = true;
+                    }
                     return;
                 }
             }
@@ -126,6 +134,7 @@ impl EtwTracker {
             self.out_generation = self.out_generation.wrapping_add(1).max(1);
             self.seen_net.clear();
             self.seen_disk.clear();
+            self.seen_pid_gen.clear();
             self.seen_group.clear();
             self.group_net.clear();
             self.proc_net.clear();
@@ -134,6 +143,7 @@ impl EtwTracker {
 
         let mut next_seen_net = HashMap::with_capacity(table.len());
         let mut next_seen_disk = HashMap::with_capacity(table.len());
+        let mut next_seen_pid_gen = HashMap::with_capacity(table.len());
         let mut next_seen_group = HashMap::with_capacity(table.len());
         let mut live_keys: HashSet<(u32, u64)> = HashSet::with_capacity(table.len());
         let mut live_pids: HashSet<u32> = HashSet::with_capacity(table.len());
@@ -147,6 +157,7 @@ impl EtwTracker {
             live_pids.insert(p.pid);
             let cur_net = raw_net_for_pid(&raw, p.pid);
             let cur_disk = raw_disk_for_pid(&raw, p.pid);
+            let cur_gen = raw_pid_gen(&raw, p.pid);
 
             if let Some(group) = groups.get(&p.pid) {
                 live_groups.insert(group.clone());
@@ -159,7 +170,15 @@ impl EtwTracker {
                 let g_net = self.group_net.entry(group.clone()).or_default();
                 let g_disk = self.group_disk.entry(group.clone()).or_default();
 
-                if !restarted {
+                // If `pid_gen` changed for an existing `(pid, create_time)`, the helper already
+                // saw `ProcessStart` for a new occupant of `pid` between our table read and pipe
+                // read: skip delta so the new process's bytes are not credited to the old one.
+                let recycled_mid_read = self
+                    .seen_pid_gen
+                    .get(&key)
+                    .is_some_and(|&prev_gen| prev_gen != cur_gen);
+
+                if !restarted && !recycled_mid_read {
                     let prev_net = self.seen_net.get(&key).copied().unwrap_or_default();
                     let dn = (
                         cur_net.0.saturating_sub(prev_net.0),
@@ -190,16 +209,22 @@ impl EtwTracker {
 
             next_seen_net.insert(key, cur_net);
             next_seen_disk.insert(key, cur_disk);
+            next_seen_pid_gen.insert(key, cur_gen);
         }
 
         // Fold final deltas from recently exited children whose PIDs are still inside the
-        // helper's exit-retention window (and have not yet been reused) into their surviving app.
+        // helper's exit-retention window (and whose `pid_gen` proves the PID has not been reused)
+        // into their surviving app once.
         if !restarted {
             for (key @ (pid, _), group) in &self.seen_group {
                 if live_keys.contains(key)
                     || live_pids.contains(pid)
                     || !live_groups.contains(group)
                 {
+                    continue;
+                }
+                let prev_gen = self.seen_pid_gen.get(key).copied().unwrap_or(0);
+                if raw_pid_gen(&raw, *pid) != prev_gen {
                     continue;
                 }
                 let prev_net = self.seen_net.get(key).copied().unwrap_or_default();
@@ -223,6 +248,7 @@ impl EtwTracker {
 
         self.seen_net = next_seen_net;
         self.seen_disk = next_seen_disk;
+        self.seen_pid_gen = next_seen_pid_gen;
         self.seen_group = next_seen_group;
         self.group_ids.retain(|g, _| live_groups.contains(g));
         self.group_net.retain(|g, _| live_groups.contains(g));
@@ -243,6 +269,8 @@ impl EtwTracker {
             groups: out_groups,
             processes: self.proc_net.clone(),
             disk: Some(self.proc_disk.clone()),
+            pid_gen: HashMap::new(),
+            cached: false,
         });
     }
 
@@ -263,6 +291,7 @@ impl EtwTracker {
         self.group_ids.clear();
         self.seen_net.clear();
         self.seen_disk.clear();
+        self.seen_pid_gen.clear();
         self.seen_group.clear();
         self.group_net.clear();
         self.group_disk.clear();
@@ -281,6 +310,10 @@ fn raw_disk_for_pid(raw: &Counters, pid: u32) -> Bytes {
         .as_ref()
         .and_then(|d| d.get(&pid).copied())
         .unwrap_or_default()
+}
+
+fn raw_pid_gen(raw: &Counters, pid: u32) -> u64 {
+    raw.pid_gen.get(&pid).copied().unwrap_or(0)
 }
 
 #[cfg(windows)]
@@ -324,6 +357,9 @@ mod native {
         let handle = open_pipe(pipe, deadline)?;
         verify_pipe_owner(handle.0)?;
         let bytes = read_all(handle.0, deadline)?;
+        // Close immediately after `\nend\n` so the server's `wait_client_close` sees
+        // `ERROR_BROKEN_PIPE` without waiting for parsing.
+        drop(handle);
         let text =
             String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Counters::parse_complete(&text)
@@ -554,12 +590,23 @@ mod tests {
         net_pids: &[(u32, Bytes)],
         disk_pids: &[(u32, Bytes)],
     ) -> Counters {
+        helper_reply_with_gen(generation, net_pids, disk_pids, &[])
+    }
+
+    fn helper_reply_with_gen(
+        generation: u64,
+        net_pids: &[(u32, Bytes)],
+        disk_pids: &[(u32, Bytes)],
+        pid_gens: &[(u32, u64)],
+    ) -> Counters {
         Counters {
             version: "0.3.0".into(),
             generation: Some(generation),
             groups: HashMap::new(),
             processes: net_pids.iter().map(|&(pid, b)| ((0, pid), b)).collect(),
             disk: Some(disk_pids.iter().copied().collect()),
+            pid_gen: pid_gens.iter().copied().collect(),
+            cached: false,
         }
     }
 
@@ -588,7 +635,6 @@ mod tests {
         let id_app = tracker.net_id(&app).unwrap();
         let id_idle = tracker.net_id(&idle).unwrap();
         assert_ne!(id_app, id_idle);
-        // Idle app still has Some((0, 0)) for disk (shows "0", not "n/a").
         assert_eq!(tracker.disk(&idle), Some((0, 0)));
         let n1 = tracker.net().unwrap();
         let d1 = CpuIoSample::from([(
@@ -639,16 +685,17 @@ mod tests {
 
         // Tick 3 (1 s):
         // - PID 10 (10 MB) exits and is IMMEDIATELY REUSED in the SAME app with create_time = 99;
-        //   helper reset PID 10 on ProcessStart and the new PID 10 transferred 1 MB (< 10 MB!).
+        //   helper reset PID 10 on ProcessStart (pid_gen = 5) and the new PID 10 transferred 1 MB.
         //   Both the app total AND the process row for PID 10 must show 1 MB/s (not 0!).
-        // - Child PID 11 wrote a final +500 net / +1500 disk and EXITED (still in helper's 15 s
-        //   retention window, PID 11 not reused): its final delta folds into `app` once!
+        // - Child PID 11 wrote a final +500 net / +1500 disk and EXITED (same pid_gen = 0, still
+        //   in helper's 15 s retention window): its final delta folds into `app` once!
         let t3 = [proc_entry(10, 99), proc_entry(20, 2)];
         tracker.update(
-            Ok(helper_reply(
+            Ok(helper_reply_with_gen(
                 100,
                 &[(10, (MB, 0)), (11, (1_000, 250))],
                 &[(10, (MB, 0)), (11, (3_500, 1_000))],
+                &[(10, 5)],
             )),
             &t3,
             &groups,
@@ -680,10 +727,11 @@ mod tests {
 
         // Tick 4: departed PID 11 is still in helper's retention window, must NOT be counted twice.
         tracker.update(
-            Ok(helper_reply(
+            Ok(helper_reply_with_gen(
                 100,
                 &[(10, (MB, 0)), (11, (1_000, 250))],
                 &[(10, (MB, 0)), (11, (3_500, 1_000))],
+                &[(10, 5)],
             )),
             &t3,
             &groups,
@@ -699,6 +747,66 @@ mod tests {
         )]);
         assert_eq!(
             accounting::rates(&d3, &d4, Duration::from_secs(1))[&app].io,
+            Some((0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn pid_gen_change_prevents_mid_read_and_departed_pid_reuse_misattribution() {
+        let app = GroupKey::from("exe:app.exe");
+        let groups = HashMap::from([(10, app.clone()), (11, app.clone())]);
+        let mut tracker = EtwTracker::default();
+
+        // Tick 1: baseline with PID 10 (pid_gen 1) and PID 11 (pid_gen 2).
+        let t1 = [proc_entry(10, 1), proc_entry(11, 2)];
+        tracker.update(
+            Ok(helper_reply_with_gen(
+                100,
+                &[(10, (1_000, 0)), (11, (500, 0))],
+                &[(10, (2_000, 0)), (11, (1_000, 0))],
+                &[(10, 1), (11, 2)],
+            )),
+            &t1,
+            &groups,
+        );
+        let id = tracker.net_id(&app).unwrap();
+        let n1 = tracker.net().unwrap();
+        let d1 = CpuIoSample::from([(
+            app.clone(),
+            CpuIo {
+                usage_usec: 0,
+                io: tracker.disk(&app),
+            },
+        )]);
+
+        // Tick 2:
+        // - PID 10 is STILL in the table with create_time=1, but between table read and pipe
+        //   read the helper already saw ProcessStart (pid_gen=9) for a different process that
+        //   transferred 50_000 bytes -> must NOT be credited to old (10, 1)!
+        // - PID 11 exited and was recycled + exited again in the helper (pid_gen=10, 99_000 bytes)
+        //   -> must NOT be folded into departed (11, 2)'s app!
+        let t2 = [proc_entry(10, 1)];
+        tracker.update(
+            Ok(helper_reply_with_gen(
+                100,
+                &[(10, (50_000, 0)), (11, (99_000, 0))],
+                &[(10, (60_000, 0)), (11, (88_000, 0))],
+                &[(10, 9), (11, 10)],
+            )),
+            &t2,
+            &groups,
+        );
+        let n2 = tracker.net().unwrap();
+        assert_eq!(net::rates(&n1.groups, &n2.groups, 1.0)[&id], (0.0, 0.0));
+        let d2 = CpuIoSample::from([(
+            app.clone(),
+            CpuIo {
+                usage_usec: 0,
+                io: tracker.disk(&app),
+            },
+        )]);
+        assert_eq!(
+            accounting::rates(&d1, &d2, Duration::from_secs(1))[&app].io,
             Some((0.0, 0.0))
         );
     }
@@ -787,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn transient_failures_keep_state_while_sustained_loss_and_invalid_replies_hide_columns() {
+    fn transient_failures_mark_cached_while_sustained_loss_and_invalid_replies_hide_columns() {
         let app = GroupKey::from("exe:app.exe");
         let groups = HashMap::from([(10, app.clone())]);
         let table = [proc_entry(10, 1)];
@@ -802,7 +910,7 @@ mod tests {
         assert!(!tracker.available());
         assert!(tracker.net().is_err());
 
-        // Reply missing disk capability (e.g. malformed or non-Windows server) is rejected.
+        // Reply missing disk capability is rejected.
         tracker.update(
             Ok(Counters {
                 version: "0.3.0".into(),
@@ -810,22 +918,26 @@ mod tests {
                 groups: HashMap::new(),
                 processes: HashMap::new(),
                 disk: None,
+                pid_gen: HashMap::new(),
+                cached: false,
             }),
             &table,
             &groups,
         );
         assert!(!tracker.available());
 
-        // Helper starts: app_disk turns on and net() answers.
+        // Helper starts: app_disk turns on and net() answers with `cached == false`.
         tracker.update(
             Ok(helper_reply(1, &[(10, (100, 200))], &[(10, (300, 400))])),
             &table,
             &groups,
         );
         assert!(tracker.available());
-        let first_gen = tracker.net().unwrap().generation;
+        let first = tracker.net().unwrap();
+        assert!(!first.cached);
 
-        // 1 or 2 transient pipe glitches keep columns visible and baselines intact.
+        // 1 or 2 transient pipe glitches keep columns visible and mark `cached == true` so
+        // callers preserve their last good rate timestamp.
         for _ in 0..(MAX_TRANSIENT_FAILURES - 1) {
             tracker.update(
                 Err(io::Error::new(io::ErrorKind::TimedOut, "busy")),
@@ -833,17 +945,21 @@ mod tests {
                 &groups,
             );
             assert!(tracker.available());
-            assert_eq!(tracker.net().unwrap().generation, first_gen);
+            let c = tracker.net().unwrap();
+            assert_eq!(c.generation, first.generation);
+            assert!(c.cached);
         }
 
-        // Next good reading resets the failure counter and keeps the same generation.
+        // Next good reading clears `cached` and keeps the same generation.
         tracker.update(
             Ok(helper_reply(1, &[(10, (500, 200))], &[(10, (900, 400))])),
             &table,
             &groups,
         );
         assert!(tracker.available());
-        assert_eq!(tracker.net().unwrap().generation, first_gen);
+        let recovered = tracker.net().unwrap();
+        assert_eq!(recovered.generation, first.generation);
+        assert!(!recovered.cached);
 
         // MAX_TRANSIENT_FAILURES consecutive failures clear state and hide columns.
         for _ in 0..MAX_TRANSIENT_FAILURES {
@@ -865,6 +981,6 @@ mod tests {
             &groups,
         );
         assert!(tracker.available());
-        assert_ne!(tracker.net().unwrap().generation, first_gen);
+        assert_ne!(tracker.net().unwrap().generation, first.generation);
     }
 }

@@ -314,33 +314,38 @@ Windows exposes per-process physical disk I/O and per-process TCP/UDP byte count
 privileged kernel ETW, so `sebwatch-net.exe` runs as the **`SebWatchHelper`** Windows Service
 (installed unconditionally by the per-machine MSI, #122; `--console` and `--pipe <name>` run it
 in the foreground for standalone tests). It claims `\\.\pipe\sebwatch-net` first
-(`FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_ACCESS_OUTBOUND`, `PIPE_REJECT_REMOTE_CLIENTS`, protected
+(`FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_ACCESS_DUPLEX`, `PIPE_REJECT_REMOTE_CLIENTS`, protected
 DACL granting `LocalSystem` and `Administrators` full control and `Authenticated Users` read-only
 access) so a stray invocation cannot stop the live service's trace, and then opens a dedicated
 real-time kernel trace session (`SebWatchETW` with `EVENT_TRACE_SYSTEM_LOGGER_MODE`, so it never
-collides with `NT Kernel Logger`). Clients connect read-only with `SECURITY_ANONYMOUS` and verify
-with `GetSecurityInfo` that the pipe is owned by `LocalSystem` or `Administrators`.
+collides with `NT Kernel Logger`). Clients connect read-only with `SECURITY_ANONYMOUS`, verify
+with `GetSecurityInfo` that the pipe is owned by `LocalSystem` or `Administrators`, and close the
+handle as soon as they read `\nend\n` so the server's bounded overlapped read detects disconnect
+before tearing down the connection (without a blocking `FlushFileBuffers` thread).
 
 | Column | Source |
 |---|---|
-| Disk (app and process) | ETW `DiskIo` Read (10) and Write (11) `TransferSize`, bytes/s. Completions often fire in DPC/System context, so each transfer is attributed to `IssuingThreadId` (mapped via `Thread` `Start`/`DCStart`/`End` events with a negatively-cached `OpenThread` + `GetProcessIdOfThread` fallback). When `IssuingThreadId` resolves to `System` (`PID 4`, Cache Manager lazy-writer flushes of buffered writes) or is unresolved, `FileObject` is matched against `FileIo` Create (64) / Close (66) to attribute the I/O to the non-System process that opened the file |
+| Disk (app and process) | ETW `DiskIo` Read (10) and Write (11) `TransferSize`, bytes/s. Completions often fire in DPC/System context, so each transfer is attributed to `IssuingThreadId` (mapped via `Thread` `Start`/`DCStart`/`End` events with a negatively-cached `OpenThread` + `GetProcessIdOfThread` fallback). When `IssuingThreadId` resolves to `System` (`PID 4`, Cache Manager lazy-writer flushes of buffered writes) or is unresolved, `DiskIo`'s `FileObject` (actually the kernel `FileKey`) is matched through a two-step `FileIo` (v2/v3) correlation: `FileIo_Create` (64) records `FileObject -> PID`, and `Read`/`Write`/`Cleanup`/`Close` (67/68/65/66) bind `FileKey` to that PID (retaining `FileKey` past handle close for deferred lazy-writer flushes until `FileDelete` 35 or bounded LRU eviction, and leaving files opened by multiple PIDs unattributed rather than miscrediting one) |
 | Download | ETW `TcpIp` and `UdpIp` IPv4 (11) and IPv6 (27) Receive `size` field per `PID`, bytes/s |
 | Upload | ETW `TcpIp` and `UdpIp` IPv4 (10) and IPv6 (26) Send `size` field per `PID`, bytes/s |
 
-- **Protocol**: speaks the same OS-neutral protocol 1 as Linux, adding `capabilities disk` and
-  `disk <pid> <read> <write>` lines alongside `process <pid> 0 <rx> <tx>` (Linux helpers omit
-  `disk` lines and remain 100% compatible).
+- **Protocol**: speaks the same OS-neutral protocol 1 as Linux, adding `capabilities disk`,
+  `disk <pid> <read> <write>`, and `pid_gen <pid> <gen>` lines alongside `process <pid> 0 <rx> <tx>`
+  (Linux helpers omit `disk` and `pid_gen` lines and remain 100% compatible).
 - **Per app and per process**: `sebwatch-core` maps each PID onto its Windows `GroupKey` from the
   current process table and keeps identity-aware monotonic accumulators keyed by
   `(PID, CreateTime)` for both apps and process rows, so exiting children never drop an app's
   counter and a reused PID never subtracts the exited process's higher counter. In the helper,
-  `Process Start` clears a reused PID's counters immediately and exited PIDs are retained for 15 s
-  before pruning; when an already-seen child exits between refreshes and its PID has not yet been
-  reused, its final retained delta is folded into its surviving app once. Short-lived children that
-  both start and exit between two refreshes without ever appearing in a process table are not
-  attributed to an app. When the helper restarts (`generation` changes), baselines reset cleanly
-  without spikes or drops; up to two consecutive transient pipe errors keep the last state before
-  hiding the columns.
+  `Process Start` increments a per-PID monotonic generation (`pid_gen`) and clears a reused PID's
+  counters immediately; exited PIDs are retained for 15 s before pruning. When an already-seen
+  child exits between refreshes and its `pid_gen` proves the PID has not been reused, its final
+  retained delta is folded into its surviving app once; if `pid_gen` changed between the process
+  table read and the pipe read, the delta is skipped rather than attributed to the old process.
+  Short-lived children that both start and exit between two refreshes without ever appearing in a
+  process table are not attributed to an app. When the helper restarts (`generation` changes),
+  baselines reset cleanly without spikes or drops; up to two consecutive transient pipe errors
+  keep the last state (holding rate timestamps steady so recovery divides by the full elapsed
+  interval) before hiding the columns.
 - **Not counted and ETW specifics**:
   - Loopback is excluded: IPv4 `127.0.0.0/8`, IPv6 `::1` and `::ffff:127.0.0.0/104`, and
     self-to-self packets where `saddr == daddr` (non-unspecified).

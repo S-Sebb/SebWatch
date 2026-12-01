@@ -8,7 +8,7 @@ use std::io;
 use std::process::ExitCode;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,8 +24,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers, PIPE_ACCESS_OUTBOUND,
-    WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Diagnostics::Etw::{
@@ -75,8 +74,9 @@ const PIPE_OUT_BUFFER: u32 = 65_536;
 /// Per-client write and flush timeout: one stalled client must never hang the helper.
 const CLIENT_TIMEOUT_MS: u32 = 1_000;
 
-/// Global stop event handle (`HANDLE` as `usize`) signalled by SCM or Ctrl+C.
-static STOP_EVENT: AtomicUsize = AtomicUsize::new(0);
+/// Global stop event handle (`HANDLE` as `usize`) signalled by SCM or Ctrl+C, guarded by a mutex
+/// so `signal_stop` can never race with `CloseHandle` during shutdown.
+static STOP_EVENT: Mutex<Option<usize>> = Mutex::new(None);
 /// Global SCM status handle (`SERVICE_STATUS_HANDLE` as `usize`) while running as a service.
 static SERVICE_HANDLE: AtomicUsize = AtomicUsize::new(0);
 /// Current service state reported on `SERVICE_CONTROL_INTERROGATE`.
@@ -272,11 +272,12 @@ unsafe extern "system" fn console_ctrl(_ctrl_type: u32) -> i32 {
 }
 
 fn signal_stop() {
-    let h = STOP_EVENT.load(Ordering::Acquire) as HANDLE;
-    if !h.is_null() {
-        // SAFETY: `h` is a live manual-reset event while `run_helper` is active.
+    let guard = STOP_EVENT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(h) = *guard {
+        // SAFETY: `h` stays open while `STOP_EVENT` holds `Some(h)` (`clear_stop` clears it under
+        // this lock before `EventHandle::drop` closes it).
         unsafe {
-            SetEvent(h);
+            SetEvent(h as HANDLE);
         }
     }
 }
@@ -287,8 +288,14 @@ fn signal_stop() {
 
 fn run_helper(pipe_name: &str, session_name: &str, as_service: bool) -> io::Result<()> {
     let stop_event = EventHandle::new(true)?;
-    STOP_EVENT.store(stop_event.raw() as usize, Ordering::Release);
-    let _clear_stop = Defer::new(|| STOP_EVENT.store(0, Ordering::Release));
+    {
+        let mut guard = STOP_EVENT.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some(stop_event.raw() as usize);
+    }
+    let _clear_stop = Defer::new(|| {
+        let mut guard = STOP_EVENT.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+    });
 
     // Claim the named pipe (`FILE_FLAG_FIRST_PIPE_INSTANCE`) FIRST so it acts as our
     // single-instance lock before touching any ETW session (e.g. a stray `--console` invocation
@@ -307,8 +314,10 @@ fn run_helper(pipe_name: &str, session_name: &str, as_service: bool) -> io::Resu
         report_service_status(SERVICE_STOP_PENDING, 0, 2, 5_000);
     }
     let etw_failed = etw.failed();
-    drop(pipe);
+    // Stop and close the ETW session BEFORE releasing the pipe lock so no second instance can
+    // claim the pipe and race ETW teardown.
     drop(etw);
+    drop(pipe);
     serve_result?;
     if etw_failed {
         return Err(io::Error::other("ETW trace session stopped unexpectedly"));
@@ -600,6 +609,7 @@ unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
     }
     let provider = guid_to_u128(rec.EventHeader.ProviderId);
     let opcode = rec.EventHeader.EventDescriptor.Opcode;
+    let version = rec.EventHeader.EventDescriptor.Version;
     let pointer_size = if u32::from(rec.EventHeader.Flags) & EVENT_HEADER_FLAG_64_BIT_HEADER != 0 {
         8
     } else {
@@ -609,7 +619,7 @@ unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
     let data = unsafe {
         std::slice::from_raw_parts(rec.UserData.cast::<u8>(), rec.UserDataLength as usize)
     };
-    let Some(event) = etw::parse_event(provider, opcode, pointer_size, data) else {
+    let Some(event) = etw::parse_event(provider, opcode, version, pointer_size, data) else {
         return;
     };
     // SAFETY: `UserContext` is the `EtwState` pointer kept alive until `ProcessTrace` joins.
@@ -643,13 +653,12 @@ fn resolve_tid_os(tid: u32) -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// Named pipe server (single persistent instance, restricted DACL, cancellable flush)
+// Named pipe server (single persistent instance, restricted DACL, bounded I/O)
 // ---------------------------------------------------------------------------
 
 struct PipeServer {
     pipe: HANDLE,
     io_event: EventHandle,
-    flusher: Flusher,
 }
 
 impl PipeServer {
@@ -677,10 +686,13 @@ impl PipeServer {
         // SAFETY: `FILE_FLAG_FIRST_PIPE_INSTANCE` refuses to attach to an existing pipe (prevents
         // unprivileged pre-creation / hijacking), and `nMaxInstances = 1` keeps the single handle
         // alive for the lifetime of the server so no second instance can ever be created.
+        // `PIPE_ACCESS_DUPLEX` lets the server observe client close via a bounded overlapped
+        // `ReadFile` without a background flush thread, while the SDDL DACL keeps `AU` strictly
+        // read-only (`GR`).
         let pipe = unsafe {
             CreateNamedPipeW(
                 wide_name.as_ptr(),
-                PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 PIPE_OUT_BUFFER,
@@ -706,21 +718,7 @@ impl PipeServer {
                 return Err(e);
             }
         };
-        let flusher = match Flusher::new(pipe) {
-            Ok(f) => f,
-            Err(e) => {
-                // SAFETY: valid handle created above.
-                unsafe {
-                    CloseHandle(pipe);
-                }
-                return Err(e);
-            }
-        };
-        Ok(Self {
-            pipe,
-            io_event,
-            flusher,
-        })
+        Ok(Self { pipe, io_event })
     }
 
     fn serve(&self, etw: &EtwSession, stop_event: HANDLE) -> io::Result<()> {
@@ -738,10 +736,9 @@ impl PipeServer {
             }
             let payload = etw.format_snapshot();
             if self.write_all(payload.as_bytes(), stop_event) {
-                // Wait up to CLIENT_TIMEOUT_MS for the client to drain the buffer before
-                // disconnecting, so normal readers never lose unread bytes while a stalled client
-                // is cancelled promptly.
-                self.flusher.flush_with_timeout(stop_event);
+                // Wait up to CLIENT_TIMEOUT_MS for the client to finish reading `\nend\n` and
+                // close its handle (returning `ERROR_BROKEN_PIPE`) before disconnecting.
+                self.wait_client_close(stop_event);
             }
             // SAFETY: disconnects the served client so the handle can accept the next one.
             unsafe {
@@ -849,12 +846,45 @@ impl PipeServer {
         }
         true
     }
+
+    /// Waits up to `CLIENT_TIMEOUT_MS` (or until `stop_event`) for the read-only client to finish
+    /// reading `\nend\n` and close its handle, using a bounded overlapped `ReadFile` that wakes
+    /// immediately with `ERROR_BROKEN_PIPE` on close.
+    fn wait_client_close(&self, stop_event: HANDLE) {
+        self.io_event.reset();
+        let mut overlapped = OVERLAPPED {
+            hEvent: self.io_event.raw(),
+            ..Default::default()
+        };
+        let mut byte = [0u8; 1];
+        let mut got = 0u32;
+        // SAFETY: `self.pipe` is overlapped; `byte` and `overlapped` stay alive until completion
+        // or cancellation below.
+        let ok = unsafe { ReadFile(self.pipe, byte.as_mut_ptr(), 1, &mut got, &mut overlapped) };
+        if ok != 0 {
+            return;
+        }
+        // SAFETY: thread-local error immediately after `ReadFile`.
+        if unsafe { GetLastError() } != ERROR_IO_PENDING {
+            return;
+        }
+        let handles = [self.io_event.raw(), stop_event];
+        // SAFETY: both handles are valid.
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, CLIENT_TIMEOUT_MS) };
+        if wait == WAIT_OBJECT_0 {
+            // SAFETY: `overlapped` completed (normally with `ERROR_BROKEN_PIPE`).
+            unsafe {
+                GetOverlappedResult(self.pipe, &overlapped, &mut got, 1);
+            }
+        } else {
+            cancel_overlapped(self.pipe, &overlapped);
+        }
+    }
 }
 
 impl Drop for PipeServer {
     fn drop(&mut self) {
-        self.flusher.shutdown();
-        // SAFETY: `self.pipe` is valid and closed once here after flusher exits.
+        // SAFETY: `self.pipe` is valid and closed once here.
         unsafe {
             CloseHandle(self.pipe);
         }
@@ -874,121 +904,6 @@ fn cancel_overlapped(handle: HANDLE, overlapped: &OVERLAPPED) {
     unsafe {
         CancelIoEx(handle, overlapped);
         GetOverlappedResult(handle, overlapped, &mut transferred, 1);
-    }
-}
-
-/// Persistent single worker thread that calls synchronous `FlushFileBuffers` so the server can
-/// cancel a stalled flush via `CancelIoEx(pipe, NULL)` after `CLIENT_TIMEOUT_MS` or on shutdown.
-struct Flusher {
-    pipe: HANDLE,
-    shared: Arc<(Mutex<FlushCmd>, Condvar)>,
-    done_event: EventHandle,
-    worker: Option<JoinHandle<()>>,
-}
-
-#[derive(Default)]
-struct FlushCmd {
-    pending: bool,
-    cancelled: bool,
-    exit: bool,
-}
-
-impl Flusher {
-    fn new(pipe: HANDLE) -> io::Result<Self> {
-        let done_event = EventHandle::new(true)?;
-        let shared = Arc::new((Mutex::new(FlushCmd::default()), Condvar::new()));
-        let worker_shared = Arc::clone(&shared);
-        let pipe_raw = pipe as usize;
-        let done_raw = done_event.raw() as usize;
-        let worker = thread::Builder::new()
-            .name("sebwatch-pipe-flush".into())
-            .spawn(move || {
-                let (lock, cv) = &*worker_shared;
-                let mut cmd = lock.lock().unwrap_or_else(|p| p.into_inner());
-                loop {
-                    while !cmd.pending && !cmd.exit {
-                        cmd = cv.wait(cmd).unwrap_or_else(|p| p.into_inner());
-                    }
-                    if cmd.exit {
-                        return;
-                    }
-                    cmd.pending = false;
-                    let cancelled = cmd.cancelled;
-                    drop(cmd);
-                    // SAFETY: `pipe_raw` stays open until `Flusher::shutdown` joins this thread.
-                    unsafe {
-                        if !cancelled {
-                            FlushFileBuffers(pipe_raw as HANDLE);
-                        }
-                        SetEvent(done_raw as HANDLE);
-                    }
-                    cmd = lock.lock().unwrap_or_else(|p| p.into_inner());
-                }
-            })?;
-        Ok(Self {
-            pipe,
-            shared,
-            done_event,
-            worker: Some(worker),
-        })
-    }
-
-    fn flush_with_timeout(&self, stop_event: HANDLE) {
-        self.done_event.reset();
-        {
-            let (lock, cv) = &*self.shared;
-            let mut cmd = lock.lock().unwrap_or_else(|p| p.into_inner());
-            cmd.pending = true;
-            cmd.cancelled = false;
-            cv.notify_one();
-        }
-        let handles = [self.done_event.raw(), stop_event];
-        // SAFETY: both event handles are valid.
-        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, CLIENT_TIMEOUT_MS) };
-        if wait == WAIT_OBJECT_0 {
-            return;
-        }
-        // Timeout or service stop: mark cancelled and retry `CancelIoEx` with a strict upper
-        // bound so a stalled client can never hang SCM stop.
-        {
-            let (lock, _) = &*self.shared;
-            let mut cmd = lock.lock().unwrap_or_else(|p| p.into_inner());
-            cmd.cancelled = true;
-        }
-        for _ in 0..50 {
-            // SAFETY: cancels any pending I/O on `self.pipe` across threads in this process.
-            unsafe {
-                CancelIoEx(self.pipe, ptr::null());
-                if WaitForSingleObject(self.done_event.raw(), 10) == WAIT_OBJECT_0 {
-                    return;
-                }
-            }
-        }
-        // Still blocked: break the pipe connection directly to force `FlushFileBuffers` out.
-        // SAFETY: `self.pipe` stays open until `Drop` after `Flusher::shutdown`.
-        unsafe {
-            DisconnectNamedPipe(self.pipe);
-            CancelIoEx(self.pipe, ptr::null());
-            WaitForSingleObject(self.done_event.raw(), 500);
-        }
-    }
-
-    fn shutdown(&mut self) {
-        {
-            let (lock, cv) = &*self.shared;
-            let mut cmd = lock.lock().unwrap_or_else(|p| p.into_inner());
-            cmd.cancelled = true;
-            cmd.exit = true;
-            cv.notify_one();
-        }
-        // SAFETY: break any in-flight flush before joining the worker.
-        unsafe {
-            DisconnectNamedPipe(self.pipe);
-            CancelIoEx(self.pipe, ptr::null());
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 

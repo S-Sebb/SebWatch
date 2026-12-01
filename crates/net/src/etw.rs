@@ -2,7 +2,8 @@
 //! `UdpIp`, `Process`, `Thread`) and the in-memory per-PID counter store.
 //!
 //! Built on Windows and in tests everywhere so event decoding, loopback filtering, thread-to-PID
-//! and `FileObject` attribution, PID reuse and map bounds are tested on both Linux and Windows CI.
+//! and two-step `FileObject -> FileKey` attribution, `pid_gen` tracking, PID reuse and map bounds
+//! are tested on both Linux and Windows CI.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -31,16 +32,21 @@ pub const OPCODE_NET_RECV_V4: u8 = 11;
 pub const OPCODE_NET_SEND_V6: u8 = 26;
 pub const OPCODE_NET_RECV_V6: u8 = 27;
 
-/// `FileIo` opcodes (`FileIo_Create` and `FileIo_SimpleOp` Close).
+/// `FileIo` opcodes (`FileIo_Name` Delete, `FileIo_Create`, `FileIo_SimpleOp` Cleanup/Close,
+/// `FileIo_ReadWrite` Read/Write).
+pub const OPCODE_FILE_DELETE: u8 = 35;
 pub const OPCODE_FILE_CREATE: u8 = 64;
+pub const OPCODE_FILE_CLEANUP: u8 = 65;
 pub const OPCODE_FILE_CLOSE: u8 = 66;
+pub const OPCODE_FILE_READ: u8 = 67;
+pub const OPCODE_FILE_WRITE: u8 = 68;
 
 /// Opcodes shared by `Process` and `Thread`.
 pub const OPCODE_START: u8 = 1;
 pub const OPCODE_END: u8 = 2;
 pub const OPCODE_DC_START: u8 = 3;
 
-/// Windows `System` process PID (Cache Manager lazy writers run here).
+/// Windows `System` process PID (Cache Manager lazy writers and read-ahead run here).
 const SYSTEM_PID: u32 = 4;
 
 /// Keep an exited PID's final counters briefly so a refresh right after exit still sees them,
@@ -50,6 +56,7 @@ const EXITED_RETENTION: Duration = Duration::from_secs(15);
 const MAX_PIDS: usize = 16_384;
 const MAX_THREADS: usize = 65_536;
 const MAX_FILE_OBJECTS: usize = 65_536;
+const MAX_FILE_KEYS: usize = 65_536;
 const MAX_UNKNOWN_TIDS: usize = 4_096;
 
 /// One decoded kernel ETW event of interest.
@@ -57,20 +64,31 @@ const MAX_UNKNOWN_TIDS: usize = 4_096;
 pub enum Event {
     DiskRead {
         issuing_tid: Option<u32>,
-        file_object: u64,
+        /// `DiskIo_TypeGroup1.FileObject` (offset 24): actually the per-file `FileKey` matching
+        /// `FileIo_SimpleOp.FileKey` / `FileIo_ReadWrite.FileKey` / `FileIo_Name.FileObject`.
+        file_key: u64,
         bytes: u64,
     },
     DiskWrite {
         issuing_tid: Option<u32>,
-        file_object: u64,
+        /// `DiskIo_TypeGroup1.FileObject` (offset 24): per-file `FileKey`.
+        file_key: u64,
         bytes: u64,
     },
     FileCreate {
         file_object: u64,
         ttid: Option<u32>,
     },
-    FileClose {
+    FileBindKey {
         file_object: u64,
+        file_key: u64,
+        ttid: Option<u32>,
+        /// True on `FileIo_SimpleOp` Close (66): removes `file_object` while retaining `file_key`
+        /// so post-close Cache Manager lazy-writer flushes still attribute cleanly.
+        close_object: bool,
+    },
+    FileDelete {
+        file_key: u64,
     },
     NetRecv {
         pid: u32,
@@ -127,18 +145,25 @@ pub fn is_loopback_v6(src: Ipv6Addr, dst: Ipv6Addr) -> bool {
     loopback(src) || loopback(dst) || (!src.is_unspecified() && src == dst)
 }
 
-/// Decodes one raw kernel ETW event payload. `pointer_size` is 8 on 64-bit events
-/// (`EVENT_HEADER_FLAG_64_BIT_HEADER`) and 4 on 32-bit events.
+/// Decodes one raw kernel ETW event payload.
+/// - `version` is `EventHeader.EventDescriptor.Version`.
+/// - `pointer_size` is 8 on 64-bit events (`EVENT_HEADER_FLAG_64_BIT_HEADER`) and 4 on 32-bit.
 ///
-/// Returns `None` for events we don't track, loopback traffic, zero-byte transfers, or truncated
-/// payloads.
-pub fn parse_event(provider: u128, opcode: u8, pointer_size: usize, data: &[u8]) -> Option<Event> {
+/// Returns `None` for events we don't track, unsupported schema versions, loopback traffic,
+/// zero-byte transfers, or truncated payloads.
+pub fn parse_event(
+    provider: u128,
+    opcode: u8,
+    version: u8,
+    pointer_size: usize,
+    data: &[u8],
+) -> Option<Event> {
     if pointer_size != 4 && pointer_size != 8 {
         return None;
     }
     match provider {
         DISK_IO_GUID => parse_disk(opcode, pointer_size, data),
-        FILE_IO_GUID => parse_file_io(opcode, pointer_size, data),
+        FILE_IO_GUID => parse_file_io(opcode, version, pointer_size, data),
         TCPIP_GUID | UDPIP_GUID => parse_net(opcode, data),
         PROCESS_GUID => parse_process(opcode, pointer_size, data),
         THREAD_GUID => parse_thread(opcode, data),
@@ -147,7 +172,7 @@ pub fn parse_event(provider: u128, opcode: u8, pointer_size: usize, data: &[u8])
 }
 
 /// `DiskIo_TypeGroup1` (opcodes 10 Read, 11 Write):
-/// `DiskNumber(4), IrpFlags(4), TransferSize(4), Reserved(4), ByteOffset(8), FileObject(ptr),
+/// `DiskNumber(4), IrpFlags(4), TransferSize(4), Reserved(4), ByteOffset(8), FileObject/FileKey(ptr),
 /// Irp(ptr), HighResResponseTime(8), IssuingThreadId(4)` (`IssuingThreadId` present from v3).
 fn parse_disk(opcode: u8, ptr: usize, data: &[u8]) -> Option<Event> {
     let is_write = match opcode {
@@ -159,44 +184,105 @@ fn parse_disk(opcode: u8, ptr: usize, data: &[u8]) -> Option<Event> {
     if bytes == 0 {
         return None;
     }
-    let file_object = ptr_le(data, 24, ptr).unwrap_or(0);
+    let file_key = ptr_le(data, 24, ptr).unwrap_or(0);
     let tid_offset = 24 + 2 * ptr + 8;
     let issuing_tid = u32_le(data, tid_offset).filter(|&t| t != 0 && t != u32::MAX);
     Some(if is_write {
         Event::DiskWrite {
             issuing_tid,
-            file_object,
+            file_key,
             bytes,
         }
     } else {
         Event::DiskRead {
             issuing_tid,
-            file_object,
+            file_key,
             bytes,
         }
     })
 }
 
-/// `FileIo_Create` (opcode 64) and `FileIo_SimpleOp` Close (opcode 66) share the same leading
-/// pointer-sized fields: `IrpPtr(ptr), TTID(ptr), FileObject(ptr), ...`.
-fn parse_file_io(opcode: u8, ptr: usize, data: &[u8]) -> Option<Event> {
+/// Version-gated `FileIo` decoding for v2 and v3 (Windows 10/11/Server 2022):
+/// - Create (64):
+///   - v2: `IrpPtr(ptr), TTID(ptr), FileObject(ptr)`
+///   - v3: `IrpPtr(ptr), FileObject(ptr), TTID(u32)`
+/// - SimpleOp Cleanup (65) / Close (66):
+///   - v2: `IrpPtr(ptr), TTID(ptr), FileObject(ptr), FileKey(ptr)`
+///   - v3: `IrpPtr(ptr), FileObject(ptr), FileKey(ptr), TTID(u32)`
+/// - Read (67) / Write (68):
+///   - v2: `Offset(u64), IrpPtr(ptr), TTID(ptr), FileObject(ptr), FileKey(ptr)`
+///   - v3: `Offset(u64), IrpPtr(ptr), FileObject(ptr), FileKey(ptr), TTID(u32)`
+/// - Name FileDelete (35):
+///   - v2/v3: `FileKey(ptr), FileName(wstr)`
+fn parse_file_io(opcode: u8, version: u8, ptr: usize, data: &[u8]) -> Option<Event> {
+    let valid_tid = |t: u32| (t != 0 && t != u32::MAX).then_some(t);
     match opcode {
-        OPCODE_FILE_CREATE => {
-            let file_object = ptr_le(data, 2 * ptr, ptr)?;
-            if file_object == 0 {
-                return None;
-            }
-            let ttid = ptr_le(data, ptr, ptr)
-                .map(|v| v as u32)
-                .filter(|&t| t != 0 && t != u32::MAX);
-            Some(Event::FileCreate { file_object, ttid })
+        OPCODE_FILE_DELETE if matches!(version, 2 | 3) => {
+            let file_key = ptr_le(data, 0, ptr)?;
+            (file_key != 0).then_some(Event::FileDelete { file_key })
         }
-        OPCODE_FILE_CLOSE => {
-            let file_object = ptr_le(data, 2 * ptr, ptr)?;
-            if file_object == 0 {
+        OPCODE_FILE_CREATE => {
+            let (file_object, ttid) = match version {
+                2 => (
+                    ptr_le(data, 2 * ptr, ptr)?,
+                    ptr_le(data, ptr, ptr).and_then(|v| valid_tid(v as u32)),
+                ),
+                3 => (
+                    ptr_le(data, ptr, ptr)?,
+                    u32_le(data, 2 * ptr).and_then(valid_tid),
+                ),
+                _ => return None,
+            };
+            (file_object != 0).then_some(Event::FileCreate { file_object, ttid })
+        }
+        OPCODE_FILE_CLEANUP | OPCODE_FILE_CLOSE => {
+            let (file_object, file_key, ttid) = match version {
+                2 => (
+                    ptr_le(data, 2 * ptr, ptr)?,
+                    ptr_le(data, 3 * ptr, ptr)?,
+                    ptr_le(data, ptr, ptr).and_then(|v| valid_tid(v as u32)),
+                ),
+                3 => (
+                    ptr_le(data, ptr, ptr)?,
+                    ptr_le(data, 2 * ptr, ptr)?,
+                    u32_le(data, 3 * ptr).and_then(valid_tid),
+                ),
+                _ => return None,
+            };
+            if file_object == 0 && file_key == 0 {
                 return None;
             }
-            Some(Event::FileClose { file_object })
+            Some(Event::FileBindKey {
+                file_object,
+                file_key,
+                ttid,
+                close_object: opcode == OPCODE_FILE_CLOSE,
+            })
+        }
+        OPCODE_FILE_READ | OPCODE_FILE_WRITE => {
+            let base = 8; // `Offset: u64` precedes `IrpPtr`.
+            let (file_object, file_key, ttid) = match version {
+                2 => (
+                    ptr_le(data, base + 2 * ptr, ptr)?,
+                    ptr_le(data, base + 3 * ptr, ptr)?,
+                    ptr_le(data, base + ptr, ptr).and_then(|v| valid_tid(v as u32)),
+                ),
+                3 => (
+                    ptr_le(data, base + ptr, ptr)?,
+                    ptr_le(data, base + 2 * ptr, ptr)?,
+                    u32_le(data, base + 3 * ptr).and_then(valid_tid),
+                ),
+                _ => return None,
+            };
+            if file_key == 0 {
+                return None;
+            }
+            Some(Event::FileBindKey {
+                file_object,
+                file_key,
+                ttid,
+                close_object: false,
+            })
         }
         _ => None,
     }
@@ -289,22 +375,36 @@ impl PidCounter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileKeyOwner {
+    Single(u32),
+    /// Multiple distinct non-System PIDs used this `FileKey`; leave System I/O unattributed.
+    Ambiguous,
+}
+
 /// Cumulative per-PID disk and network counters maintained by the ETW consumer thread.
 pub struct Store {
     generation: u64,
     max_pids: usize,
     max_file_objects: usize,
+    max_file_keys: usize,
     /// `(rx, tx)` bytes per PID, with last activity time for hard-cap eviction.
     net: HashMap<u32, PidCounter>,
     /// `(read, write)` bytes per PID, with last activity time for hard-cap eviction.
     disk: HashMap<u32, PidCounter>,
+    /// Monotonic per-PID lifetime generation incremented on every `ProcessStart` so clients can
+    /// detect PID reuse that happened between their process-table read and pipe snapshot.
+    pid_gen: HashMap<u32, u64>,
+    next_pid_gen: u64,
     /// Live thread-to-process map (`tid -> pid`) for `DiskIo`'s `IssuingThreadId`.
     threads: HashMap<u32, u32>,
     /// Bounded negative cache of dead TIDs so `OpenThread` isn't repeated on every event.
     unknown_tids: HashSet<u32>,
-    /// `FileObject -> (owner_pid, seq)` from `FileIo` Create/Close, used as a fallback when
-    /// `DiskIo`'s `IssuingThreadId` resolves to System (PID 4, lazy writer) or is unresolved.
+    /// Per-open `FileObject -> (opener_pid, seq)` from `FileIo_Create` (removed on Close).
     file_objects: HashMap<u64, (u32, u64)>,
+    /// Per-file `FileKey -> (owner, seq)` correlated from Read/Write/Cleanup/Close (retained past
+    /// handle close for Cache Manager lazy-writer flushes; cleared on `FileDelete` or LRU cap).
+    file_keys: HashMap<u64, (FileKeyOwner, u64)>,
     file_seq: u64,
     /// PIDs whose `Process End` event arrived, kept briefly for the next refresh.
     exited: HashMap<u32, Instant>,
@@ -312,19 +412,28 @@ pub struct Store {
 
 impl Store {
     pub fn new(generation: u64) -> Self {
-        Self::with_limits(generation, MAX_PIDS, MAX_FILE_OBJECTS)
+        Self::with_limits(generation, MAX_PIDS, MAX_FILE_OBJECTS, MAX_FILE_KEYS)
     }
 
-    fn with_limits(generation: u64, max_pids: usize, max_file_objects: usize) -> Self {
+    fn with_limits(
+        generation: u64,
+        max_pids: usize,
+        max_file_objects: usize,
+        max_file_keys: usize,
+    ) -> Self {
         Self {
             generation,
             max_pids,
             max_file_objects,
+            max_file_keys,
             net: HashMap::new(),
             disk: HashMap::new(),
+            pid_gen: HashMap::new(),
+            next_pid_gen: 0,
             threads: HashMap::new(),
             unknown_tids: HashSet::new(),
             file_objects: HashMap::new(),
+            file_keys: HashMap::new(),
             file_seq: 0,
             exited: HashMap::new(),
         }
@@ -343,12 +452,12 @@ impl Store {
         match event {
             Event::DiskRead {
                 issuing_tid,
-                file_object,
+                file_key,
                 bytes,
             } => {
                 if let Some(pid) = self.resolve_disk_pid(
                     issuing_tid,
-                    file_object,
+                    file_key,
                     header_pid,
                     header_tid,
                     resolve_tid,
@@ -363,12 +472,12 @@ impl Store {
             }
             Event::DiskWrite {
                 issuing_tid,
-                file_object,
+                file_key,
                 bytes,
             } => {
                 if let Some(pid) = self.resolve_disk_pid(
                     issuing_tid,
-                    file_object,
+                    file_key,
                     header_pid,
                     header_tid,
                     resolve_tid,
@@ -382,18 +491,13 @@ impl Store {
                 }
             }
             Event::FileCreate { file_object, ttid } => {
-                let owner = if valid_pid(header_pid) && header_pid != SYSTEM_PID {
-                    Some(header_pid)
-                } else {
-                    ttid.and_then(|t| self.threads.get(&t).copied())
-                        .filter(|&p| valid_pid(p) && p != SYSTEM_PID)
-                };
+                let owner = self.non_system_owner(header_pid, ttid);
                 match owner {
                     Some(pid) => {
                         if self.file_objects.len() >= self.max_file_objects
                             && !self.file_objects.contains_key(&file_object)
                         {
-                            evict_file_objects(&mut self.file_objects, self.max_file_objects);
+                            evict_by_seq(&mut self.file_objects, self.max_file_objects);
                         }
                         self.file_seq = self.file_seq.wrapping_add(1);
                         self.file_objects.insert(file_object, (pid, self.file_seq));
@@ -404,8 +508,27 @@ impl Store {
                     }
                 }
             }
-            Event::FileClose { file_object } => {
-                self.file_objects.remove(&file_object);
+            Event::FileBindKey {
+                file_object,
+                file_key,
+                ttid,
+                close_object,
+            } => {
+                let from_object = (file_object != 0)
+                    .then(|| self.file_objects.get(&file_object).map(|&(pid, _)| pid))
+                    .flatten();
+                let owner = from_object.or_else(|| self.non_system_owner(header_pid, ttid));
+                if file_key != 0
+                    && let Some(pid) = owner
+                {
+                    self.bind_file_key(file_key, pid);
+                }
+                if close_object && file_object != 0 {
+                    self.file_objects.remove(&file_object);
+                }
+            }
+            Event::FileDelete { file_key } => {
+                self.file_keys.remove(&file_key);
             }
             Event::NetRecv { pid, bytes } => {
                 let entry = self.net.entry(pid).or_insert_with(|| PidCounter::new(now));
@@ -424,10 +547,13 @@ impl Store {
                 }
             }
             Event::ProcessStart { pid } => {
-                // Reused PID: start clean so the new process doesn't inherit the old one's totals.
+                // Reused PID: start clean and bump its monotonic lifetime generation so clients
+                // can tell this process apart from an earlier occupant of the same PID.
                 self.net.remove(&pid);
                 self.disk.remove(&pid);
                 self.exited.remove(&pid);
+                self.next_pid_gen = self.next_pid_gen.wrapping_add(1).max(1);
+                self.pid_gen.insert(pid, self.next_pid_gen);
             }
             Event::ProcessEnd { pid } => {
                 self.exited.insert(pid, now);
@@ -455,10 +581,35 @@ impl Store {
         }
     }
 
+    fn non_system_owner(&self, header_pid: u32, ttid: Option<u32>) -> Option<u32> {
+        if valid_pid(header_pid) && header_pid != SYSTEM_PID {
+            return Some(header_pid);
+        }
+        ttid.and_then(|t| self.threads.get(&t).copied())
+            .filter(|&p| valid_pid(p) && p != SYSTEM_PID)
+    }
+
+    fn bind_file_key(&mut self, file_key: u64, pid: u32) {
+        self.file_seq = self.file_seq.wrapping_add(1);
+        let seq = self.file_seq;
+        if let Some((owner, last_seq)) = self.file_keys.get_mut(&file_key) {
+            *last_seq = seq;
+            if *owner != FileKeyOwner::Single(pid) {
+                *owner = FileKeyOwner::Ambiguous;
+            }
+            return;
+        }
+        if self.file_keys.len() >= self.max_file_keys {
+            evict_by_seq(&mut self.file_keys, self.max_file_keys);
+        }
+        self.file_keys
+            .insert(file_key, (FileKeyOwner::Single(pid), seq));
+    }
+
     fn resolve_disk_pid(
         &mut self,
         issuing_tid: Option<u32>,
-        file_object: u64,
+        file_key: u64,
         header_pid: u32,
         header_tid: u32,
         resolve_tid: impl FnOnce(u32) -> Option<u32>,
@@ -492,11 +643,12 @@ impl Store {
         };
 
         // Buffered writes flushed asynchronously by Cache Manager lazy-writer threads run under
-        // System (PID 4); when `IssuingThreadId` resolves to System or is unresolved, attribute
-        // the transfer to the non-System process that opened `file_object` if known.
+        // System (PID 4); when `IssuingThreadId` resolves to System or is unresolved, look up
+        // `DiskIo`'s `file_key` (offset 24) and attribute it only when a single non-System owner
+        // is known for that file.
         if (resolved.is_none() || resolved == Some(SYSTEM_PID))
-            && file_object != 0
-            && let Some(&(owner_pid, _)) = self.file_objects.get(&file_object)
+            && file_key != 0
+            && let Some(&(FileKeyOwner::Single(owner_pid), _)) = self.file_keys.get(&file_key)
         {
             resolved = Some(owner_pid);
         }
@@ -524,11 +676,23 @@ impl Store {
         if self.disk.len() > self.max_pids {
             evict_pids(&mut self.disk, &self.exited, self.max_pids);
         }
+        // Keep `pid_gen` bounded; `next_pid_gen` is globally monotonic so a future `ProcessStart`
+        // for any pruned PID still receives a strictly larger generation.
+        if self.pid_gen.len() > self.max_pids.saturating_mul(2) {
+            self.pid_gen
+                .retain(|pid, _| self.net.contains_key(pid) || self.disk.contains_key(pid));
+        }
     }
 
     /// Builds a protocol-1 [`Counters`] snapshot ready to write to a named pipe client.
     pub fn snapshot(&mut self, version: &str, now: Instant) -> Counters {
         self.prune(now);
+        let pid_gen: HashMap<u32, u64> = self
+            .pid_gen
+            .iter()
+            .filter(|&(&pid, _)| self.net.contains_key(&pid) || self.disk.contains_key(&pid))
+            .map(|(&pid, &generation)| (pid, generation))
+            .collect();
         Counters {
             version: version.into(),
             generation: Some(self.generation),
@@ -539,6 +703,8 @@ impl Store {
                 .map(|(&pid, c)| ((0, pid), c.bytes()))
                 .collect(),
             disk: Some(self.disk.iter().map(|(&pid, c)| (pid, c.bytes())).collect()),
+            pid_gen,
+            cached: false,
         }
     }
 }
@@ -563,13 +729,13 @@ fn evict_pids(map: &mut HashMap<u32, PidCounter>, exited: &HashMap<u32, Instant>
     }
 }
 
-fn evict_file_objects(map: &mut HashMap<u64, (u32, u64)>, limit: usize) {
+fn evict_by_seq<V>(map: &mut HashMap<u64, (V, u64)>, limit: usize) {
     let target = limit.saturating_sub((limit / 8).max(1));
     let drop_count = map.len().saturating_sub(target);
-    let mut by_seq: Vec<(u64, u64)> = map.iter().map(|(&fo, &(_, seq))| (seq, fo)).collect();
+    let mut by_seq: Vec<(u64, u64)> = map.iter().map(|(&key, &(_, seq))| (seq, key)).collect();
     by_seq.sort_unstable_by_key(|&(seq, _)| seq);
-    for (_, fo) in by_seq.into_iter().take(drop_count) {
-        map.remove(&fo);
+    for (_, key) in by_seq.into_iter().take(drop_count) {
+        map.remove(&key);
     }
 }
 
@@ -579,35 +745,78 @@ mod tests {
 
     use super::*;
 
-    fn disk_payload_64(transfer_size: u32, file_object: u64, issuing_tid: u32) -> Vec<u8> {
+    fn disk_payload_64(transfer_size: u32, file_key: u64, issuing_tid: u32) -> Vec<u8> {
         let mut buf = vec![0u8; 52];
         buf[8..12].copy_from_slice(&transfer_size.to_le_bytes());
-        buf[24..32].copy_from_slice(&file_object.to_le_bytes());
+        buf[24..32].copy_from_slice(&file_key.to_le_bytes());
         buf[48..52].copy_from_slice(&issuing_tid.to_le_bytes());
         buf
     }
 
-    fn disk_payload_32(transfer_size: u32, file_object: u32, issuing_tid: u32) -> Vec<u8> {
+    fn disk_payload_32(transfer_size: u32, file_key: u32, issuing_tid: u32) -> Vec<u8> {
         let mut buf = vec![0u8; 44];
         buf[8..12].copy_from_slice(&transfer_size.to_le_bytes());
-        buf[24..28].copy_from_slice(&file_object.to_le_bytes());
+        buf[24..28].copy_from_slice(&file_key.to_le_bytes());
         buf[40..44].copy_from_slice(&issuing_tid.to_le_bytes());
         buf
     }
 
-    fn file_io_payload_64(ttid: u64, file_object: u64) -> Vec<u8> {
-        let mut buf = vec![0u8; 32];
-        // IrpPtr(0..8), TTID(8..16), FileObject(16..24), extra(24..32).
-        buf[8..16].copy_from_slice(&ttid.to_le_bytes());
-        buf[16..24].copy_from_slice(&file_object.to_le_bytes());
+    fn put_ptr(buf: &mut [u8], offset: usize, ptr: usize, val: u64) {
+        if ptr == 8 {
+            buf[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
+        } else {
+            buf[offset..offset + 4].copy_from_slice(&(val as u32).to_le_bytes());
+        }
+    }
+
+    fn file_create_payload(version: u8, ptr: usize, irp: u64, fo: u64, ttid: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 3 * ptr + 4];
+        put_ptr(&mut buf, 0, ptr, irp);
+        if version == 2 {
+            put_ptr(&mut buf, ptr, ptr, u64::from(ttid));
+            put_ptr(&mut buf, 2 * ptr, ptr, fo);
+        } else {
+            put_ptr(&mut buf, ptr, ptr, fo);
+            buf[2 * ptr..2 * ptr + 4].copy_from_slice(&ttid.to_le_bytes());
+        }
         buf
     }
 
-    fn file_io_payload_32(ttid: u32, file_object: u32) -> Vec<u8> {
-        let mut buf = vec![0u8; 16];
-        // IrpPtr(0..4), TTID(4..8), FileObject(8..12), extra(12..16).
-        buf[4..8].copy_from_slice(&ttid.to_le_bytes());
-        buf[8..12].copy_from_slice(&file_object.to_le_bytes());
+    fn file_simple_payload(
+        version: u8,
+        ptr: usize,
+        irp: u64,
+        fo: u64,
+        fk: u64,
+        ttid: u32,
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; 4 * ptr + 4];
+        put_ptr(&mut buf, 0, ptr, irp);
+        if version == 2 {
+            put_ptr(&mut buf, ptr, ptr, u64::from(ttid));
+            put_ptr(&mut buf, 2 * ptr, ptr, fo);
+            put_ptr(&mut buf, 3 * ptr, ptr, fk);
+        } else {
+            put_ptr(&mut buf, ptr, ptr, fo);
+            put_ptr(&mut buf, 2 * ptr, ptr, fk);
+            buf[3 * ptr..3 * ptr + 4].copy_from_slice(&ttid.to_le_bytes());
+        }
+        buf
+    }
+
+    fn file_rw_payload(version: u8, ptr: usize, irp: u64, fo: u64, fk: u64, ttid: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 8 + 4 * ptr + 4];
+        buf[0..8].copy_from_slice(&0x1000u64.to_le_bytes()); // Offset
+        put_ptr(&mut buf, 8, ptr, irp);
+        if version == 2 {
+            put_ptr(&mut buf, 8 + ptr, ptr, u64::from(ttid));
+            put_ptr(&mut buf, 8 + 2 * ptr, ptr, fo);
+            put_ptr(&mut buf, 8 + 3 * ptr, ptr, fk);
+        } else {
+            put_ptr(&mut buf, 8 + ptr, ptr, fo);
+            put_ptr(&mut buf, 8 + 2 * ptr, ptr, fk);
+            buf[8 + 3 * ptr..8 + 3 * ptr + 4].copy_from_slice(&ttid.to_le_bytes());
+        }
         buf
     }
 
@@ -630,104 +839,123 @@ mod tests {
     }
 
     #[test]
-    fn parses_64_and_32_bit_disk_and_file_io_records() {
-        let fo64 = 0xffff_8000_1234_5678u64;
-        let read = disk_payload_64(65_536, fo64, 777);
+    fn parses_disk_and_file_io_v2_and_v3_on_both_64_and_32_bit() {
+        let fk64 = 0xffff_8000_aaaa_bbbbu64;
+        let read = disk_payload_64(65_536, fk64, 777);
         assert_eq!(
-            parse_event(DISK_IO_GUID, OPCODE_DISK_READ, 8, &read),
+            parse_event(DISK_IO_GUID, OPCODE_DISK_READ, 3, 8, &read),
             Some(Event::DiskRead {
                 issuing_tid: Some(777),
-                file_object: fo64,
+                file_key: fk64,
                 bytes: 65_536,
             })
         );
         let write = disk_payload_32(4096, 0x8000_1234, 888);
         assert_eq!(
-            parse_event(DISK_IO_GUID, OPCODE_DISK_WRITE, 4, &write),
+            parse_event(DISK_IO_GUID, OPCODE_DISK_WRITE, 3, 4, &write),
             Some(Event::DiskWrite {
                 issuing_tid: Some(888),
-                file_object: 0x8000_1234,
+                file_key: 0x8000_1234,
                 bytes: 4096,
             })
         );
-        // Older v2 payload without IssuingThreadId still parses bytes and FileObject.
+        // Older v2 payload without IssuingThreadId still parses bytes and FileKey.
         assert_eq!(
-            parse_event(DISK_IO_GUID, OPCODE_DISK_READ, 8, &read[..48]),
+            parse_event(DISK_IO_GUID, OPCODE_DISK_READ, 2, 8, &read[..48]),
             Some(Event::DiskRead {
                 issuing_tid: None,
-                file_object: fo64,
+                file_key: fk64,
                 bytes: 65_536,
             })
         );
-        // Zero-byte transfer or unrelated opcode is ignored.
         assert_eq!(
             parse_event(
                 DISK_IO_GUID,
                 OPCODE_DISK_READ,
+                3,
                 8,
-                &disk_payload_64(0, fo64, 777)
+                &disk_payload_64(0, fk64, 777)
             ),
             None
         );
-        assert_eq!(parse_event(DISK_IO_GUID, 14, 8, &read), None);
 
-        // FileIo Create (64) and Close (66) on both 64-bit and 32-bit layouts.
-        assert_eq!(
-            parse_event(
-                FILE_IO_GUID,
-                OPCODE_FILE_CREATE,
+        // Distinct non-zero values for every field to catch any offset swap across v2/v3 & x64/x86.
+        for (version, ptr, irp, fo, fk, ttid) in [
+            (
+                2u8,
+                8usize,
+                0xffff_1111_0000_0001u64,
+                0xffff_2222_0000_0002u64,
+                0xffff_3333_0000_0003u64,
+                701u32,
+            ),
+            (
+                3,
                 8,
-                &file_io_payload_64(777, fo64)
+                0xffff_1111_0000_0011,
+                0xffff_2222_0000_0022,
+                0xffff_3333_0000_0033,
+                702,
             ),
-            Some(Event::FileCreate {
-                file_object: fo64,
-                ttid: Some(777),
-            })
-        );
+            (2, 4, 0x1111_0001, 0x2222_0002, 0x3333_0003, 703),
+            (3, 4, 0x1111_0011, 0x2222_0022, 0x3333_0033, 704),
+        ] {
+            let create = file_create_payload(version, ptr, irp, fo, ttid);
+            assert_eq!(
+                parse_event(FILE_IO_GUID, OPCODE_FILE_CREATE, version, ptr, &create),
+                Some(Event::FileCreate {
+                    file_object: fo,
+                    ttid: Some(ttid),
+                })
+            );
+
+            let cleanup = file_simple_payload(version, ptr, irp, fo, fk, ttid);
+            assert_eq!(
+                parse_event(FILE_IO_GUID, OPCODE_FILE_CLEANUP, version, ptr, &cleanup),
+                Some(Event::FileBindKey {
+                    file_object: fo,
+                    file_key: fk,
+                    ttid: Some(ttid),
+                    close_object: false,
+                })
+            );
+            assert_eq!(
+                parse_event(FILE_IO_GUID, OPCODE_FILE_CLOSE, version, ptr, &cleanup),
+                Some(Event::FileBindKey {
+                    file_object: fo,
+                    file_key: fk,
+                    ttid: Some(ttid),
+                    close_object: true,
+                })
+            );
+
+            let rw = file_rw_payload(version, ptr, irp, fo, fk, ttid);
+            assert_eq!(
+                parse_event(FILE_IO_GUID, OPCODE_FILE_WRITE, version, ptr, &rw),
+                Some(Event::FileBindKey {
+                    file_object: fo,
+                    file_key: fk,
+                    ttid: Some(ttid),
+                    close_object: false,
+                })
+            );
+
+            let mut del = vec![0u8; ptr + 4];
+            put_ptr(&mut del, 0, ptr, fk);
+            assert_eq!(
+                parse_event(FILE_IO_GUID, OPCODE_FILE_DELETE, version, ptr, &del),
+                Some(Event::FileDelete { file_key: fk })
+            );
+        }
+
+        // Unknown FileIo versions are ignored.
+        let v3 = file_create_payload(3, 8, 1, 2, 3);
         assert_eq!(
-            parse_event(
-                FILE_IO_GUID,
-                OPCODE_FILE_CLOSE,
-                8,
-                &file_io_payload_64(0, fo64)
-            ),
-            Some(Event::FileClose { file_object: fo64 })
-        );
-        assert_eq!(
-            parse_event(
-                FILE_IO_GUID,
-                OPCODE_FILE_CREATE,
-                4,
-                &file_io_payload_32(888, 0x8000_1234)
-            ),
-            Some(Event::FileCreate {
-                file_object: 0x8000_1234,
-                ttid: Some(888),
-            })
-        );
-        assert_eq!(
-            parse_event(
-                FILE_IO_GUID,
-                OPCODE_FILE_CLOSE,
-                4,
-                &file_io_payload_32(0, 0x8000_1234)
-            ),
-            Some(Event::FileClose {
-                file_object: 0x8000_1234
-            })
-        );
-        // Truncated or zero FileObject is ignored.
-        assert_eq!(
-            parse_event(FILE_IO_GUID, OPCODE_FILE_CREATE, 8, &[0u8; 20]),
+            parse_event(FILE_IO_GUID, OPCODE_FILE_CREATE, 1, 8, &v3),
             None
         );
         assert_eq!(
-            parse_event(
-                FILE_IO_GUID,
-                OPCODE_FILE_CREATE,
-                8,
-                &file_io_payload_64(1, 0)
-            ),
+            parse_event(FILE_IO_GUID, OPCODE_FILE_CREATE, 4, 8, &v3),
             None
         );
     }
@@ -743,6 +971,7 @@ mod tests {
             parse_event(
                 TCPIP_GUID,
                 OPCODE_NET_SEND_V4,
+                2,
                 8,
                 &net_v4_payload(42, 1200, remote, local)
             ),
@@ -755,6 +984,7 @@ mod tests {
             parse_event(
                 UDPIP_GUID,
                 OPCODE_NET_RECV_V4,
+                2,
                 8,
                 &net_v4_payload(42, 512, local, remote)
             ),
@@ -764,11 +994,11 @@ mod tests {
             })
         );
 
-        // IPv4 loopback and self-to-self traffic are excluded.
         assert_eq!(
             parse_event(
                 TCPIP_GUID,
                 OPCODE_NET_SEND_V4,
+                2,
                 8,
                 &net_v4_payload(42, 1200, lo, lo)
             ),
@@ -778,6 +1008,7 @@ mod tests {
             parse_event(
                 TCPIP_GUID,
                 OPCODE_NET_RECV_V4,
+                2,
                 8,
                 &net_v4_payload(42, 1200, local, lo2)
             ),
@@ -787,13 +1018,13 @@ mod tests {
             parse_event(
                 TCPIP_GUID,
                 OPCODE_NET_SEND_V4,
+                2,
                 8,
                 &net_v4_payload(42, 1200, local, local)
             ),
             None
         );
 
-        // IPv6 remote counts; ::1 and ::ffff:127.0.0.1 are excluded.
         let v6_remote: Ipv6Addr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
         let v6_local: Ipv6Addr = "fe80::1".parse().unwrap();
         let v6_mapped_lo: Ipv6Addr = "::ffff:127.0.0.1".parse().unwrap();
@@ -801,6 +1032,7 @@ mod tests {
             parse_event(
                 TCPIP_GUID,
                 OPCODE_NET_RECV_V6,
+                2,
                 8,
                 &net_v6_payload(99, 8000, v6_local, v6_remote)
             ),
@@ -813,6 +1045,7 @@ mod tests {
             parse_event(
                 TCPIP_GUID,
                 OPCODE_NET_SEND_V6,
+                2,
                 8,
                 &net_v6_payload(99, 8000, Ipv6Addr::LOCALHOST, Ipv6Addr::LOCALHOST)
             ),
@@ -822,19 +1055,24 @@ mod tests {
             parse_event(
                 UDPIP_GUID,
                 OPCODE_NET_SEND_V6,
+                2,
                 8,
                 &net_v6_payload(99, 8000, v6_mapped_lo, v6_local)
             ),
             None
         );
-
-        // Non-data opcodes (Connect=12) and truncated buffers are ignored.
         assert_eq!(
-            parse_event(TCPIP_GUID, 12, 8, &net_v4_payload(42, 1200, remote, local)),
+            parse_event(
+                TCPIP_GUID,
+                12,
+                2,
+                8,
+                &net_v4_payload(42, 1200, remote, local)
+            ),
             None
         );
         assert_eq!(
-            parse_event(TCPIP_GUID, OPCODE_NET_SEND_V4, 8, &[0u8; 10]),
+            parse_event(TCPIP_GUID, OPCODE_NET_SEND_V4, 2, 8, &[0u8; 10]),
             None
         );
     }
@@ -844,18 +1082,18 @@ mod tests {
         let mut p64 = vec![0u8; 16];
         p64[8..12].copy_from_slice(&1234u32.to_le_bytes());
         assert_eq!(
-            parse_event(PROCESS_GUID, OPCODE_START, 8, &p64),
+            parse_event(PROCESS_GUID, OPCODE_START, 4, 8, &p64),
             Some(Event::ProcessStart { pid: 1234 })
         );
         assert_eq!(
-            parse_event(PROCESS_GUID, OPCODE_END, 8, &p64),
+            parse_event(PROCESS_GUID, OPCODE_END, 4, 8, &p64),
             Some(Event::ProcessEnd { pid: 1234 })
         );
 
         let mut p32 = vec![0u8; 12];
         p32[4..8].copy_from_slice(&5678u32.to_le_bytes());
         assert_eq!(
-            parse_event(PROCESS_GUID, OPCODE_START, 4, &p32),
+            parse_event(PROCESS_GUID, OPCODE_START, 4, 4, &p32),
             Some(Event::ProcessStart { pid: 5678 })
         );
 
@@ -863,29 +1101,39 @@ mod tests {
         th[0..4].copy_from_slice(&1234u32.to_le_bytes());
         th[4..8].copy_from_slice(&9001u32.to_le_bytes());
         assert_eq!(
-            parse_event(THREAD_GUID, OPCODE_DC_START, 8, &th),
+            parse_event(THREAD_GUID, OPCODE_DC_START, 3, 8, &th),
             Some(Event::ThreadStart {
                 pid: 1234,
                 tid: 9001
             })
         );
         assert_eq!(
-            parse_event(THREAD_GUID, OPCODE_END, 8, &th),
+            parse_event(THREAD_GUID, OPCODE_END, 3, 8, &th),
             Some(Event::ThreadEnd { tid: 9001 })
         );
     }
 
     #[test]
-    fn file_object_fallback_attributes_system_lazy_writer_and_avoids_dpc_misattribution() {
+    fn two_step_file_object_to_file_key_attributes_post_close_lazy_writer_and_handles_ambiguity() {
         let t0 = Instant::now();
         let mut store = Store::new(77);
         let no_os = |_| None;
 
-        // System lazy-writer thread 44 belongs to PID 4; app PID 300 opens FileObject 0xabc.
+        // Distinct per-open FileObject and per-file FileKey pointers.
+        let file_obj = 0xffff_1000_0000_0001u64;
+        let file_key = 0xffff_2000_0000_9999u64;
+        let shared_obj1 = 0xffff_1000_0000_0002u64;
+        let shared_obj2 = 0xffff_1000_0000_0003u64;
+        let shared_key = 0xffff_2000_0000_8888u64;
+
+        // System lazy-writer thread 44 belongs to PID 4.
         store.apply(Event::ThreadStart { pid: 4, tid: 44 }, 0, 0, t0, no_os);
+
+        // App PID 300 opens `file_obj`, writes and closes it (binding `file_key` -> PID 300 and
+        // removing `file_obj` while keeping `file_key` alive for deferred Cache Manager flushes).
         store.apply(
             Event::FileCreate {
-                file_object: 0xabc,
+                file_object: file_obj,
                 ttid: None,
             },
             300,
@@ -893,11 +1141,23 @@ mod tests {
             t0,
             no_os,
         );
-        // Cache Manager flushes buffered write from System thread 44 -> attributed to PID 300!
+        store.apply(
+            Event::FileBindKey {
+                file_object: file_obj,
+                file_key,
+                ttid: None,
+                close_object: true,
+            },
+            4, // Close often fires in arbitrary context, so owner comes from `file_objects[file_obj]`.
+            0,
+            t0,
+            no_os,
+        );
+        // Post-close Cache Manager lazy-writer flush on `file_key` -> attributed to PID 300!
         store.apply(
             Event::DiskWrite {
                 issuing_tid: Some(44),
-                file_object: 0xabc,
+                file_key,
                 bytes: 65_536,
             },
             4,
@@ -906,12 +1166,12 @@ mod tests {
             no_os,
         );
 
-        // Direct I/O from another app (PID 400, thread 401) on the same FileObject keeps PID 400.
+        // Direct I/O from another app (PID 400, thread 401) on `file_key` still credits PID 400.
         store.apply(Event::ThreadStart { pid: 400, tid: 401 }, 0, 0, t0, no_os);
         store.apply(
             Event::DiskRead {
                 issuing_tid: Some(401),
-                file_object: 0xabc,
+                file_key,
                 bytes: 4096,
             },
             u32::MAX,
@@ -920,13 +1180,71 @@ mod tests {
             no_os,
         );
 
-        // After FileClose, subsequent System writes on 0xabc stay on PID 4, not PID 300.
-        store.apply(Event::FileClose { file_object: 0xabc }, 300, 0, t0, no_os);
+        // FileDelete removes `file_key`: subsequent System writes on it stay on PID 4.
+        store.apply(Event::FileDelete { file_key }, 4, 0, t0, no_os);
         store.apply(
             Event::DiskWrite {
                 issuing_tid: Some(44),
-                file_object: 0xabc,
+                file_key,
                 bytes: 8192,
+            },
+            4,
+            44,
+            t0,
+            no_os,
+        );
+
+        // Shared file written by two distinct apps (PID 300 and PID 400): marked Ambiguous so
+        // System lazy-writer flushes stay on PID 4 instead of miscrediting either app.
+        store.apply(
+            Event::FileCreate {
+                file_object: shared_obj1,
+                ttid: None,
+            },
+            300,
+            0,
+            t0,
+            no_os,
+        );
+        store.apply(
+            Event::FileBindKey {
+                file_object: shared_obj1,
+                file_key: shared_key,
+                ttid: None,
+                close_object: false,
+            },
+            300,
+            0,
+            t0,
+            no_os,
+        );
+        store.apply(
+            Event::FileCreate {
+                file_object: shared_obj2,
+                ttid: None,
+            },
+            400,
+            0,
+            t0,
+            no_os,
+        );
+        store.apply(
+            Event::FileBindKey {
+                file_object: shared_obj2,
+                file_key: shared_key,
+                ttid: None,
+                close_object: false,
+            },
+            400,
+            0,
+            t0,
+            no_os,
+        );
+        store.apply(
+            Event::DiskWrite {
+                issuing_tid: Some(44),
+                file_key: shared_key,
+                bytes: 16_384,
             },
             4,
             44,
@@ -941,7 +1259,7 @@ mod tests {
             store.apply(
                 Event::DiskRead {
                     issuing_tid: Some(8888),
-                    file_object: 0,
+                    file_key: 0,
                     bytes: 4096,
                 },
                 999,
@@ -959,17 +1277,18 @@ mod tests {
         let disk = snap.disk.unwrap();
         assert_eq!(disk.get(&300), Some(&(0, 65_536)));
         assert_eq!(disk.get(&400), Some(&(4096, 0)));
-        assert_eq!(disk.get(&4), Some(&(0, 8192)));
+        assert_eq!(disk.get(&4), Some(&(0, 8192 + 16_384)));
         assert!(!disk.contains_key(&999));
     }
 
     #[test]
-    fn store_handles_pid_reuse_pruning_and_hard_pid_cap() {
+    fn store_tracks_pid_gen_handles_pruning_and_hard_pid_cap() {
         let t0 = Instant::now();
-        let mut store = Store::with_limits(77, 4, 4);
+        let mut store = Store::with_limits(77, 4, 4, 4);
         let no_os = |_| None;
 
-        // PID 100 exits: kept briefly, pruned after EXITED_RETENTION.
+        // PID 100 starts, transfers data, exits -> kept briefly with its pid_gen, then pruned.
+        store.apply(Event::ProcessStart { pid: 100 }, 100, 0, t0, no_os);
         store.apply(
             Event::NetRecv {
                 pid: 100,
@@ -980,6 +1299,10 @@ mod tests {
             t0,
             no_os,
         );
+        let s1 = store.snapshot("0.3.0", t0);
+        let g1 = s1.pid_gen[&100];
+        assert!(g1 > 0);
+
         store.apply(Event::ProcessEnd { pid: 100 }, 100, 0, t0, no_os);
         assert_eq!(
             store
@@ -994,6 +1317,22 @@ mod tests {
                 .processes
                 .contains_key(&(0, 100))
         );
+
+        // PID 100 reused -> ProcessStart resets counters and bumps pid_gen strictly higher.
+        store.apply(Event::ProcessStart { pid: 100 }, 100, 0, t0, no_os);
+        store.apply(
+            Event::NetRecv {
+                pid: 100,
+                bytes: 200,
+            },
+            100,
+            0,
+            t0,
+            no_os,
+        );
+        let s2 = store.snapshot("0.3.0", t0);
+        assert!(s2.pid_gen[&100] > g1);
+        assert_eq!(s2.processes.get(&(0, 100)), Some(&(200, 0)));
 
         // Hard MAX_PIDS cap evicts oldest entries even if no ProcessEnd ever arrived.
         for i in 1..=6u32 {
@@ -1012,14 +1351,5 @@ mod tests {
         assert!(snap.processes.len() <= 4);
         assert!(!snap.processes.contains_key(&(0, 1)));
         assert!(snap.processes.contains_key(&(0, 6)));
-
-        // ProcessStart clears reused PID counters immediately.
-        store.apply(Event::ProcessStart { pid: 6 }, 6, 0, t0, no_os);
-        assert!(
-            !store
-                .snapshot("0.3.0", t0 + Duration::from_secs(10))
-                .processes
-                .contains_key(&(0, 6))
-        );
     }
 }

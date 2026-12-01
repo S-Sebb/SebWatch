@@ -44,10 +44,18 @@ pub struct Windows {
     disk_read: Option<(u64, u64)>,
     /// Per-app and per-process disk and network counters from the `SebWatchHelper` ETW service.
     etw: EtwTracker,
-    /// Whether `etw` was already read for the current refresh (`cpu_io` reads once, `net` reuses).
-    etw_fresh: bool,
+    /// Tracks whether `etw` was already read in this refresh by `cpu_io` or `net` so whichever
+    /// runs second reuses the same snapshot without a second pipe round-trip.
+    etw_fresh: EtwFresh,
     /// `GetPerformanceInfo` as the last memory reading read it, for the page file and commit.
     perf: Option<Performance>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EtwFresh {
+    Stale,
+    FromCpuIo,
+    FromNet,
 }
 
 /// The GPUs and their counters; never built on a machine without a hardware GPU.
@@ -135,18 +143,24 @@ impl Windows {
         }
         self.groups = apps::group(&self.table, &extra);
         self.cpu.update(&self.table, &self.groups);
-        self.etw_fresh = false;
+        self.etw_fresh = EtwFresh::Stale;
         Ok(())
     }
 
-    /// Reads the Windows ETW helper once for the current refresh if it hasn't been read yet.
-    fn poll_etw(&mut self) {
-        if self.etw_fresh {
+    /// Reads the Windows ETW helper once per refresh regardless of whether `cpu_io` or `net` runs
+    /// first, while standalone loops calling only one of them always read fresh.
+    fn poll_etw(&mut self, caller: EtwFresh) {
+        let reuse = matches!(
+            (self.etw_fresh, caller),
+            (EtwFresh::FromCpuIo, EtwFresh::FromNet) | (EtwFresh::FromNet, EtwFresh::FromCpuIo)
+        );
+        if reuse {
+            self.etw_fresh = EtwFresh::Stale;
             return;
         }
         let reading = win_net::read(win_net::PIPE);
         self.etw.update(reading, &self.table, &self.groups);
-        self.etw_fresh = true;
+        self.etw_fresh = caller;
     }
 
     /// Every card's use, read anew unless the last reading is from this refresh.
@@ -280,7 +294,7 @@ impl Host for Windows {
             disk: Lazy::NotBuilt,
             disk_read: None,
             etw: EtwTracker::default(),
-            etw_fresh: false,
+            etw_fresh: EtwFresh::Stale,
             perf: None,
         }
     }
@@ -341,7 +355,7 @@ impl Host for Windows {
     /// running, and always the whole system's CPU and PDH disk under the empty key. The disk
     /// query is built by the last reading.
     fn cpu_io<'a>(&mut self, groups: impl IntoIterator<Item = &'a GroupKey>) -> CpuIoSample {
-        self.poll_etw();
+        self.poll_etw(EtwFresh::FromCpuIo);
         let mut sample = self.cpu.sample(groups);
         if self.etw.available() {
             for (group, counters) in &mut sample {
@@ -449,9 +463,7 @@ impl Host for Windows {
     }
 
     fn net(&mut self) -> io::Result<net::Counters> {
-        self.poll_etw();
-        // Reset so standalone callers that poll `net()` without `refresh()` still read fresh.
-        self.etw_fresh = false;
+        self.poll_etw(EtwFresh::FromNet);
         self.etw.net()
     }
 
