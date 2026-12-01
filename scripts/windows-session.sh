@@ -116,10 +116,13 @@ print(w.get_wm_name(), g.width, g.height)
     gamescope --backend headless -W 1280 -H 800 -- bash -c '
         (while [ ! -e "$0/shot.req" ]; do sleep 1; done; python3 -c "$1" "$0/shot.ppm" >"$0/shot.log" 2>&1 &&
             magick "$0/shot.ppm" "$0/shot.png" 2>>"$0/shot.log"; rm -f "$0/shot.ppm") &
-        shift 2; exec xfreerdp "$@"' "$logs" "$capture" _ /v:127.0.0.1:13389 /u:"$name" /p:"$pw" /cert:ignore /gdi:sw \
+        shift 2; exec xfreerdp "$@"' "$logs" "$capture" _ /v:127.0.0.1:13389 /u:"$name" /p:"$pw" /cert:ignore /gdi:sw /timeout:60000 \
         /size:1280x800 /scale-desktop:"${SCALE:-100}" /audio-mode:none -clipboard >"$logs/freerdp.log" 2>&1 & rdp=$!
     local session=
+    # FreeRDP's default 9 s gives up while a new user's first logon is still being set up; a
+    # FreeRDP that gave up anyway ends the wait at once.
     for _ in $(seq 1 60); do
+        kill -0 "$rdp" 2>/dev/null || { echo "FAIL session: FreeRDP exited (see $logs/freerdp.log)"; return 1; }
         session=$(echo "query user '$name' 2>\$null" | tps)
         grep -qE 'Active|运行中' <<<"$session" && break
         sleep 5
