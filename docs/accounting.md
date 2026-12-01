@@ -160,7 +160,9 @@ What Windows can't give, so it is hidden rather than shown as "n/a" (Seb's decis
 7. **Integrated GPUs' memory** is system RAM the graphics kernel allocates, in no working set:
    it lands in the remainder.
 
-Until the ETW helper reads it (#124), the Disk column is hidden too (`Capabilities::app_disk`).
+Without the `SebWatchHelper` ETW service running (the portable zip), the Disk, Download and Upload
+columns are hidden (`Capabilities::app_disk`, `Host::net`), while the Disk tile still reads PDH
+`PhysicalDisk(_Total)`.
 
 ## CPU and processes on Windows (`crates/core/src/windows/cpu.rs`)
 
@@ -305,6 +307,45 @@ helper, `sebwatch-net`, counts them with BPF programs attached to the root cgrou
   rpm's socket unit is installed, since the package owns the helper there. The section shows
   "Enabling…" until the new helper answers (checked on its own, so also while SebWatch is
   paused), or "Not answering" after 10 s.
+
+### Disk and network on Windows (`crates/net/src/windows.rs`, `crates/core/src/windows/net.rs`)
+
+Windows exposes per-process physical disk I/O and per-process TCP/UDP byte counts only through
+privileged kernel ETW, so `sebwatch-net.exe` runs as the **`SebWatchHelper`** Windows Service
+(installed unconditionally by the per-machine MSI, #122; `--console` and `--pipe <name>` run it
+in the foreground for standalone tests). It opens a dedicated real-time kernel trace session
+(`SebWatchETW` with `EVENT_TRACE_SYSTEM_LOGGER_MODE`, so it never collides with `NT Kernel Logger`)
+and serves cumulative protocol-1 counters over `\\.\pipe\sebwatch-net` (`FILE_FLAG_FIRST_PIPE_INSTANCE`,
+`PIPE_ACCESS_OUTBOUND`, `PIPE_REJECT_REMOTE_CLIENTS`, protected DACL granting `LocalSystem` and
+`Administrators` full control and `Authenticated Users` read-only access; clients connect
+read-only with `SECURITY_ANONYMOUS`).
+
+| Column | Source |
+|---|---|
+| Disk (app and process) | ETW `DiskIo` Read (10) and Write (11) `TransferSize`, bytes/s. Completions often fire in DPC/System context, so each transfer is attributed to `IssuingThreadId`, mapped to its PID through `Thread` (`Start`/`DCStart`/`End`) events with an `OpenThread` + `GetProcessIdOfThread` fallback |
+| Download | ETW `TcpIp` and `UdpIp` IPv4 (11) and IPv6 (27) Receive `size` per `PID`, bytes/s |
+| Upload | ETW `TcpIp` and `UdpIp` IPv4 (10) and IPv6 (26) Send `size` per `PID`, bytes/s |
+
+- **Protocol**: speaks the same OS-neutral protocol 1 as Linux, adding `capabilities disk` and
+  `disk <pid> <read> <write>` lines alongside `process <pid> 0 <rx> <tx>` (Linux helpers omit
+  `disk` lines and remain 100% compatible).
+- **Per app and per process**: `sebwatch-core` maps each PID onto its Windows `GroupKey` from the
+  current process table and keeps monotonic per-group accumulators keyed by `(PID, CreateTime)`
+  (as for CPU), so exiting children never drop an app's counter. In the helper, `Process Start`
+  clears a reused PID's counters immediately and exited PIDs are pruned after 15 s. When the
+  helper restarts (`generation` changes), per-PID baselines reset cleanly without spikes or drops.
+- **Not counted and ETW specifics**:
+  - Loopback is excluded: IPv4 `127.0.0.0/8`, IPv6 `::1` and `::ffff:127.0.0.0/104`, and
+    self-to-self packets where `saddr == daddr` (non-unspecified).
+  - `TcpIp`/`UdpIp` report transport payload sizes (excluding IP/TCP headers, unlike Linux's
+    `cgroup_skb`) and cover TCP and UDP only (no ICMP or raw sockets).
+  - `DiskIo` counts physical storage I/O rather than cached RAM reads/writes. Lazy writes flushed
+    by the cache manager and pagefile I/O may be attributed to `System` (`PID 4`, in no app), so
+    the whole-disk PDH tile (`PhysicalDisk(_Total)`) can exceed the apps' sum.
+- **Without the helper** (portable zip, or the service is stopped): `Capabilities::app_disk` is
+  `false` and `Host::net()` returns an error, so the Disk, Download and Upload columns stay
+  hidden while the Disk tile continues to read PDH `PhysicalDisk(_Total)`. There is no in-app
+  Enable button on Windows (`platform/windows/net_helper.rs` returns `bundled() == None`).
 
 ## GPU
 

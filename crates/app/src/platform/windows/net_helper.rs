@@ -1,12 +1,16 @@
 use std::path::PathBuf;
 
-/// None: Windows' helper is #124's.
+use sebwatch_core::windows::net;
+
+/// Always `None` on Windows: the per-machine MSI installs the `SebWatchHelper` service
+/// unconditionally and the portable zip has no helper, so there is no in-app Enable button.
 pub fn bundled() -> Option<PathBuf> {
     None
 }
 
+/// The version of the Windows ETW helper answering on its named pipe, if running.
 pub fn version() -> Option<String> {
-    None
+    net::read(net::PIPE).ok().map(|c| c.version)
 }
 
 pub fn install() -> Result<bool, String> {

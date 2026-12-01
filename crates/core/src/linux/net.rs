@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::net::{Counters, HEADER};
+use crate::net::Counters;
 
 /// Where the helper's systemd socket unit listens.
 pub const SOCKET: &str = "/run/sebwatch/net.sock";
@@ -31,14 +31,7 @@ pub fn read(socket: &Path) -> io::Result<Counters> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     let mut text = String::new();
     stream.read_to_string(&mut text)?;
-    let version = text.lines().next().and_then(|l| l.strip_prefix(HEADER));
-    if version.is_none_or(|v| v.trim().is_empty()) || !text.ends_with("\nend\n") {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "no answer from the helper",
-        ));
-    }
-    Ok(Counters::parse(&text))
+    Counters::parse_complete(&text)
 }
 
 /// Connects without waiting: a connect to a socket whose queue is full would block, and fails

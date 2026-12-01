@@ -3781,6 +3781,7 @@ version = "0.2.1"
 dependencies = [
  "libc",
  "sebwatch-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

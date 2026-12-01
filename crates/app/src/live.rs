@@ -29,7 +29,8 @@ pub struct Reader {
     net: Option<(Instant, net::Counters)>,
 }
 
-/// Network rates since the last refresh, bytes/s received and sent, from the helper.
+/// Network (and on Windows, per-process disk) rates since the last refresh, bytes/s, from the
+/// helper.
 #[derive(Default)]
 struct NetRates {
     /// The helper's, empty when it didn't say.
@@ -37,6 +38,9 @@ struct NetRates {
     cgroups: HashMap<u64, (f64, f64)>,
     /// Keyed by (cgroup id, PID).
     processes: HashMap<(u64, u32), (f64, f64)>,
+    /// Per-process disk bytes/s (read, write), Some when the helper reports disk I/O (Windows
+    /// ETW). None on Linux.
+    disk: Option<HashMap<u32, (f64, f64)>>,
 }
 
 impl NetRates {
@@ -50,6 +54,11 @@ impl NetRates {
             version: cur.version.clone(),
             cgroups: net::rates(&prev.groups, &cur.groups, secs),
             processes: net::rates(&prev.processes, &cur.processes, secs),
+            disk: cur.disk.as_ref().map(|cur_disk| {
+                let empty = HashMap::new();
+                let prev_disk = prev.disk.as_ref().unwrap_or(&empty);
+                net::rates(prev_disk, cur_disk, secs)
+            }),
         }
     }
 
@@ -63,6 +72,13 @@ impl NetRates {
     fn process(&self, id: Option<u64>, pid: u32) -> (u64, u64) {
         id.and_then(|id| self.processes.get(&(id, pid)))
             .map_or((0, 0), |&(rx, tx)| (rx as u64, tx as u64))
+    }
+
+    /// A process's disk use (read + write bytes/s) when the helper reports per-process disk I/O
+    /// (Windows ETW); `None` when it doesn't (Linux).
+    fn process_disk(&self, pid: u32) -> Option<u64> {
+        let map = self.disk.as_ref()?;
+        Some(map.get(&pid).map_or(0, |&(r, w)| (r + w) as u64))
     }
 }
 
@@ -224,8 +240,7 @@ impl Reader {
 
     /// `expanded` holds the keys of the apps whose processes are shown.
     pub fn read(&mut self, interval: Duration, expanded: &HashSet<String>) -> io::Result<Snapshot> {
-        let capabilities = self.host.capabilities();
-        if !capabilities.splits_by_app {
+        if !self.host.capabilities().splits_by_app {
             return self.read_unsplit(interval);
         }
         let mem = self.host.memory()?;
@@ -240,6 +255,9 @@ impl Reader {
         let igpu = self.host.igpu();
         let igpu_vram = vram_of_igpu(gpu.is_some() || asleep || unavailable, igpu.as_ref());
         let traffic = self.read_net();
+        // Read after `cpu_io` and `net`: on Windows, `app_disk` follows whether the ETW helper
+        // answered this refresh.
+        let capabilities = self.host.capabilities();
 
         let rate = |group: &GroupKey| rates.get(group).copied().unwrap_or_default();
         // Processes are read only for expanded apps; one that folds up forgets its last sample.
@@ -332,8 +350,9 @@ impl Reader {
                             ram: p.ram,
                             swap: p.swap,
                             cpu: p.cpu_cores as f32,
-                            // Known per group only; an app of one group shows it on the app's row.
-                            disk_per_s: None,
+                            // Known per process when the helper counts disk (Windows ETW); None on
+                            // Linux, where cgroup `io.stat` is per group only.
+                            disk_per_s: traffic.as_ref().and_then(|t| t.process_disk(p.pid)),
                             net_per_s: traffic
                                 .as_ref()
                                 .map(|t| t.process(net_id(&group.group), p.pid)),
@@ -595,6 +614,7 @@ mod tests {
             generation: Some(1),
             groups: HashMap::from([(7, (group, 0))]),
             processes: HashMap::from([((7, 100), (process, 0))]),
+            disk: None,
         };
         let answers = [
             answer(0, 0),
@@ -609,6 +629,32 @@ mod tests {
         let process: u64 = rates.iter().map(|r| r.process(Some(7), 100).0).sum();
         assert_eq!(app, 200 * MB);
         assert_eq!(process, 200 * MB);
+        assert_eq!(rates[0].process_disk(100), None);
+    }
+
+    #[test]
+    fn helper_disk_counters_yield_per_process_disk_rates() {
+        let prev = Counters {
+            version: "0.3.0".into(),
+            generation: Some(1),
+            groups: HashMap::new(),
+            processes: HashMap::new(),
+            disk: Some(HashMap::from([(10, (1000, 2000))])),
+        };
+        let cur = Counters {
+            version: "0.3.0".into(),
+            generation: Some(1),
+            groups: HashMap::new(),
+            processes: HashMap::new(),
+            disk: Some(HashMap::from([(10, (5000, 4000)), (20, (600, 400))])),
+        };
+        let rates = NetRates::between(&prev, &cur, 2.0);
+        // PID 10: (4000 read + 2000 write) / 2 s = 3000 B/s.
+        assert_eq!(rates.process_disk(10), Some(3000));
+        // PID 20: new since prev -> (600 + 400) / 2 s = 500 B/s.
+        assert_eq!(rates.process_disk(20), Some(500));
+        // Idle process not in disk map -> Some(0), not None.
+        assert_eq!(rates.process_disk(30), Some(0));
     }
 
     #[test]
