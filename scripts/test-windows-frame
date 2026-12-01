@@ -7,8 +7,8 @@
 # Maximise button too. Captures of Windows Light, Windows Dark and SebChat with the desktop round
 # them (DWM's shadow) land in target/logs/windows-frame/.
 # Usage: scripts/test-windows-frame   SCALE=125 or SCALE=150 sets the session's scaling. The
-# session is 1920 x 1200, so the 900 x 560 window, moved and resized, fits at 150 %.
-DESKTOP=${DESKTOP:-1920x1200} CHECKS=test-windows-frame REQUIRED='scale
+# session is test-windows-renderer's 1280 x 800; at 150 % the window starts near its minimum size.
+CHECKS=test-windows-frame REQUIRED='scale
 snap button:
 snap button edges
 maximise hover

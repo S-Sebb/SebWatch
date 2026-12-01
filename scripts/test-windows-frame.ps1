@@ -31,6 +31,7 @@ public static class W {
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
     [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
@@ -51,7 +52,10 @@ $started = New-Object System.Collections.Generic.List[int]
 
 function Launch($name, $theme) {
     New-Item -ItemType Directory "$env:APPDATA\sebwatch" -Force | Out-Null
-    Set-Content "$env:APPDATA\sebwatch\settings" "theme=$theme`nsize=900x560" -Encoding ASCII
+    # On a 1280 x 800 session: at 150 % the window, near its 760 x 480 minimum, fits beside the
+    # taskbar with room for the drag.
+    $size = if ($scale -ge 150) { '780x485' } else { '900x560' }
+    Set-Content "$env:APPDATA\sebwatch\settings" "theme=$theme`nsize=$size" -Encoding ASCII
     $p = Start-Process "$dir\sebwatch.exe" -PassThru -RedirectStandardError "$out\$name.err" -RedirectStandardOutput "$out\$name.out"
     $started.Add($p.Id)
     $h = [IntPtr]::Zero
@@ -64,6 +68,9 @@ function Launch($name, $theme) {
     # On the wallpaper, not on this script's console.
     [void][W]::ShowWindow([W]::GetConsoleWindow(), 0)
     Start-Sleep 3
+    # In the top left corner, so its edges stay on the screen after the drag.
+    [void][W]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 0, 0, 0x5)  # SWP_NOSIZE | SWP_NOZORDER
+    Start-Sleep 1
     [void][W]::SetForegroundWindow($h)
     @{ p = $p; h = $h }
 }
@@ -178,11 +185,11 @@ try {
     Start-Sleep 1
     $c = Client $h
     Check 'drag' {
-        Drag ($c.x + [int](300 * $s)) ($c.y + [int](16 * $s)) 120 70
+        Drag ($c.x + [int](300 * $s)) ($c.y + [int](16 * $s)) 60 8
         $n = Client $h
-        if ([math]::Abs($n.x - $c.x - 120) -le 2 -and [math]::Abs($n.y - $c.y - 70) -le 2 -and $n.w -eq $c.w) {
+        if ([math]::Abs($n.x - $c.x - 60) -le 2 -and [math]::Abs($n.y - $c.y - 8) -le 2 -and $n.w -eq $c.w) {
             'PASS drag: the window follows the pointer'
-        } else { "FAIL drag: moved by $($n.x - $c.x),$($n.y - $c.y), want 120,70" }
+        } else { "FAIL drag: moved by $($n.x - $c.x),$($n.y - $c.y), want 60,8" }
     }
     $c = Client $h
     Check 'minimum size' {
