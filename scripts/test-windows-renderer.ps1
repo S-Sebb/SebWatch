@@ -53,7 +53,10 @@ function Launch($name, $backend) {
 function Quit($a, $name) {
     if ($a.p.HasExited) { return }
     Stop-Process -Id $a.p.Id -Force
-    if (-not $a.p.WaitForExit(10000)) { throw "$name still running 10 s after it was stopped" }
+    if (-not $a.p.WaitForExit(10000)) {
+        taskkill /PID $a.p.Id /T /F | Out-Null
+        throw "$name still running 10 s after it was stopped"
+    }
 }
 
 try {

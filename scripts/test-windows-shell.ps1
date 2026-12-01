@@ -38,10 +38,11 @@ public static class W {
     [DllImport("user32.dll")] public static extern bool PeekMessage(out MSG m, IntPtr h, uint min, uint max, uint remove);
     // Whether a hotkey this thread registered went off since the last look.
     public static bool HotkeyFired() { MSG m; return PeekMessage(out m, IntPtr.Zero, 0x0312, 0x0312, 1); }
-    // Presses the keys in order and lets them go in reverse.
+    // Presses the keys in order and lets them go in reverse, held as long as a person would: the
+    // menu's poll needs a chord down for about 100 ms to see it.
     public static void Press(params byte[] keys) {
         foreach (var k in keys) keybd_event(k, 0, 0, UIntPtr.Zero);
-        System.Threading.Thread.Sleep(50);
+        System.Threading.Thread.Sleep(250);
         for (int i = keys.Length - 1; i >= 0; i--) keybd_event(keys[i], 0, 2, UIntPtr.Zero);
     }
 }
@@ -91,14 +92,16 @@ function Shows($a, $name) {
 }
 function Key($k) { [W]::Press($k); Start-Sleep -Milliseconds 300 }
 # Raises $a with its shortcut, then opens the menu from the keyboard (Tab to the menu button) and
-# starts recording (Home, then Down past the four themes to Change shortcut…).
+# starts recording (Home, then Down past the four themes to Change shortcut…). Menu keys go only to
+# SebWatch in front, and the chord only once the menu says it is recording.
 function Recorder($a, [byte[]]$raise) {
     Minimise $a
     [W]::Press($raise)
-    [void](Raised $a)
+    if (-not (Raised $a)) { throw "the shortcut didn't raise SebWatch to open the recorder: $(State $a)" }
     Key $TAB; Key $ENTER; Key $HOME
     foreach ($i in 1..4) { Key $DOWN }
     Key $ENTER
+    if (-not (Shows $a 'Press the new shortcut')) { throw "not recording after Change shortcut…: $(State $a)" }
 }
 
 try {
@@ -114,14 +117,17 @@ try {
     if ($exited -and -not $a.p.HasExited) { Line "PASS second start exits (code $($b.ExitCode))" } else { Line "FAIL second start exits: exited $exited" }
     if (Raised $a) { Line 'PASS second start raises the first' } else { Line "FAIL second start raises the first: $(State $a)" }
 
-    # Nothing saved: Win+Esc, or Ctrl+Alt+Esc where Windows keeps Win+Esc.
+    # Nothing saved: Win+Esc, or Ctrl+Alt+Esc where Windows keeps Win+Esc. The one that worked
+    # opens the recorder below.
     Minimise $a
     [W]::Press($WIN, $ESC)
+    $default = [byte[]]@($WIN, $ESC)
     if (Raised $a) {
         Line 'PASS default shortcut: Win+Esc raises the window'
     } else {
         Minimise $a
         [W]::Press($CTRL, $ALT, $ESC)
+        $default = [byte[]]@($CTRL, $ALT, $ESC)
         if (Raised $a) { Line 'PASS default shortcut: Ctrl+Alt+Esc raises the window (Win+Esc not given)' }
         else { Line "FAIL default shortcut: neither Win+Esc nor Ctrl+Alt+Esc raises it ($(State $a))" }
     }
@@ -139,18 +145,17 @@ try {
         Line 'PASS fallback: Windows gives no app Win+Esc here, so the default check covered it'
     }
 
-    # Recording: the hook takes every key while recording, so a Win chord doesn't reach Windows
-    # (no Start menu); a free chord is taken and saved; one another process holds (this script:
-    # Ctrl+Alt+F8) is caught there too, named as taken and not passed to that process, which has
-    # it back once recording ends.
+    # Recording: a Win chord is saved without opening Start; a free chord is saved; one another
+    # process holds (this script: Ctrl+Alt+F8) goes to that process, and the menu, polling the
+    # keys held, names it as taken and keeps the old keys.
     Remove-Item $settings -ErrorAction SilentlyContinue
     $a = Launch 'record'
-    Recorder $a @($WIN, $ESC)
+    Recorder $a $default
     [W]::Press($WIN, $F7)
     Start-Sleep 1
     $text = Get-Content $settings -Raw -ErrorAction SilentlyContinue
-    if ($text -match 'shortcut=Win\+F7' -and [W]::GetForegroundWindow() -eq $a.h) { Line 'PASS recorder keeps Win from Windows (Win+F7, no Start menu)' }
-    else { Line "FAIL recorder keeps Win from Windows: settings '$text', $(State $a)" }
+    if ($text -match 'shortcut=Win\+F7' -and [W]::GetForegroundWindow() -eq $a.h) { Line 'PASS recorder saves a Win chord (Win+F7, no Start menu)' }
+    else { Line "FAIL recorder saves a Win chord: settings '$text', $(State $a)" }
     Quit $a
     $a = Launch 'record-free'
     Recorder $a @($WIN, $F7)
@@ -164,18 +169,14 @@ try {
         Recorder $a @($CTRL, $ALT, $F7)
         [W]::Press($CTRL, $ALT, $F8)
         Start-Sleep 1
-        $stolen = [W]::HotkeyFired()
+        $fired = [W]::HotkeyFired()
         $shown = Shows $a 'Ctrl+Alt+F8 is taken by another app.'
         # Recording stopped at F8: F9 now changes nothing.
         [W]::Press($CTRL, $ALT, $F9)
         Start-Sleep 1
         $text = Get-Content $settings -Raw -ErrorAction SilentlyContinue
-        if (-not $stolen -and $shown -and $text -match 'shortcut=Ctrl\+Alt\+F7') { Line 'PASS recorder catches a chord another app holds (Ctrl+Alt+F8)' }
-        else { Line "FAIL recorder catches a chord another app holds: went to that app $stolen, taken shown $shown, settings '$text'" }
-        [W]::Press($CTRL, $ALT, $F8)
-        Start-Sleep 1
-        if ([W]::HotkeyFired()) { Line 'PASS held chord back: Ctrl+Alt+F8 reaches its app after recording' }
-        else { Line 'FAIL held chord back: Ctrl+Alt+F8 no longer reaches its app' }
+        if ($fired -and $shown -and $text -match 'shortcut=Ctrl\+Alt\+F7') { Line 'PASS recorder catches a chord another app holds (Ctrl+Alt+F8)' }
+        else { Line "FAIL recorder catches a chord another app holds: reached that app $fired, taken shown $shown, settings '$text'" }
         [void][W]::UnregisterHotKey([IntPtr]::Zero, 8)
         Quit $a
     } else {

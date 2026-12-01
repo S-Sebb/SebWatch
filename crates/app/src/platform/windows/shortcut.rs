@@ -1,13 +1,12 @@
 //! The keys of SebWatch's global shortcut (#120): named as the ☰ menu shows them and the settings
-//! file keeps them ("Win+Esc"), and turned into what `RegisterHotKey` takes; and the recorder the
-//! keyboard hook runs while the menu records new keys.
+//! file keeps them ("Win+Esc"), and turned into what `RegisterHotKey` takes; and the chord held
+//! down while the menu records, which another app's hotkey may take before the menu sees it.
 
 use slint::platform::Key;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_F1, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
-    VK_UP,
+    VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_RWIN,
+    VK_SHIFT, VK_SPACE, VK_UP,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,95 +114,50 @@ impl Keys {
         Self::usable(Keys { modifiers, key })
     }
 
-    /// The keys a key press seen by the keyboard hook stands for: a virtual key and the `MOD_*`
-    /// flags held. None as for `pressed`, and for Ctrl, Alt, Shift and Win themselves.
-    pub fn from_virtual(key: u16, modifiers: u32) -> Option<Keys> {
-        key_name(key)?;
-        Self::usable(Keys { modifiers, key })
-    }
-
     fn usable(self) -> Option<Keys> {
         (self.modifiers & (MOD_CONTROL | MOD_ALT | MOD_WIN) != 0).then_some(self)
     }
 }
 
-/// The modifier keys, left, right and either, and their `MOD_*` flags.
-const MODIFIER_KEYS: [(u16, u32); 11] = [
+/// The modifier keys, as `GetAsyncKeyState` reads them (either side), and their `MOD_*` flags.
+const MODIFIER_KEYS: [(u16, u32); 5] = [
     (VK_CONTROL, MOD_CONTROL),
-    (VK_LCONTROL, MOD_CONTROL),
-    (VK_RCONTROL, MOD_CONTROL),
     (VK_MENU, MOD_ALT),
-    (VK_LMENU, MOD_ALT),
-    (VK_RMENU, MOD_ALT),
     (VK_SHIFT, MOD_SHIFT),
-    (VK_LSHIFT, MOD_SHIFT),
-    (VK_RSHIFT, MOD_SHIFT),
     (VK_LWIN, MOD_WIN),
     (VK_RWIN, MOD_WIN),
 ];
 
-/// What a key the recorder takes means for the menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Recorded {
-    /// The modifiers held so far, as `MOD_*` flags.
-    Held(u32),
-    /// Escape alone.
-    Cancelled,
-    Keys(Keys),
+/// The chord held down now, by whether each virtual key is down: a key with a name and Ctrl, Alt
+/// or Win; None for anything less.
+pub fn held(down: impl Fn(u16) -> bool) -> Option<Keys> {
+    let modifiers = MODIFIER_KEYS
+        .iter()
+        .filter(|(key, _)| down(*key))
+        .fold(0, |all, (_, flag)| all | flag);
+    let key = (1..=0xFE).find(|&key| key_name(key).is_some() && down(key))?;
+    Keys { modifiers, key }.usable()
 }
 
-/// The modifiers held, as the menu shows them while recording: "Ctrl+Alt+…"; empty for none.
-pub fn held_name(modifiers: u32) -> String {
-    if modifiers == 0 {
-        return String::new();
-    }
-    format!("{}+…", Keys { modifiers, key: 0 }.name())
-}
-
-/// The keyboard hook's state. While `armed` (recording) every key pressed with SebWatch in front
-/// is taken from Windows, modifiers too, and so is everything after it until it is let go: its
-/// repeats and its release. No app sees the chord, and Windows never sees Win go down, so it
-/// opens no Start menu.
+/// Polls of the chord held while the menu records. A free chord reaches the menu as a key event
+/// within a poll or two, which ends the recording; one still held after `TAKEN_AFTER` polls never
+/// arrived, because another app's hotkey took it.
 #[derive(Debug, Default)]
-pub struct Recorder {
-    pub armed: bool,
-    taken: Vec<u32>,
+pub struct Watch {
+    chord: Option<Keys>,
+    polls: u32,
 }
 
-impl Recorder {
-    /// One key event, by virtual key: whether it is taken from Windows, and what it records.
-    pub fn key(&mut self, key: u32, down: bool, in_front: bool) -> (bool, Option<Recorded>) {
-        let owed = self.taken.contains(&key);
-        if !down {
-            self.taken.retain(|&k| k != key);
-            return (owed, None);
-        }
-        if owed || !self.armed || !in_front {
-            // A repeat of a taken key, or a key that goes to Windows as usual.
-            return (owed, None);
-        }
-        self.taken.push(key);
-        let modifiers = MODIFIER_KEYS
-            .iter()
-            .filter(|(k, _)| self.taken.contains(&u32::from(*k)))
-            .fold(0, |all, (_, flag)| all | flag);
-        let recorded = if MODIFIER_KEYS.iter().any(|(k, _)| u32::from(*k) == key) {
-            Recorded::Held(modifiers)
-        } else if key == u32::from(VK_ESCAPE) && modifiers & !MOD_SHIFT == 0 {
-            self.armed = false;
-            Recorded::Cancelled
-        } else if let Some(keys) = Keys::from_virtual(key as u16, modifiers) {
-            self.armed = false;
-            Recorded::Keys(keys)
-        } else {
-            return (true, None);
-        };
-        (true, Some(recorded))
-    }
+pub const TAKEN_AFTER: u32 = 3;
 
-    /// Whether the hook is still needed: recording, or a key it took not let go yet.
-    pub fn busy(&self) -> bool {
-        self.armed || !self.taken.is_empty()
+impl Watch {
+    /// One poll: the chord another app took, once.
+    pub fn poll(&mut self, held: Option<Keys>) -> Option<Keys> {
+        if held != self.chord {
+            (self.chord, self.polls) = (held, 0);
+        }
+        self.polls += 1;
+        self.chord.filter(|_| self.polls == TAKEN_AFTER)
     }
 }
 
@@ -220,7 +174,7 @@ pub fn pick(saved: Option<Keys>, mut register: impl FnMut(Keys) -> bool) -> (Key
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT, FALLBACK, Keys, Recorded, Recorder, held_name, pick};
+    use super::{DEFAULT, FALLBACK, Keys, TAKEN_AFTER, Watch, held, pick};
 
     #[test]
     fn names_read_back_as_the_same_keys() {
@@ -278,67 +232,32 @@ mod tests {
         });
         assert_eq!(picked, (ctrl_alt_f9.unwrap(), false));
         assert_eq!(tried, [ctrl_alt_f9.unwrap()]);
-        // A modifier alone, as the keyboard hook sees it, is no shortcut.
-        assert_eq!(Keys::from_virtual(0xA2, super::MOD_CONTROL), None);
-        assert_eq!(
-            Keys::from_virtual(0x78, super::MOD_CONTROL | super::MOD_ALT),
-            ctrl_alt_f9
-        );
     }
 
     #[test]
-    fn the_recorder_takes_a_chord_through_its_release() {
-        let (ctrl, alt, win, esc, f8, a) = (0xA2, 0xA4, 0x5B, 0x1B, 0x77, 0x41);
-        let mut r = Recorder {
-            armed: true,
-            ..Default::default()
-        };
-        // Not in front: Windows has the keys.
-        assert_eq!(r.key(ctrl, true, false), (false, None));
-        assert_eq!(r.key(ctrl, false, false), (false, None));
-        assert_eq!(
-            r.key(ctrl, true, true),
-            (true, Some(Recorded::Held(super::MOD_CONTROL)))
-        );
-        let held = r.key(alt, true, true);
-        assert_eq!(held_name(super::MOD_CONTROL | super::MOD_ALT), "Ctrl+Alt+…");
-        assert_eq!(
-            held,
-            (
-                true,
-                Some(Recorded::Held(super::MOD_CONTROL | super::MOD_ALT))
-            )
-        );
-        assert_eq!(
-            r.key(f8, true, true),
-            (
-                true,
-                Some(Recorded::Keys(Keys::parse("Ctrl+Alt+F8").unwrap()))
-            )
-        );
-        // Recorded: F8's repeat and every release are still taken, a new key isn't.
-        assert_eq!(r.key(f8, true, true), (true, None));
-        assert_eq!(r.key(a, true, true), (false, None));
-        assert!(r.busy());
-        for key in [f8, alt, ctrl] {
-            assert_eq!(r.key(key, false, true), (true, None));
-        }
-        assert!(!r.busy());
-        assert_eq!(r.key(a, false, true), (false, None));
+    fn a_chord_still_held_after_some_polls_was_taken() {
+        let ctrl_alt_f8 = Keys::parse("Ctrl+Alt+F8");
+        // Either Ctrl and Alt, and F8 (0x77), as GetAsyncKeyState reads them.
+        assert_eq!(held(|k| [0x11, 0x12, 0x77].contains(&k)), ctrl_alt_f8);
+        assert_eq!(held(|k| [0x5B, 0x1B].contains(&k)), Some(DEFAULT));
+        // Modifiers alone, or a key without Ctrl, Alt or Win, are no chord.
+        assert_eq!(held(|k| [0x11, 0x12].contains(&k)), None);
+        assert_eq!(held(|k| [0x10, 0x41].contains(&k)), None);
 
-        // Escape alone stops recording; with Win it is a chord, and Win never reaches Windows.
-        r.armed = true;
-        assert_eq!(r.key(esc, true, true), (true, Some(Recorded::Cancelled)));
-        assert_eq!(r.key(esc, false, true), (true, None));
-        r.armed = true;
+        let mut watch = Watch::default();
+        assert_eq!(watch.poll(None), None);
+        // Let go before the last poll (the menu had it): nothing.
+        for _ in 1..TAKEN_AFTER {
+            assert_eq!(watch.poll(ctrl_alt_f8), None);
+        }
+        assert_eq!(watch.poll(None), None);
+        // Held on: named once.
+        let polls: Vec<_> = (0..TAKEN_AFTER + 2)
+            .map(|_| watch.poll(ctrl_alt_f8))
+            .collect();
         assert_eq!(
-            r.key(win, true, true),
-            (true, Some(Recorded::Held(super::MOD_WIN)))
+            polls.iter().flatten().collect::<Vec<_>>(),
+            [&ctrl_alt_f8.unwrap()]
         );
-        assert_eq!(
-            r.key(esc, true, true),
-            (true, Some(Recorded::Keys(DEFAULT)))
-        );
-        assert_eq!(r.key(win, false, true), (true, None));
     }
 }

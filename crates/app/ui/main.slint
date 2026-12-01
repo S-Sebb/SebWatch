@@ -1274,7 +1274,7 @@ export global Shortcut {
     // Waiting for the new keys; `held` shows the modifiers pressed so far ("Ctrl+Alt+…").
     in-out property <bool> recording;
     in-out property <string> held;
-    // Recording starts or stops: Windows hooks the keyboard meanwhile, as keys another app holds
+    // Recording starts or stops: Windows polls the keys held meanwhile, as keys another app holds
     // never reach the window.
     callback record(bool);
     // A key pressed while recording, with Ctrl, Alt, Shift and Win.

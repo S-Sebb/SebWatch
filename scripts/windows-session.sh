@@ -9,7 +9,9 @@
 # script don't share it), built from the repo's tracked files in a MinGW container (podman); the
 # patch command gets the copy's folder first. Each source tree and patch has its own copy and
 # Cargo target folder under cache/, built one run at a time: a build from another tree, or with
-# another patch, never stands in for this one (the copy keeps the files' times).
+# another patch, never stands in for this one. The copy is synced by content: a file that changed
+# gets a fresh time, so Cargo rebuilds it even when its time in the repo is older than the last
+# build (a file changed after a snapshot, before Cargo compiled it).
 build_exe() {
     local logs=$1; shift
     local cache=$HOME/t3-apps/SebWatch/cache
@@ -24,8 +26,10 @@ build_exe() {
     mkdir -p "$build" /tmp/agent-locks
     {
         flock -w 3600 9 || { echo "FAIL build: no build lock in 1 h"; exit 1; }
-        rm -rf "$build/src" && mkdir -p "$build/src"
-        git -C "$repo" ls-files -z | (cd "$repo" && xargs -0 tar -c) | tar -x -C "$build/src"
+        rm -rf "$build/stage" && mkdir -p "$build/stage" "$build/src"
+        git -C "$repo" ls-files -z | (cd "$repo" && xargs -0 tar -c) | tar -x -C "$build/stage"
+        rsync -r --checksum --delete "$build/stage/" "$build/src/" && rm -rf "$build/stage" ||
+            { echo "FAIL build: source not synced"; exit 1; }
         if [ $# -gt 0 ]; then
             "$@" "$build/src" >"$logs/patch.log" 2>&1 || { echo "FAIL patch (see $logs/patch.log)"; exit 1; }
         fi
@@ -42,6 +46,11 @@ build_exe() {
     echo "PASS build"
 }
 
+left() { # seconds until <SECONDS deadline>, at most 120 and at least 1: one tps call's limit
+    local n=$(($1 - SECONDS))
+    echo $((n > 120 ? 120 : n < 1 ? 1 : n))
+}
+
 tps() { # Windows PowerShell on TCSBackEnd, script on stdin, UTF-8 out
     local enc
     enc=$( (echo '[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference="SilentlyContinue"'; cat) | iconv -t UTF-16LE | base64 -w0)
@@ -56,6 +65,10 @@ tps() { # Windows PowerShell on TCSBackEnd, script on stdin, UTF-8 out
 # none failed and the machine is left as found.
 run_in_session() {
     local logs=$1 ps1=$2; shift 2
+    # Cleanup first: a run that stops anywhere after this deletes its exe, and once its user
+    # exists, the user too.
+    sid= created= session_id= rdp= tunnel= cleanup_log=$logs/cleanup.log
+    trap cleanup_session EXIT
     local tool
     for tool in gamescope xfreerdp iconv; do
         command -v $tool >/dev/null || { echo "MISSING: $tool (tcs-run's image)"; return 1; }
@@ -71,8 +84,6 @@ run_in_session() {
     local pw script
     pw="Sw-$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')9!"
     script=$(basename "$ps1")
-    sid= created= session_id= rdp= tunnel= cleanup_log=$logs/cleanup.log
-    trap cleanup_session EXIT
     # Named in the log, for a cleanup by hand if the network drops before this run's own.
     echo "user $name" >"$logs/setup.log"
 
@@ -91,7 +102,8 @@ EOF
     # The VPN sometimes drops a 40 MB copy part way: three tries.
     local try
     for try in 1 2 3; do
-        { scp -q "$exe" "TCSBackEnd:C:/$name/sebwatch.exe" && scp -q "$ps1" "TCSBackEnd:C:/$name/"; } 2>>"$logs/setup.log" && break
+        # A stalled copy ends after 5 min instead of holding the device.
+        { timeout 300 scp -q "$exe" "TCSBackEnd:C:/$name/sebwatch.exe" && timeout 60 scp -q "$ps1" "TCSBackEnd:C:/$name/"; } 2>>"$logs/setup.log" && break
         [ $try = 3 ] && { echo "FAIL setup: copy failed 3 times (see $logs/setup.log)"; return 1; }
         sleep 10
     done
@@ -133,11 +145,13 @@ print(w.get_wm_name(), g.width, g.height)
     local until=$((SECONDS + 300))
     while [ $SECONDS -lt $until ]; do
         kill -0 "$rdp" 2>/dev/null || { echo "FAIL session: FreeRDP exited (see $logs/freerdp.log)"; return 1; }
-        session=$(echo "query user '$name' 2>\$null" | tps)
+        session=$(echo "query user '$name' 2>\$null" | T=$(left "$until") tps)
         grep -qE 'Active|运行中' <<<"$session" && break
         sleep 5
     done
     grep -qE 'Active|运行中' <<<"$session" || { echo "FAIL session: no logon in 5 min (see $logs/freerdp.log)"; return 1; }
+    # Logged on, but by this FreeRDP only if it is still there.
+    kill -0 "$rdp" 2>/dev/null || { echo "FAIL session: FreeRDP exited (see $logs/freerdp.log)"; return 1; }
     # The session's ID: the first number on its line (the session name column can be empty).
     session_id=$(awk 'NR > 1 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+$/) { print $i; exit } }' <<<"$session")
     echo "$session" >"$logs/session.txt"
@@ -153,7 +167,7 @@ EOF
     local shot= done= ready
     until=$((SECONDS + 600))
     while [ $SECONDS -lt $until ]; do
-        ready=$(echo "\"\$(Test-Path $dir\\out\\shot-ready.txt) \$(Test-Path $dir\\out\\done.txt)\"" | tps)
+        ready=$(echo "\"\$(Test-Path $dir\\out\\shot-ready.txt) \$(Test-Path $dir\\out\\done.txt)\"" | T=$(left "$until") tps)
         if [ -z "$shot" ] && [[ $ready == True* ]]; then sleep 3; touch "$logs/shot.req"; shot=1; fi
         [[ $ready == *" True" ]] && { done=1; break; }
         sleep 5
