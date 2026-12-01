@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
-# SebWatch's own title bar on Windows (#121), on TCSBackEnd in a Remote Desktop session of a user
-# made for this run, as scripts/test-windows-renderer does it (same build, cleanup and device
-# lock), with scripts/test-windows-frame.ps1's checks: Windows' hit test finds the Maximise button
-# (Snap layouts; Windows Server 2022 shows no flyout, so the test asks the hit test), and it lights
-# up and clicks; double click, drag, resizing down to 760 × 480, the window menu; SebChat's
-# Maximise button too. Captures of Windows Light, Windows Dark and SebChat with the desktop round
-# them (DWM's shadow) land in target/logs/windows-frame/.
+# SebWatch's own title bar on Windows (#121), on TCSBackEnd in a throwaway user's Remote Desktop
+# session (scripts/windows-session.sh), with scripts/test-windows-frame.ps1's checks: Windows' hit
+# test finds the Maximise button (Snap layouts; Windows Server 2022 shows no flyout, so the test
+# asks the hit test), and it lights up and clicks; double click, drag, resizing down to 760 × 480,
+# the window menu; SebChat's Maximise button too.
 # Usage: scripts/test-windows-frame   SCALE=125 or SCALE=150 sets the session's scaling. The
-# session is test-windows-renderer's 1280 x 800; at 150 % the window starts near its minimum size.
-CHECKS=test-windows-frame REQUIRED='scale
-snap button:
-snap button edges
-maximise hover
-maximise click
-double click
-drag
-minimum size
-window menu
-snap button (SebChat)' exec "$(dirname "$0")/test-windows-renderer"
+# session is windows-session.sh's 1280 x 800; at 150 % the window starts near its minimum size.
+# One line per check; logs in target/logs/windows-frame/. Exit 0 only if all pass.
+set -uo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+logs=$repo/target/logs/windows-frame
+. "$repo/scripts/windows-session.sh"
+
+if [ -z "${IN_TCS_RUN:-}" ]; then
+    build_exe "$logs"
+    # Not exec: the exe goes once tcs-run returns, even when it never got the device.
+    trap 'rm -f "$exe"' EXIT
+    cd "$repo" && tcs-run env IN_TCS_RUN=1 exe="$exe" SCALE="${SCALE:-100}" bash "$0"
+    exit
+fi
+
+run_in_session "$logs" "$repo/scripts/test-windows-frame.ps1" \
+    'scale' 'snap button:' 'snap button edges' 'maximise hover' 'maximise click' \
+    'double click' 'drag' 'minimum size' 'window menu' 'snap button (SebChat)'

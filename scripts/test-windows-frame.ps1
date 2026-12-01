@@ -1,4 +1,4 @@
-# Run by scripts/test-windows-frame (through test-windows-renderer's session) in the test user's
+# Run by scripts/test-windows-frame (through scripts/windows-session.sh) in the test user's
 # Remote Desktop session on TCSBackEnd, with the run's folder as its argument. Checks SebWatch's
 # own title bar (#121) with real pointer input in Windows Light and SebChat: Windows sees the
 # Maximise button as its maximise button (Snap layouts), and it hovers and clicks; double click,
