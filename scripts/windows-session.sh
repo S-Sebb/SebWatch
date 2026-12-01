@@ -162,7 +162,13 @@ EOF
         tps >"$logs/results.txt"
     grep -E '^(PASS|FAIL|SKIP|INFO) ' "$logs/results.txt"
     local status=0 check after
-    [ -n "$done" ] || { echo "FAIL run: not done in 10 min (see $logs/results.txt)"; status=1; }
+    if [ -z "$done" ]; then
+        echo "FAIL run: not done in 10 min (see $logs/results.txt)"; status=1
+        # Whether the task ran at all, and what the script left, before cleanup removes them.
+        echo "Get-ScheduledTaskInfo '$name' | Format-List LastRunTime, LastTaskResult; Get-ScheduledTask '$name' | Format-List State; Get-ChildItem $dir -Recurse | Format-Table Length, LastWriteTime, FullName -AutoSize" |
+            tps >"$logs/not-done.txt" 2>&1
+        echo "INFO task and folder: $logs/not-done.txt"
+    fi
     grep -qE '^FAIL ' "$logs/results.txt" && status=1
     # A run cut short passes nothing: every check must have said PASS.
     for check in "$@"; do
