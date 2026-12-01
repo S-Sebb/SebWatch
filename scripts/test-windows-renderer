@@ -6,8 +6,8 @@
 # attempt), 4 starts each; no readings while minimised, readings again once restored; no
 # "refreshing even while hidden". A capture of the session in SebChat's theme over the wallpaper,
 # as Remote Desktop sends it, shows the transparent margin and the shadow (judged by eye).
-# The test build prints "sebwatch-test: read" per reading, from the NVIDIA reader's stub, which every
-# reading calls while it finds no GPU (patched into a copy, never committed).
+# The test build prints "sebwatch-test: read" per reading, from the start of the memory reading,
+# which every reading of the apps calls (patched into a copy, never committed).
 # Usage: scripts/test-windows-renderer   SCALE=125 sets the session's scaling.
 # One line per check; logs in target/logs/windows-renderer/. Exit 0 only if all pass.
 set -uo pipefail
@@ -15,23 +15,22 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 logs=$repo/target/logs/windows-renderer
 . "$repo/scripts/windows-session.sh"
 
-patch_nvidia() {
+patch_reads() {
     python3 - "$1/crates/core/src/windows/host.rs" <<'EOF'
 import sys
 p = sys.argv[1]
 s = open(p).read()
-old = """    fn nvidia(&mut self, _window: Duration) -> Option<Nvidia> {
-        None"""
-assert old in s, "nvidia() stub changed: update the test patch"
-s = s.replace(old, """    fn nvidia(&mut self, _window: Duration) -> Option<Nvidia> {
-        eprintln!("sebwatch-test: read");
-        None""")
+old = """    fn memory(&mut self) -> io::Result<MemorySnapshot> {
+"""
+assert old in s, "memory() changed: update the test patch"
+s = s.replace(old, old + """        eprintln!("sebwatch-test: read");
+""")
 open(p, "w").write(s)
 EOF
 }
 
 if [ -z "${IN_TCS_RUN:-}" ]; then
-    build_exe "$logs" patch_nvidia
+    build_exe "$logs" patch_reads
     # A window app: Windows opens no console for it (PE optional header Subsystem 2, not 3).
     subsystem=$(python3 -c 'import struct, sys
 d = open(sys.argv[1], "rb").read(4096)
