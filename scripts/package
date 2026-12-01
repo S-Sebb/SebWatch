@@ -1,18 +1,39 @@
 #!/usr/bin/env bash
-# Builds the release binary and packs it: `rpm` (needs rpmbuild; build it on Fedora) or
+# Builds the release binary and packs it: `rpm` (needs rpmbuild; build it on Fedora),
 # `appimage` (fetches linuxdeploy; build it on an old distribution, since the AppImage runs only
-# where glibc is at least as new as the build's). Files from scripts/install, version from the
-# workspace Cargo.toml. Writes target/packages/sebwatch-X.Y.Z-1.x86_64.rpm or
-# target/packages/SebWatch-X.Y.Z-x86_64.AppImage and prints its path.
-# Usage: scripts/package rpm|appimage
+# where glibc is at least as new as the build's), `msi` (Windows; installs pinned WiX v5 via
+# dotnet), or `zip` (Windows portable archive, without the helper). Version from the workspace
+# Cargo.toml. Writes target/packages/sebwatch-X.Y.Z-1.x86_64.rpm,
+# target/packages/SebWatch-X.Y.Z-x86_64.AppImage, target/packages/SebWatch-X.Y.Z-x86_64.msi or
+# target/packages/SebWatch-X.Y.Z-x86_64.zip and prints its path.
+# Usage: scripts/package rpm|appimage|msi|zip
 set -euo pipefail
 cd "$(dirname "$0")/.."
-kind=${1:?usage: scripts/package rpm|appimage}
+kind=${1:?usage: scripts/package rpm|appimage|msi|zip}
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 out=$PWD/target/packages
 mkdir -p "$out"
 
-cargo build --release --locked -p sebwatch -p sebwatch-net
+winpath() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+case $kind in
+rpm|appimage|msi)
+    cargo build --release --locked -p sebwatch -p sebwatch-net
+    ;;
+zip)
+    cargo build --release --locked -p sebwatch
+    ;;
+*)
+    echo "usage: scripts/package rpm|appimage|msi|zip" >&2
+    exit 2
+    ;;
+esac
 
 case $kind in
 rpm)
@@ -52,5 +73,57 @@ appimage)
         --output appimage >&2
     echo "$out/SebWatch-$version-x86_64.AppImage"
     ;;
-*) echo "usage: scripts/package rpm|appimage" >&2; exit 2 ;;
+msi)
+    # A pinned WiX v5 CLI and Util extension, so every release builds identically.
+    wix_version=5.0.2
+    tools=$PWD/target/tools/wix-$wix_version
+    wix=$tools/wix.exe
+    if [ ! -x "$wix" ] || ! MSYS_NO_PATHCONV=1 "$wix" --version >/dev/null 2>&1; then
+        rm -rf "$tools"
+        mkdir -p "$tools"
+        MSYS_NO_PATHCONV=1 dotnet tool install --tool-path "$(winpath "$tools")" wix --version "$wix_version" >&2
+    fi
+    if ! MSYS_NO_PATHCONV=1 "$wix" extension list -g WixToolset.Util.wixext 2>/dev/null \
+            | grep -Fq "WixToolset.Util.wixext $wix_version"; then
+        MSYS_NO_PATHCONV=1 "$wix" extension add -g "WixToolset.Util.wixext/$wix_version" >&2
+    fi
+    wix_tmp=$PWD/target/wix
+    rm -rf "$wix_tmp"
+    msi=$out/SebWatch-$version-x86_64.msi
+    rm -f "$msi"
+    MSYS_NO_PATHCONV=1 "$wix" build \
+        -arch x64 \
+        -ext "WixToolset.Util.wixext/$wix_version" \
+        -pdbtype none \
+        -intermediateFolder "$(winpath "$wix_tmp")" \
+        -d "ProductVersion=$version" \
+        -d "SebWatchExe=$(winpath "$PWD/target/release/sebwatch.exe")" \
+        -d "SebWatchNetExe=$(winpath "$PWD/target/release/sebwatch-net.exe")" \
+        -d "LicensePath=$(winpath "$PWD/LICENSE")" \
+        -d "IconPath=$(winpath "$PWD/art/sebwatch.ico")" \
+        -o "$(winpath "$msi")" \
+        "$(winpath "$PWD/packaging/windows/sebwatch.wxs")" >&2
+    MSYS_NO_PATHCONV=1 "$wix" msi validate \
+        -intermediateFolder "$(winpath "$wix_tmp")" \
+        "$(winpath "$msi")" >&2
+    echo "$msi"
+    ;;
+zip)
+    # Portable zip: sebwatch.exe + LICENSE only (no sebwatch-net.exe, so Disk and
+    # Download/Upload stay hidden without an admin install).
+    stage=$PWD/target/zip-stage
+    rm -rf "$stage"
+    mkdir -p "$stage"
+    cp target/release/sebwatch.exe LICENSE "$stage/"
+    archive=$out/SebWatch-$version-x86_64.zip
+    rm -f "$archive"
+    if command -v powershell.exe >/dev/null 2>&1; then
+        STAGE_DIR=$(winpath "$stage") ARCHIVE_PATH=$(winpath "$archive") \
+            powershell.exe -NoProfile -NonInteractive -Command \
+            'Compress-Archive -Path (Join-Path $env:STAGE_DIR "*") -DestinationPath $env:ARCHIVE_PATH -Force' >&2
+    else
+        (cd "$stage" && zip -q "$archive" sebwatch.exe LICENSE) >&2
+    fi
+    echo "$archive"
+    ;;
 esac

@@ -1,16 +1,28 @@
 name: Release packages
 
-# A pushed vX.Y.Z tag builds the rpm and the AppImage, tests them and attaches them to that tag's
-# release. The release itself, with its patch notes, is made by hand (docs/release.md); if it
-# doesn't exist yet, the job makes a draft, so nothing is ever published from here. Run by hand
-# (workflow_dispatch) or on a PR, it builds and tests both and keeps them as the run's artifacts only.
+# A pushed vX.Y.Z tag builds the rpm, AppImage, MSI and portable zip, tests them and attaches them
+# to that tag's release. The release itself, with its patch notes, is made by hand
+# (docs/release.md); if it doesn't exist yet, the job makes a draft, so nothing is ever published
+# from here. Run by hand (workflow_dispatch) or on a PR, it builds and tests all four and keeps
+# them as the run's artifacts only.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
   # A PR that changes how the packages build builds and tests them the same way.
   pull_request:
-    paths: [".github/workflows/release.yml", "packaging/**", "scripts/package", "scripts/test-packages", "Cargo.toml", "Cargo.lock"]
+    paths:
+      [
+        ".github/workflows/release.yml",
+        "packaging/**",
+        "scripts/package",
+        "scripts/test-packages",
+        "scripts/test-windows-packages.ps1",
+        "crates/net/**",
+        "art/sebwatch.ico",
+        "Cargo.toml",
+        "Cargo.lock",
+      ]
 
 jobs:
   rpm:
@@ -46,6 +58,41 @@ jobs:
           path: target/packages/*.AppImage
           if-no-files-found: error
 
+  msi:
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.x"
+      - name: Build
+        shell: bash
+        run: scripts/package msi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msi
+          path: target/packages/*.msi
+          if-no-files-found: error
+
+  zip:
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        shell: bash
+        run: scripts/package zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zip
+          path: target/packages/*.zip
+          if-no-files-found: error
+
   test:
     needs: [rpm, appimage]
     runs-on: ubuntu-24.04
@@ -53,17 +100,62 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: rpm
           path: target/packages
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+          path: target/packages
       - name: Test in Fedora and Ubuntu containers
         run: chmod +x target/packages/*.AppImage && scripts/test-packages
       - name: Logs
         if: failure()
         run: tail -n 100 target/logs/packages-*.log
 
+  test-windows:
+    needs: [msi, zip]
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: msi
+          path: target/packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: zip
+          path: target/packages
+      - name: Test MSI install/uninstall and portable zip
+        timeout-minutes: 10
+        shell: powershell
+        run: '& .\scripts\test-windows-packages.ps1'
+      - name: Logs
+        if: failure()
+        shell: powershell
+        run: |
+          Get-ChildItem -Path 'target\logs' -Include 'msi-*.log', 'windows-packages-*.log' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Output "=== $($_.Name) ==="
+            if ($_.Name -like 'msi-*.log') {
+              $hits = Select-String -Path $_.FullName -Pattern 'Return value 3' -Context 2, 2 -ErrorAction SilentlyContinue
+              if ($hits) {
+                Write-Output "--- Return value 3 matches ---"
+                $hits | ForEach-Object { $_.ToString() }
+              }
+            }
+            Get-Content -Path $_.FullName -Tail 100 -ErrorAction SilentlyContinue
+          }
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-package-test-logs
+          path: target/logs/
+          if-no-files-found: ignore
+
   attach:
     if: github.event_name == 'push'
-    needs: test
+    needs: [test, test-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

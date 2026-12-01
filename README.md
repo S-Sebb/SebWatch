@@ -51,11 +51,13 @@
 
 | Needs | Why |
 |---|---|
-| **Linux** with cgroup v2 and a systemd user session | Each app the desktop starts runs in its own group, which is what SebWatch reads |
-| **NVIDIA driver** (optional) | For NVIDIA GPU and VRAM readings; without it the VRAM bar and the VRAM tile are hidden, and the table shows — in their columns. Intel and AMD GPUs are read without a driver of their own |
-| **Rust** (stable) and the fontconfig and xkbcommon development packages | Only to build it yourself: `fontconfig-devel libxkbcommon-devel` on Fedora |
+| **Linux** with cgroup v2 and a systemd user session, or **Windows 10 (22H2) / Windows 11** (x64) | On Linux each app runs in its own cgroup; on Windows SebWatch reads processes, memory, CPU and GPU through Windows APIs |
+| **NVIDIA driver** (optional on Linux) | On Linux, for NVIDIA GPU and VRAM readings; without it the VRAM bar and tile are hidden. Intel and AMD GPUs on Linux, and GPUs on Windows, need no extra driver |
+| **Rust** (stable), plus `fontconfig-devel libxkbcommon-devel` on Linux | Only to build it yourself |
 
-Each [release](https://github.com/S-Sebb/SebWatch/releases) has two packages:
+Each [release](https://github.com/S-Sebb/SebWatch/releases) has packages for Linux and Windows:
+
+### Linux
 
 - **Fedora and Nobara:** the `.rpm`. Install it with dnf, which brings the libraries it needs,
   and remove it with `sudo dnf remove sebwatch`:
@@ -87,6 +89,22 @@ scripts/uninstall    # removes exactly what install put there
 
 Both take another prefix as an argument (`scripts/install /usr/local`). SebWatch then appears in
 the app menu under System. The chosen theme is kept in `~/.config/sebwatch/settings`.
+
+### Windows
+
+- **Installer (recommended):** `SebWatch-X.Y.Z-x86_64.msi`. Installs per-machine into
+  `C:\Program Files\SebWatch` with a Start Menu shortcut and the `SebWatchHelper` Windows
+  service, which collects per-app Disk, Download and Upload activity. It asks for administrator
+  approval once when installing (and when updating), and uninstalling from **Settings → Apps**
+  stops and removes the service cleanly.
+- **Portable zip:** `SebWatch-X.Y.Z-x86_64.zip`. Unzip anywhere and run `sebwatch.exe` — no
+  installer and no administrator prompt. It ships without the `SebWatchHelper` service, so
+  the per-app Disk, Download and Upload columns stay hidden unless the helper service is
+  installed separately.
+
+> **Windows SmartScreen:** The Windows packages are currently unsigned, so Windows Defender
+> SmartScreen may show *"Windows protected your PC"* on first run. Select **More info** and then
+> **Run anyway** to continue.
 
 ### Win+Esc on KDE Plasma
 
