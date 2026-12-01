@@ -2159,6 +2159,97 @@ fn bench_refresh() {
     }
 }
 
+/// #169: growing and shrinking the tile count at runtime in both narrow (1-col) and wide (2-col)
+/// layouts must not panic in Slint's layout engine, and keeps every tile's position and size right.
+#[test]
+fn tiles_grow_and_shrink_without_panicking() {
+    let (shot, ui) = sample_window();
+    let sample_tiles: Vec<crate::Tile> = ui.get_tiles().iter().collect();
+    assert!(
+        sample_tiles.len() >= 4,
+        "sample should have at least 4 tiles, got {}",
+        sample_tiles.len()
+    );
+    let make_tiles = |n: usize| -> slint::ModelRc<crate::Tile> {
+        let items: Vec<_> = (0..n)
+            .map(|i| sample_tiles[i % sample_tiles.len()].clone())
+            .collect();
+        slint::ModelRc::from(Rc::new(slint::VecModel::from(items)))
+    };
+
+    for (width, wide) in [(1000, false), (1500, true)] {
+        let height = 844;
+        let at = Shot {
+            width,
+            height,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        at.window.set_size(PhysicalSize::new(width, height));
+        // Start with 1 tile, then grow and shrink in place via VecModel (as `refill` does).
+        ui.set_tiles(make_tiles(1));
+        at.render();
+        let cols = if wide { 2 } else { 1 };
+        for count in [1, 2, 3, 4, 2, 4, 3, 1, 4] {
+            let model = ui.get_tiles();
+            let vec = model
+                .as_any()
+                .downcast_ref::<slint::VecModel<crate::Tile>>()
+                .expect("VecModel");
+            while vec.row_count() > count {
+                vec.remove(vec.row_count() - 1);
+            }
+            while vec.row_count() < count {
+                let idx = vec.row_count();
+                vec.push(sample_tiles[idx % sample_tiles.len()].clone());
+            }
+            at.render();
+
+            let list = ElementHandle::find_by_accessible_label(&ui, "Totals")
+                .find(|e| e.accessible_role() == Some(AccessibleRole::List))
+                .expect("Totals tile list");
+            let items: Vec<_> = list
+                .query_descendants()
+                .match_accessible_role(AccessibleRole::ListItem)
+                .find_all();
+            assert_eq!(
+                items.len(),
+                count,
+                "wide={wide}: expected {count} tiles, got {}",
+                items.len()
+            );
+            let origin = items[0].absolute_position();
+            let row_h = items[0].size().height;
+            for (i, item) in items.iter().enumerate() {
+                let pos = item.absolute_position();
+                let size = item.size();
+                assert!(
+                    (size.width - 180.0).abs() < 0.5,
+                    "wide={wide}, count={count}, tile {i}: width {}",
+                    size.width
+                );
+                assert!(
+                    (size.height - row_h).abs() < 0.5,
+                    "wide={wide}, count={count}, tile {i}: height {} != {row_h}",
+                    size.height
+                );
+                let expected_x = origin.x + (i % cols) as f32 * (180.0 + 8.0);
+                let expected_y = origin.y + (i / cols) as f32 * (row_h + 8.0);
+                assert!(
+                    (pos.x - expected_x).abs() < 0.5,
+                    "wide={wide}, count={count}, tile {i}: x {} != {expected_x}",
+                    pos.x
+                );
+                assert!(
+                    (pos.y - expected_y).abs() < 0.5,
+                    "wide={wide}, count={count}, tile {i}: y {} != {expected_y}",
+                    pos.y
+                );
+            }
+        }
+    }
+}
+
 /// The sample without the network helper: Download and Upload hidden.
 fn no_net() -> crate::model::Snapshot {
     let mut s = crate::sample::snapshot();

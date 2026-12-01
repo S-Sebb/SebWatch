@@ -1196,17 +1196,29 @@ component TileStrip inherits FocusScope {
         }
         accept
     }
-    grid := GridLayout {
+    // Explicit rows instead of a dynamic `for` inside `GridLayout`, which panics in
+    // i-slint-core 1.18.1 when `root.tiles.length` grows at runtime (#169).
+    grid := VerticalLayout {
         spacing: root.gap;
-        for tile[i] in root.tiles: TileView {
-            tile: tile;
-            index: i;
-            focused: root.has-focus && i == root.at;
-            squeeze: root.squeeze / root.rows;
-            // Fixed: the grid would otherwise give the columns unequal widths.
-            width: 180px;
-            row: floor(i / root.columns);
-            col: mod(i, root.columns);
+        for r in root.rows: HorizontalLayout {
+            spacing: root.gap;
+            alignment: start;
+            vertical-stretch: 1;
+            TileView {
+                tile: root.tiles[r * root.columns];
+                index: r * root.columns;
+                focused: root.has-focus && self.index == root.at;
+                squeeze: root.squeeze / max(1, root.rows);
+                // Fixed: the columns stay equal widths regardless of contents.
+                width: 180px;
+            }
+            if root.wide && r * root.columns + 1 < root.tiles.length: TileView {
+                tile: root.tiles[r * root.columns + 1];
+                index: r * root.columns + 1;
+                focused: root.has-focus && self.index == root.at;
+                squeeze: root.squeeze / max(1, root.rows);
+                width: 180px;
+            }
         }
     }
 }
