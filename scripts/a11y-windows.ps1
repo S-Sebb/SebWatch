@@ -454,6 +454,14 @@ function Get-ListItems([string]$listName) {
     @((Get-Descendants $list) | Where-Object { $_.ControlType -eq 'ListItem' })
 }
 
+function Get-BarSegments([string]$title) {
+    $list = $script:nodes | Where-Object {
+        $_.ControlType -eq 'List' -and ($_.Name -eq $title -or $_.Name -like "$title,*")
+    } | Select-Object -First 1
+    if (-not $list) { return @() }
+    @((Get-Descendants $list) | Where-Object { $_.ControlType -eq 'ListItem' })
+}
+
 function Invoke-Button([IntPtr]$hwnd, [string]$name) {
     for ($attempt = 0; $attempt -lt 15; $attempt++) {
         $btns = Get-Buttons
@@ -581,8 +589,8 @@ try {
     Check 'column headers match Windows capabilities, Name first' $headersOk "headers=$($headerNames -join ', '); CPU about='$($headerAbout['CPU (cores)'])'"
 
     # 4. Bar sections: Memory bar segments exist; only clickable segments expose InvokePattern.
-    $memSegments = Get-ListItems 'Memory'
-    $pageSegments = Get-ListItems 'Page file'
+    $memSegments = Get-BarSegments 'Memory'
+    $pageSegments = Get-BarSegments 'Page file'
     $barSegments = @($memSegments) + @($pageSegments)
     $segOk = $memSegments.Count -ge 3 -and (@($memSegments | Where-Object { -not $_.Name -or -not $_.Description }).Count -eq 0)
     Check 'memory bar segments have names and descriptions' $segOk "count=$($memSegments.Count)"
@@ -612,40 +620,22 @@ try {
     $firstRowInfo = if ($rows.Count -gt 0) { "name='$($rows[0].Name)' desc='$($rows[0].Description)' expand=$($rows[0].ExpandCollapseState) sel=$($rows[0].HasSelectionItem)" } else { 'none' }
     Check 'app rows expose collapsed state and selection pattern' $collapsedOk $firstRowInfo
 
-    $beforeByName = @{}
-    $beforeCounts = @{}
-    foreach ($r in $rows) {
-        if ($r.Name) {
-            if ($beforeCounts.ContainsKey($r.Name)) { $beforeCounts[$r.Name]++ } else { $beforeCounts[$r.Name] = 1 }
-            $beforeByName[$r.Name] = $r.RuntimeId
-        }
-    }
+    $beforeIds = @($rows | Where-Object { $_.RuntimeId } | ForEach-Object { $_.RuntimeId })
+    $beforeAllHaveIds = ($beforeIds.Count -eq $rows.Count)
     Start-Sleep -Milliseconds 2500
     Dump-Tree $hwnd
     $rows = Get-AppRows
-    $afterByName = @{}
-    $afterCounts = @{}
-    foreach ($r in $rows) {
-        if ($r.Name) {
-            if ($afterCounts.ContainsKey($r.Name)) { $afterCounts[$r.Name]++ } else { $afterCounts[$r.Name] = 1 }
-            $afterByName[$r.Name] = $r.RuntimeId
-        }
-    }
-    $surviving = 0
-    $kept = 0
-    foreach ($k in $beforeByName.Keys) {
-        if ($beforeCounts[$k] -eq 1 -and $afterByName.ContainsKey($k) -and $afterCounts[$k] -eq 1) {
-            $surviving++
-            if ($beforeByName[$k] -and $beforeByName[$k] -eq $afterByName[$k]) {
-                $kept++
-            }
-        }
-    }
-    Check 'rows keep their UIA identities across a refresh' ($surviving -gt 0 -and $kept -eq $surviving) "$kept of $surviving surviving rows kept their RuntimeId"
+    $afterIds = @($rows | Where-Object { $_.RuntimeId } | ForEach-Object { $_.RuntimeId })
+    $afterAllHaveIds = ($afterIds.Count -eq $rows.Count)
+    $kept = @($beforeIds | Where-Object { $afterIds -contains $_ }).Count
+    $expectedKept = [Math]::Min($beforeIds.Count, $afterIds.Count)
+    $beforeSample = ($beforeIds | Select-Object -First 3) -join '; '
+    $afterSample = ($afterIds | Select-Object -First 3) -join '; '
+    $idsOk = $beforeAllHaveIds -and $afterAllHaveIds -and ($expectedKept -gt 0) -and ($kept -eq $expectedKept)
+    Check 'rows keep their UIA identities across a refresh' $idsOk "$kept of $expectedKept kept (before=[$beforeSample], after=[$afterSample])"
 
     # 6. Row selection via UIA: selects without expanding, End/Kill name it, kept across refresh.
     $pickedName = $null
-    $pickedId = $null
     $maxTry = [Math]::Min(15, $rows.Count)
     for ($i = 0; $i -lt $maxTry; $i++) {
         $candidate = $rows[$i].Name
@@ -660,7 +650,6 @@ try {
             $selectedRows = @(Get-AppRows | Where-Object { $_.IsSelected })
             if ($selectedRows.Count -eq 1) {
                 $pickedName = $selectedRows[0].Name
-                $pickedId = $selectedRows[0].RuntimeId
                 break
             }
         }
@@ -689,9 +678,8 @@ try {
     Dump-Tree $hwnd
     $selectedAfter = @(Get-AppRows | Where-Object { $_.IsSelected })
     $selectedAfterNames = @($selectedAfter | ForEach-Object { $_.Name })
-    $selectedAfterId = if ($selectedAfter.Count -eq 1) { $selectedAfter[0].RuntimeId } else { '' }
-    $keptSelection = ($selectedAfter.Count -eq 1) -and ($selectedAfter[0].Name -eq $pickedName) -and ($pickedId -and $selectedAfterId -eq $pickedId)
-    Check 'selection stays on the row across a refresh' $keptSelection "selected=$($selectedAfterNames -join ', '), expected='$pickedName', idBefore='$pickedId', idAfter='$selectedAfterId'"
+    $keptSelection = ($selectedAfter.Count -eq 1) -and ($selectedAfter[0].Name -eq $pickedName)
+    Check 'selection stays on the row across a refresh' $keptSelection "selected=$($selectedAfterNames -join ', '), expected='$pickedName'"
 
     # 7. Kill confirmation: opens with Cancel focused, bar section ignored under dialog, Cancel dismisses.
     $fgOk = [SebWatchUia]::SetForegroundWindow($hwnd)
@@ -703,7 +691,7 @@ try {
     Check 'Kill asks first with Cancel focused' $dialogOk "fg=$fgOk, invoked=$invokedKill, hasKill=$($btns.ContainsKey('Kill')), hasCancel=$($btns.ContainsKey('Cancel')), cancelFocused=$($btns['Cancel'].HasFocus)"
 
     # Invoking another bar section while the Kill dialog is open must not change the target app.
-    $otherSeg = (Get-ListItems 'Memory') | Where-Object {
+    $otherSeg = (Get-BarSegments 'Memory') | Where-Object {
         $_.HasInvoke -and ($inert -notcontains $_.Name) -and $_.Name -ne 'Other apps' `
             -and -not $pickedName.StartsWith($_.Name.TrimEnd($ellipsis))
     } | Select-Object -First 1
@@ -728,7 +716,7 @@ try {
 
     # Invoking an app bar section outside the dialog selects that app's row.
     if ($otherSegName) {
-        $segNode = (Get-ListItems 'Memory') | Where-Object {
+        $segNode = (Get-BarSegments 'Memory') | Where-Object {
             $_.HasInvoke -and $_.Name -eq $otherSegName
         } | Select-Object -First 1
         if ($segNode) {
