@@ -17,6 +17,11 @@ pub struct NtProcess {
     pub session: u32,
     /// FILETIME, 100 ns since 1601: with `pid`, tells a reused PID from the process seen before.
     pub create_time: u64,
+    /// Its threads: none once it has exited, though a live process can have none too.
+    pub threads: u32,
+    /// It has exited, and only a handle someone holds keeps it listed: checked by [`read`]
+    /// for each process without threads; false in a parsed table.
+    pub exited: bool,
     /// The image's file name (`chrome.exe`), or a name the kernel gives (`System`, `Registry`).
     pub name: String,
     /// Bytes of its working set no other process shares.
@@ -78,6 +83,8 @@ pub fn parse(buf: &[u8], base: u64) -> io::Result<Vec<NtProcess>> {
             parent: u64_at(0x58) as u32,
             session: u32_at(0x64),
             create_time: u64_at(0x20),
+            threads: u32_at(0x04),
+            exited: false,
             name,
             private_working_set: u64_at(0x08),
             working_set: u64_at(0x90),
@@ -128,18 +135,56 @@ mod native {
     use std::io;
 
     use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
-    use windows_sys::Win32::Foundation::{STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FILETIME, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
+    };
 
     use super::{NtProcess, PROCESS_ID_INFORMATION, PROCESS_INFORMATION, parse};
 
-    /// The live table, and the buffer it came from with its address (for recording fixtures).
+    /// The live table, with each exited process still listed marked.
     pub fn read() -> io::Result<Vec<NtProcess>> {
         let (buf, base) = read_raw()?;
-        parse(&buf, base)
+        let mut table = parse(&buf, base)?;
+        for p in table.iter_mut().filter(|p| p.threads == 0) {
+            p.exited = exited(p.pid, p.create_time);
+        }
+        Ok(table)
     }
 
-    /// The raw `SystemProcessInformation` buffer and the address it was filled at.
+    /// Whether the process listed as `pid`, created at `start`, has exited; false where it
+    /// can't be opened.
+    fn exited(pid: u32, start: u64) -> bool {
+        // SAFETY: opened for querying and waiting only; closed below.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return false;
+        }
+        // SAFETY: plain data, filled by the call.
+        let mut times: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+        let [created, exit, kernel, user] = &mut times;
+        // SAFETY: an open process handle and four times to fill.
+        let ok = unsafe { GetProcessTimes(handle, created, exit, kernel, user) } != 0;
+        let created = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
+        // SAFETY: an open process handle, signalled once the process has exited.
+        let gone =
+            ok && created == start && unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
+        // SAFETY: opened above.
+        unsafe { CloseHandle(handle) };
+        gone
+    }
+
+    /// The raw table and the address it was filled at (for recording fixtures).
     pub fn read_raw() -> io::Result<(Vec<u8>, u64)> {
         // 8-byte aligned, as the entries' 64-bit fields need; grown to what the call asks.
         let mut words = vec![0u64; 64 * 1024];
@@ -258,6 +303,7 @@ mod tests {
         let system = table.iter().find(|p| p.pid == 4).unwrap();
         assert_eq!(system.name, "System");
         assert_eq!(system.session, 0);
+        assert!(system.threads > 10, "{system:?}");
 
         // Every PID once; names and parents that make sense.
         let mut pids: Vec<u32> = table.iter().map(|p| p.pid).collect();

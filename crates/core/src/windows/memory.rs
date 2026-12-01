@@ -244,6 +244,8 @@ mod tests {
             parent,
             session: 1,
             create_time: 0,
+            threads: 1,
+            exited: false,
             name: name.into(),
             private_working_set: private,
             working_set: all,

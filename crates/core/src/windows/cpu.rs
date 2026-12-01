@@ -160,6 +160,8 @@ mod tests {
             parent: 1,
             session: 1,
             create_time: start,
+            threads: 1,
+            exited: false,
             name: format!("p{pid}.exe"),
             private_working_set: ram,
             working_set: ram,

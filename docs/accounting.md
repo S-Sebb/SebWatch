@@ -73,7 +73,10 @@ process, cached by PID and `CreateTime`.
 2. it belongs to a Store package (`GetPackageFamilyName`): `pkg:<package family>`;
 3. its parent's group, so a browser's renderers join the browser and a build started in an
    app's terminal counts under that app. A parent created after the child is another process
-   under a reused PID and doesn't count;
+   under a reused PID and doesn't count. Nor does one that has exited: it stays listed while
+   anyone holds a handle to it, so for each listed process without threads SebWatch opens it,
+   checks its creation time and waits on it for 0 ms, and skips it only when that wait says it
+   has exited (one it can't open keeps its children);
 4. where the parent is a shell (`explorer`, `svchost`, `services`, `wininit`, `winlogon`,
    `userinit`, `smss`), has exited or is the kernel, or where the parent is a command shell
    (`cmd`, `powershell`, `pwsh`, `bash`, a console host or Windows Terminal) and the process is

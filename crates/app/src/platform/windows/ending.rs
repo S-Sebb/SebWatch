@@ -614,13 +614,14 @@ mod tests {
             pid
         }
 
-        /// Its processes still running, by PID and start, oldest first. Not the console hosts
-        /// Windows gives each, which are in the app's group too.
+        /// Its processes still running, by PID and start, oldest first: not an exited one a
+        /// handle keeps listed (the launcher, until its console host lets go), nor the console
+        /// hosts Windows gives each, which are in the app's group too.
         fn running(&self) -> Vec<(u32, u64)> {
             let mut running: Vec<_> = ntprocess::read()
                 .unwrap()
                 .iter()
-                .filter(|p| p.name.eq_ignore_ascii_case(&self.name))
+                .filter(|p| p.threads > 0 && p.name.eq_ignore_ascii_case(&self.name))
                 .map(|p| (p.pid, p.create_time))
                 .collect();
             running.sort_by_key(|&(_, start)| start);
@@ -709,6 +710,8 @@ mod tests {
             parent,
             session: 1,
             create_time,
+            threads: 1,
+            exited: false,
             name: "app.exe".into(),
             private_working_set: 0,
             working_set: 0,
