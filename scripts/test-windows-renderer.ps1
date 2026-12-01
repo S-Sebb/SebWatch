@@ -64,7 +64,8 @@ try {
                 $times[$mode] += $a.ms
             }
             Start-Sleep 2
-            if (-not $a.p.HasExited) { Stop-Process -Id $a.p.Id -Force }
+            # Gone before the next start, which would otherwise find this one.
+            if (-not $a.p.HasExited) { Stop-Process -Id $a.p.Id -Force; $a.p.WaitForExit(10000) | Out-Null }
             Start-Sleep 1
         }
     }
@@ -92,6 +93,7 @@ try {
     Line "$r restored: $after readings in 5 s"
 
     Stop-Process -Id $a.p.Id -Force
+    $a.p.WaitForExit(10000) | Out-Null
 
     # In SebChat's theme, whose 9 px hard shadow sits on a transparent margin, left up for the
     # screen capture over Remote Desktop (DWM's composite, as the user sees it).

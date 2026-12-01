@@ -20,17 +20,24 @@ build_exe() {
     if [ $# -gt 0 ]; then
         "$@" "$src" >"$logs/patch.log" 2>&1 || { echo "FAIL patch (see $logs/patch.log)"; exit 1; }
     fi
-    if ! podman image exists localhost/sebwatch-mingw; then
-        printf 'FROM docker.io/library/ubuntu:24.04\nRUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 ca-certificates && rm -rf /var/lib/apt/lists/*\n' |
-            timeout 900 podman build -t localhost/sebwatch-mingw - >"$logs/image.log" 2>&1 || { echo "FAIL build image (see $logs/image.log)"; exit 1; }
-    fi
-    if ! timeout 1200 podman run --rm --userns=keep-id -v "$cache:$cache" -w "$src" -e CARGO_HOME="$cache/cargo" \
-        -e CARGO_TARGET_DIR="$cache/target-windows-renderer" -e PATH="$cache/toolchain/rust/bin:/usr/bin:/bin" \
-        localhost/sebwatch-mingw cargo build --release --target x86_64-pc-windows-gnu -p sebwatch >"$logs/build.log" 2>&1; then
-        rm -rf "$src"
-        echo "FAIL build (see $logs/build.log)"; exit 1
-    fi
-    cp "$cache/target-windows-renderer/x86_64-pc-windows-gnu/release/sebwatch.exe" "$logs/sebwatch.exe"
+    # One build at a time through the shared target folder, and its exe copied before the next
+    # one starts: the test scripts build before they wait for the device.
+    mkdir -p /tmp/agent-locks
+    {
+        flock -w 3600 9 || { echo "FAIL build: no build lock in 1 h"; rm -rf "$src"; exit 1; }
+        if ! podman image exists localhost/sebwatch-mingw; then
+            printf 'FROM docker.io/library/ubuntu:24.04\nRUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 ca-certificates && rm -rf /var/lib/apt/lists/*\n' |
+                timeout 900 podman build -t localhost/sebwatch-mingw - >"$logs/image.log" 2>&1 || { echo "FAIL build image (see $logs/image.log)"; rm -rf "$src"; exit 1; }
+        fi
+        if ! timeout 1200 podman run --rm --userns=keep-id -v "$cache:$cache" -w "$src" -e CARGO_HOME="$cache/cargo" \
+            -e CARGO_TARGET_DIR="$cache/target-windows-renderer" -e PATH="$cache/toolchain/rust/bin:/usr/bin:/bin" \
+            localhost/sebwatch-mingw cargo build --release --target x86_64-pc-windows-gnu -p sebwatch >"$logs/build.log" 2>&1; then
+            rm -rf "$src"
+            echo "FAIL build (see $logs/build.log)"; exit 1
+        fi
+        cp "$cache/target-windows-renderer/x86_64-pc-windows-gnu/release/sebwatch.exe" "$logs/sebwatch.exe" ||
+            { rm -rf "$src"; echo "FAIL build: exe not copied"; exit 1; }
+    } 9>/tmp/agent-locks/sebwatch-windows-build.lock
     rm -rf "$src"
     echo "PASS build"
 }

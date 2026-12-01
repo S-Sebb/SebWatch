@@ -112,14 +112,32 @@ impl Keys {
         Self::usable(Keys { modifiers, key })
     }
 
+    /// The keys a key press seen by the keyboard hook stands for: a virtual key and the `MOD_*`
+    /// flags held. None as for `pressed`, and for Ctrl, Alt, Shift and Win themselves.
+    pub fn from_virtual(key: u16, modifiers: u32) -> Option<Keys> {
+        key_name(key)?;
+        Self::usable(Keys { modifiers, key })
+    }
+
     fn usable(self) -> Option<Keys> {
         (self.modifiers & (MOD_CONTROL | MOD_ALT | MOD_WIN) != 0).then_some(self)
     }
 }
 
+/// The keys to show and whether they are registered: the saved ones if the user chose any, else
+/// the default, or the fallback where another app has the default. At start and when the shortcut
+/// is turned on.
+pub fn pick(saved: Option<Keys>, mut register: impl FnMut(Keys) -> bool) -> (Keys, bool) {
+    match saved {
+        Some(keys) => (keys, register(keys)),
+        None if register(DEFAULT) => (DEFAULT, true),
+        None => (FALLBACK, register(FALLBACK)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT, FALLBACK, Keys};
+    use super::{DEFAULT, FALLBACK, Keys, pick};
 
     #[test]
     fn names_read_back_as_the_same_keys() {
@@ -160,5 +178,28 @@ mod tests {
         assert_eq!(name("\u{F704}", false, false, false, false), None);
         // Keys named by the layout (here Shift+1) aren't offered.
         assert_eq!(name("!", true, false, true, false), None);
+    }
+
+    #[test]
+    fn the_default_falls_back_but_saved_keys_stay() {
+        let ctrl_alt_f9 = Keys::parse("Ctrl+Alt+F9");
+        // Win+Esc another app's: Ctrl+Alt+Esc, whether at start or once turned on.
+        assert_eq!(pick(None, |k| k != DEFAULT), (FALLBACK, true));
+        assert_eq!(pick(None, |_| true), (DEFAULT, true));
+        assert_eq!(pick(None, |_| false), (FALLBACK, false));
+        // Keys the user chose are kept, taken or not; nothing else is tried.
+        let mut tried = Vec::new();
+        let picked = pick(ctrl_alt_f9, |k| {
+            tried.push(k);
+            false
+        });
+        assert_eq!(picked, (ctrl_alt_f9.unwrap(), false));
+        assert_eq!(tried, [ctrl_alt_f9.unwrap()]);
+        // A modifier alone, as the keyboard hook sees it, is no shortcut.
+        assert_eq!(Keys::from_virtual(0xA2, super::MOD_CONTROL), None);
+        assert_eq!(
+            Keys::from_virtual(0x78, super::MOD_CONTROL | super::MOD_ALT),
+            ctrl_alt_f9
+        );
     }
 }

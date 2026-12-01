@@ -1,6 +1,8 @@
 //! One SebWatch at a time and its global shortcut (#120). The running one owns a named mutex and
 //! a message-only window; a second start finds that window, lets the first take the foreground and
 //! posts it a message to raise its window, then exits. The shortcut is a hotkey of the same window.
+//! While the menu records new keys, a low-level keyboard hook on that window's thread takes them
+//! before any app's hotkey does, so keys another app holds can be named as taken.
 
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -13,14 +15,18 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW,
-    GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
-    PostMessageW, RegisterClassW, SendMessageW, WM_APP, WM_HOTKEY, WNDCLASSW,
+    AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    FindWindowExW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
+    PostMessageW, RegisterClassW, SendMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_SYSKEYDOWN, WNDCLASSW,
 };
 
 use super::shortcut::{self, Keys};
@@ -33,7 +39,12 @@ const CLASS: &str = "io.github.S_Sebb.SebWatch";
 const RAISE: u32 = WM_APP;
 /// Sent by the window's thread: register the keys in (WPARAM, LPARAM), or none for key 0.
 const SET_KEYS: u32 = WM_APP + 1;
+/// Sent by the window's thread: hook the keyboard while recording (WPARAM 1) or stop (0).
+const RECORD: u32 = WM_APP + 2;
 const HOTKEY: i32 = 1;
+/// An unassigned virtual key, pressed after a recorded Win chord so that letting go of Win
+/// doesn't open the Start menu.
+const QUIET: u16 = 0xE8;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -46,29 +57,41 @@ thread_local! {
     static LISTENER: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     /// The main window, on the listening thread.
     static RAISED: RefCell<Option<Weak<MainWindow>>> = const { RefCell::new(None) };
+    /// The keyboard hook while recording, on the listening thread.
+    static HOOK: Cell<HHOOK> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// Whether this is the only SebWatch running. If another one runs, its window is raised and this
-/// returns false.
+/// returns false. One that is exiting may hold the mutex without listening any more: then this
+/// lets go of it and tries again, for a few seconds, so this start isn't lost.
 pub fn first_instance() -> bool {
     let name = wide(NAME);
-    // SAFETY: the name is NUL-terminated; the handle is kept until `release`.
-    let (mutex, existed) = unsafe {
-        let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        (mutex, GetLastError() == ERROR_ALREADY_EXISTS)
-    };
-    if existed {
-        raise_running();
-        return false;
+    for _ in 0..50 {
+        // SAFETY: the name is NUL-terminated; the handle is kept until `release` or closed here.
+        let (mutex, existed) = unsafe {
+            let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            (mutex, GetLastError() == ERROR_ALREADY_EXISTS)
+        };
+        if !existed {
+            if mutex.is_null() {
+                eprintln!(
+                    "sebwatch: cannot check for another SebWatch: {}",
+                    io::Error::last_os_error()
+                );
+            }
+            MUTEX.set(mutex);
+            return true;
+        }
+        let raised = raise_running();
+        // SAFETY: the handle came from CreateMutexW and is closed once.
+        unsafe { CloseHandle(mutex) };
+        if raised {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    if mutex.is_null() {
-        eprintln!(
-            "sebwatch: cannot check for another SebWatch: {}",
-            io::Error::last_os_error()
-        );
-    }
-    MUTEX.set(mutex);
-    true
+    eprintln!("sebwatch: already running, but cannot raise its window");
+    false
 }
 
 /// Gives up being the running SebWatch, so the one an update starts doesn't find this one.
@@ -80,30 +103,26 @@ pub fn release() {
     }
 }
 
-/// Lets the running SebWatch take the foreground and asks it to raise its window. It may have
-/// just started, before its listening window exists, so this looks for a few seconds.
-fn raise_running() {
+/// Lets the running SebWatch take the foreground and asks it to raise its window; false while it
+/// has no listening window (starting, or exiting).
+fn raise_running() -> bool {
     let class = wide(CLASS);
-    for _ in 0..50 {
-        // SAFETY: plain Win32 calls with a NUL-terminated class name and a local out value.
-        unsafe {
-            let window = FindWindowExW(
-                HWND_MESSAGE,
-                std::ptr::null_mut(),
-                class.as_ptr(),
-                std::ptr::null(),
-            );
-            if !window.is_null() {
-                let mut pid = 0;
-                GetWindowThreadProcessId(window, &mut pid);
-                AllowSetForegroundWindow(pid);
-                PostMessageW(window, RAISE, 0, 0);
-                return;
-            }
+    // SAFETY: plain Win32 calls with a NUL-terminated class name and a local out value.
+    unsafe {
+        let window = FindWindowExW(
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            class.as_ptr(),
+            std::ptr::null(),
+        );
+        if window.is_null() {
+            return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, &mut pid);
+        AllowSetForegroundWindow(pid);
+        PostMessageW(window, RAISE, 0, 0) != 0
     }
-    eprintln!("sebwatch: already running, but cannot raise its window");
 }
 
 /// Listens for a second start and the shortcut, and fills the menu's Shortcut section.
@@ -192,9 +211,97 @@ unsafe extern "system" fn listen(
                 )
             }
         }
+        RECORD => {
+            let hook = HOOK.replace(std::ptr::null_mut());
+            // SAFETY: the hook is this thread's, set below and removed once; the thread pumps
+            // messages, as a low-level hook needs.
+            unsafe {
+                if !hook.is_null() {
+                    UnhookWindowsHookEx(hook);
+                }
+                if wparam != 0 {
+                    HOOK.set(SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(keyboard),
+                        GetModuleHandleW(std::ptr::null()),
+                        0,
+                    ));
+                }
+            }
+            0
+        }
         // SAFETY: the arguments are the ones Windows passed.
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
+}
+
+/// Every key press anywhere while recording: one that makes a shortcut, pressed while SebWatch is
+/// in front, is taken from Windows and every app and goes to the menu.
+unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let down = wparam == WM_KEYDOWN as WPARAM || wparam == WM_SYSKEYDOWN as WPARAM;
+    if code == HC_ACTION as i32 && down {
+        // SAFETY: for HC_ACTION, LPARAM points at the key's KBDLLHOOKSTRUCT.
+        let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let keys = Keys::from_virtual(info.vkCode as u16, held());
+        if let Some(keys) = keys.filter(|_| info.flags & LLKHF_INJECTED == 0 && in_front()) {
+            if keys.modifiers & MOD_WIN != 0 {
+                quiet_start_menu();
+            }
+            RAISED.with_borrow(|weak| {
+                if let Some(weak) = weak {
+                    let _ = weak.upgrade_in_event_loop(move |window| take(&window, keys));
+                }
+            });
+            return 1;
+        }
+    }
+    // SAFETY: the arguments are the ones Windows passed.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// The modifiers held now, as `MOD_*` flags.
+fn held() -> u32 {
+    // SAFETY: plain reads of the keyboard state.
+    let down = |key: u16| unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+    [
+        (VK_CONTROL, MOD_CONTROL),
+        (VK_MENU, MOD_ALT),
+        (VK_SHIFT, MOD_SHIFT),
+        (VK_LWIN, MOD_WIN),
+        (VK_RWIN, MOD_WIN),
+    ]
+    .into_iter()
+    .filter(|&(key, _)| down(key))
+    .fold(0, |all, (_, flag)| all | flag)
+}
+
+/// Whether a window of this app is the one in front.
+fn in_front() -> bool {
+    let mut pid = 0;
+    // SAFETY: plain Win32 calls with a local out value.
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+/// Presses and lets go of an unassigned key, so Win let go after a taken chord opens no Start menu.
+fn quiet_start_menu() {
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: QUIET,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [key(0), key(KEYEVENTF_KEYUP)];
+    // SAFETY: two keyboard inputs of the size given.
+    unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) };
 }
 
 /// Restores and activates the main window.
@@ -217,55 +324,81 @@ fn taken(keys: Keys) -> String {
     format!("{} is taken by another app.", keys.name())
 }
 
-/// The saved keys, or the default; with the shortcut on, registered.
+/// Hooks the keyboard while the menu records new keys, and unhooks it after.
+fn hook_keyboard(on: bool) {
+    // SAFETY: the listening window lives until exit; its thread answers the message.
+    unsafe { SendMessageW(LISTENER.get(), RECORD, WPARAM::from(on), 0) };
+}
+
+/// The keys saved in the settings, if any.
+fn saved() -> Option<Keys> {
+    settings::shortcut().as_deref().and_then(Keys::parse)
+}
+
+/// The keys to show and, with the shortcut on, registered: `shortcut::pick`'s.
+fn turn_on(global: &Shortcut) {
+    let (keys, registered) = shortcut::pick(saved(), |keys| register(Some(keys)));
+    global.set_keys(keys.name().into());
+    global.set_error(
+        if registered {
+            String::new()
+        } else {
+            taken(keys)
+        }
+        .into(),
+    );
+}
+
+/// New keys from the menu: registered in place of the old ones (with the shortcut on) and saved,
+/// or named as taken.
+fn take(window: &MainWindow, new: Keys) {
+    let global = window.global::<Shortcut>();
+    if !global.get_recording() {
+        return;
+    }
+    global.set_recording(false);
+    hook_keyboard(false);
+    let old = Keys::parse(&global.get_keys());
+    if global.get_on() && Some(new) != old && !register(Some(new)) {
+        register(old);
+        global.set_error(taken(new).into());
+        return;
+    }
+    global.set_error("".into());
+    global.set_keys(new.name().into());
+    settings::save_shortcut(&new.name());
+}
+
 fn setup_shortcut(window: &MainWindow) {
     let global = window.global::<Shortcut>();
-    let saved = settings::shortcut();
-    let mut keys = saved
-        .as_deref()
-        .and_then(Keys::parse)
-        .unwrap_or(shortcut::DEFAULT);
     let on = settings::shortcut_on();
-    if on && !register(Some(keys)) {
-        if saved.is_none() && register(Some(shortcut::FALLBACK)) {
-            keys = shortcut::FALLBACK;
-        } else {
-            global.set_error(taken(keys).into());
-        }
+    if on {
+        turn_on(&global);
+    } else {
+        global.set_keys(saved().unwrap_or(shortcut::DEFAULT).name().into());
     }
     global.set_shown(true);
     global.set_on(on);
-    global.set_keys(keys.name().into());
 
+    global.on_record(hook_keyboard);
+    // Keys Slint saw: the hook takes those that make a shortcut first, so these come only if it
+    // couldn't be set.
     let weak = window.as_weak();
     global.on_pressed(move |text, ctrl, alt, shift, win| {
-        let Some(window) = weak.upgrade() else { return };
-        let global = window.global::<Shortcut>();
-        let Some(new) = Keys::pressed(&text, ctrl, alt, shift, win) else {
-            return;
-        };
-        global.set_recording(false);
-        let old = Keys::parse(&global.get_keys());
-        if global.get_on() && Some(new) != old && !register(Some(new)) {
-            register(old);
-            global.set_error(taken(new).into());
-            return;
+        if let (Some(window), Some(new)) =
+            (weak.upgrade(), Keys::pressed(&text, ctrl, alt, shift, win))
+        {
+            take(&window, new);
         }
-        global.set_error("".into());
-        global.set_keys(new.name().into());
-        settings::save_shortcut(&new.name());
     });
     let weak = window.as_weak();
     global.on_switched(move |on| {
         let Some(window) = weak.upgrade() else { return };
         let global = window.global::<Shortcut>();
-        let keys = Keys::parse(&global.get_keys());
-        if on && !register(keys) {
-            global.set_error(keys.map(taken).unwrap_or_default().into());
+        if on {
+            turn_on(&global);
         } else {
-            if !on {
-                register(None);
-            }
+            register(None);
             global.set_error("".into());
         }
         settings::save_shortcut_on(on);

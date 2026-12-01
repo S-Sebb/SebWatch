@@ -34,6 +34,10 @@ public static class W {
         }, IntPtr.Zero);
         return found;
     }
+    [StructLayout(LayoutKind.Sequential)] public struct MSG { public IntPtr h; public uint m; public IntPtr w; public IntPtr l; public uint t; public int x; public int y; }
+    [DllImport("user32.dll")] public static extern bool PeekMessage(out MSG m, IntPtr h, uint min, uint max, uint remove);
+    // Whether a hotkey this thread registered went off since the last look.
+    public static bool HotkeyFired() { MSG m; return PeekMessage(out m, IntPtr.Zero, 0x0312, 0x0312, 1); }
     // Presses the keys in order and lets them go in reverse.
     public static void Press(params byte[] keys) {
         foreach (var k in keys) keybd_event(k, 0, 0, UIntPtr.Zero);
@@ -42,7 +46,8 @@ public static class W {
     }
 }
 '@
-$WIN = 0x5B; $CTRL = 0x11; $ALT = 0x12; $ESC = 0x1B; $F9 = 0x78
+$WIN = 0x5B; $CTRL = 0x11; $ALT = 0x12; $ESC = 0x1B; $F7 = 0x76; $F8 = 0x77; $F9 = 0x78
+$TAB = 0x09; $ENTER = 0x0D; $HOME = 0x24; $DOWN = 0x28
 function Line($s) { Add-Content -Encoding UTF8 $results $s }
 $started = New-Object System.Collections.Generic.List[int]
 $settings = "$env:APPDATA\sebwatch\settings"
@@ -73,6 +78,17 @@ function Raised($a) {
 function State($a) { "iconic $([W]::IsIconic($a.h)), in front $([W]::GetForegroundWindow() -eq $a.h)" }
 function Minimise($a) { [void][W]::ShowWindow($a.h, 6); Start-Sleep 1 }
 function Quit($a) { Stop-Process -Id $a.p.Id -Force; $a.p.WaitForExit(5000) | Out-Null }
+function Key($k) { [W]::Press($k); Start-Sleep -Milliseconds 300 }
+# Raises $a with its shortcut, then opens the menu from the keyboard (Tab to the menu button) and
+# starts recording (Home, then Down past the four themes to Change shortcut…).
+function Recorder($a, [byte[]]$raise) {
+    Minimise $a
+    [W]::Press($raise)
+    [void](Raised $a)
+    Key $TAB; Key $ENTER; Key $HOME
+    foreach ($i in 1..4) { Key $DOWN }
+    Key $ENTER
+}
 
 try {
     $n = [W]::ExtractIconEx("$dir\sebwatch.exe", -1, $null, $null, 0)
@@ -110,6 +126,34 @@ try {
         Quit $a
     } else {
         Line 'PASS fallback: Windows gives no app Win+Esc here, so the default check covered it'
+    }
+
+    # Recording: a free chord is taken and saved; one another process holds (this script:
+    # Ctrl+Alt+F8) is caught there too, named as taken and not passed to that process.
+    Remove-Item $settings -ErrorAction SilentlyContinue
+    $a = Launch 'record'
+    Recorder $a @($WIN, $ESC)
+    [W]::Press($CTRL, $ALT, $F7)
+    Start-Sleep 1
+    $text = Get-Content $settings -Raw -ErrorAction SilentlyContinue
+    if ($text -match 'shortcut=Ctrl\+Alt\+F7') { Line 'PASS recorder saves a free chord (Ctrl+Alt+F7)' } else { Line "FAIL recorder saves a free chord: settings '$text'" }
+    Quit $a
+    if ([W]::RegisterHotKey([IntPtr]::Zero, 8, 0x4003, $F8)) {
+        $a = Launch 'record-taken'
+        Recorder $a @($CTRL, $ALT, $F7)
+        [W]::Press($CTRL, $ALT, $F8)
+        Start-Sleep 1
+        $stolen = [W]::HotkeyFired()
+        # Recording stopped at F8: F9 now changes nothing.
+        [W]::Press($CTRL, $ALT, $F9)
+        Start-Sleep 1
+        $text = Get-Content $settings -Raw -ErrorAction SilentlyContinue
+        if (-not $stolen -and $text -match 'shortcut=Ctrl\+Alt\+F7') { Line 'PASS recorder catches a chord another app holds (Ctrl+Alt+F8)' }
+        else { Line "FAIL recorder catches a chord another app holds: went to that app $stolen, settings '$text'" }
+        [void][W]::UnregisterHotKey([IntPtr]::Zero, 8)
+        Quit $a
+    } else {
+        Line 'FAIL recorder catches a chord another app holds: Ctrl+Alt+F8 not free to hold'
     }
 
     # Keys saved in %APPDATA%\sebwatch\settings.

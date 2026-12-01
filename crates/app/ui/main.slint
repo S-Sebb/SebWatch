@@ -1274,6 +1274,9 @@ export global Shortcut {
     // Waiting for the new keys; `held` shows the modifiers pressed so far ("Ctrl+Alt+…").
     in-out property <bool> recording;
     in-out property <string> held;
+    // Recording starts or stops: Windows hooks the keyboard meanwhile, as keys another app holds
+    // never reach the window.
+    callback record(bool);
     // A key pressed while recording, with Ctrl, Alt, Shift and Win.
     callback pressed(string, bool, bool, bool, bool);
     callback switched(bool);
@@ -1525,7 +1528,7 @@ component MenuButton {
         }
         root.keyboard = keyboard;
         root.offered = root.has-update;
-        Shortcut.recording = false;
+        root.stop-recording();
         root.current = Theme.choice == ThemeChoice.system ? 0 : Theme.choice == ThemeChoice.light ? 1 : Theme.choice == ThemeChoice.dark ? 2 : 3;
         menu.show();
     }
@@ -1535,7 +1538,7 @@ component MenuButton {
     function record(event: KeyEvent) -> EventResult {
         let m = event.modifiers;
         if event.text == Key.Escape && !m.control && !m.alt && !m.meta {
-            Shortcut.recording = false;
+            root.stop-recording();
         } else if event.text == Key.Control || event.text == Key.ControlR || event.text == Key.Alt || event.text == Key.AltGr || event.text == Key.Shift || event.text == Key.ShiftR || event.text == Key.Meta || event.text == Key.MetaR {
             Shortcut.held = (m.meta ? "Win+" : "") + (m.control ? "Ctrl+" : "") + (m.alt ? "Alt+" : "") + (m.shift ? "Shift+" : "") + "…";
         } else {
@@ -1554,6 +1557,22 @@ component MenuButton {
     function start-recording() {
         Shortcut.held = "";
         Shortcut.recording = true;
+        Shortcut.record(true);
+    }
+
+    function stop-recording() {
+        if Shortcut.recording {
+            Shortcut.recording = false;
+            Shortcut.record(false);
+        }
+    }
+
+    // The menu closed while recording (a click outside it): no keys are taken after.
+    property <bool> menu-open: menu.is-open;
+    changed menu-open => {
+        if !self.menu-open {
+            root.stop-recording();
+        }
     }
 
     function switch-shortcut() {

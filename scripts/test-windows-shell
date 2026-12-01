@@ -3,7 +3,8 @@
 # a throwaway user's Remote Desktop session (scripts/windows-session.sh): a second start exits and
 # raises the first one's minimised window; the default shortcut (Win+Esc, or Ctrl+Alt+Esc where
 # Windows won't give an app Win+Esc) raises it; with Win+Esc taken by another app it falls back to
-# Ctrl+Alt+Esc; keys saved in %APPDATA%\sebwatch\settings are the ones registered; the exe has an
+# Ctrl+Alt+Esc; the menu records a free chord, and catches one another app holds as taken; keys
+# saved in %APPDATA%\sebwatch\settings are the ones registered; the exe has an
 # icon. Keys are pressed with keybd_event in that session.
 # Usage: scripts/test-windows-shell. One line per check; logs in target/logs/windows-shell/.
 # Exit 0 only if all pass.
@@ -18,4 +19,4 @@ if [ -z "${IN_TCS_RUN:-}" ]; then
 fi
 
 run_in_session "$logs" "$repo/scripts/test-windows-shell.ps1" \
-    'icon' 'second start exits' 'second start raises' 'default shortcut' 'fallback' 'saved shortcut'
+    'icon' 'second start exits' 'second start raises' 'default shortcut' 'fallback' 'recorder saves' 'recorder catches' 'saved shortcut'
