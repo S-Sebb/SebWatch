@@ -98,10 +98,11 @@ the app menu under System. The chosen theme is kept in `~/.config/sebwatch/setti
   approval once when installing (and when updating), and uninstalling from **Settings → Apps**
   stops and removes the service cleanly.
 - **Portable zip:** `SebWatch-X.Y.Z-x86_64.zip`. Unzip anywhere and run `sebwatch.exe` — no
-  installer and no administrator prompt. It does not include the `SebWatchHelper` service, so
-  the per-app Disk, Download and Upload columns stay hidden.
+  installer and no administrator prompt. It ships without the `SebWatchHelper` service, so
+  the per-app Disk, Download and Upload columns stay hidden unless the helper service is
+  installed separately.
 
-> **Windows SmartScreen:** Release 0.3.0's Windows packages are unsigned, so Windows Defender
+> **Windows SmartScreen:** The Windows packages are currently unsigned, so Windows Defender
 > SmartScreen may show *"Windows protected your PC"* on first run. Select **More info** and then
 > **Run anyway** to continue.
 

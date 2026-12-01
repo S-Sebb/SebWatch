@@ -49,11 +49,45 @@ if (-not $Zip) {
 }
 $Zip = (Resolve-Path $Zip).Path
 
-# Fail clearly if another SebWatch instance is already running (single-instance mutex).
+# Runs a native executable without turning stderr into a terminating PowerShell error.
+function Invoke-Native([string]$File, [string[]]$Arguments) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $File @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    return @{
+        ExitCode = $code
+        Output   = (($out | ForEach-Object { $_.ToString() }) -join "`n")
+    }
+}
+
+$installDir = Join-Path $env:ProgramFiles 'SebWatch'
+$shortcutPath = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\SebWatch.lnk'
+$regPath = 'HKLM:\SOFTWARE\SebWatch'
+
+# Preflight: refuse to run if SebWatch is already running or installed, so local runs cannot
+# overwrite and then uninstall a real install.
 $existing = @(Get-Process -Name 'sebwatch' -ErrorAction SilentlyContinue)
 if ($existing.Count -gt 0) {
     $pids = ($existing | ForEach-Object { $_.Id }) -join ', '
-    Write-Output "FAIL already-running: close existing sebwatch.exe before running this test (PIDs: $pids)"
+    Write-Output "FAIL preflight: close existing sebwatch.exe before running this test (PIDs: $pids)"
+    exit 1
+}
+$existingSvc = Invoke-Native 'sc.exe' @('query', 'SebWatchHelper')
+if ($existingSvc.ExitCode -ne 1060) {
+    Write-Output "FAIL preflight: SebWatchHelper service already exists (sc.exe query exited $($existingSvc.ExitCode)); uninstall SebWatch first"
+    exit 1
+}
+if (Test-Path -LiteralPath $installDir) {
+    Write-Output "FAIL preflight: $installDir already exists; uninstall SebWatch first"
+    exit 1
+}
+if (Test-Path -LiteralPath $regPath) {
+    Write-Output "FAIL preflight: $regPath already exists; uninstall SebWatch first"
     exit 1
 }
 
@@ -95,7 +129,7 @@ public static class SebWatchPkgWin32 {
 '@
 
 $script:Failed = $false
-$script:StartedPids = New-Object System.Collections.Generic.List[int]
+$script:StartedProcs = New-Object System.Collections.Generic.List[System.Diagnostics.Process]
 
 function Invoke-Check([string]$Name, [scriptblock]$Body) {
     try {
@@ -104,22 +138,6 @@ function Invoke-Check([string]$Name, [scriptblock]$Body) {
     } catch {
         Write-Output ("FAIL {0}: {1}" -f $Name, $_.Exception.Message)
         $script:Failed = $true
-    }
-}
-
-# Runs a native executable without turning stderr into a terminating PowerShell error.
-function Invoke-Native([string]$File, [string[]]$Arguments) {
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $out = & $File @Arguments 2>&1
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prev
-    }
-    return @{
-        ExitCode = $code
-        Output   = (($out | ForEach-Object { $_.ToString() }) -join "`n")
     }
 }
 
@@ -141,7 +159,7 @@ function Test-AppLaunches([string]$ExePath, [string]$Tag) {
         try {
             $proc = Start-Process -FilePath $ExePath -PassThru `
                 -RedirectStandardOutput $appOut -RedirectStandardError $appErr
-            $script:StartedPids.Add($proc.Id)
+            $script:StartedProcs.Add($proc)
         } finally {
             $env:APPDATA = $origAppData
             $env:LOCALAPPDATA = $origLocalAppData
@@ -168,23 +186,23 @@ function Test-AppLaunches([string]$ExePath, [string]$Tag) {
 
         [SebWatchPkgWin32]::RequestClose($hwnd)
         if (-not $proc.WaitForExit(5000)) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $proc.Kill()
             if (-not $proc.WaitForExit(10000)) {
                 throw "process $($proc.Id) did not exit after stop"
             }
         }
     } finally {
         if ($proc -and -not $proc.HasExited) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            [void]$proc.WaitForExit(10000)
+            try {
+                $proc.Kill()
+                [void]$proc.WaitForExit(10000)
+            } catch {
+            }
         }
         Remove-Item -Path $tempHome -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-$installDir = Join-Path $env:ProgramFiles 'SebWatch'
-$shortcutPath = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\SebWatch.lnk'
-$regPath = 'HKLM:\SOFTWARE\SebWatch'
 $installLog = Join-Path $logsDir 'msi-install.log'
 $uninstallLog = Join-Path $logsDir 'msi-uninstall.log'
 $msiInstalled = $false
@@ -194,7 +212,7 @@ try {
     # 1. MSI install
     Invoke-Check 'msi-install' {
         $p = Start-Process -FilePath 'msiexec.exe' `
-            -ArgumentList @('/i', "`"$Msi`"", '/qn', '/l*v', "`"$installLog`"") `
+            -ArgumentList @('/i', "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$installLog`"") `
             -Wait -PassThru
         if ($p.ExitCode -ne 0) {
             throw "msiexec /i exited with code $($p.ExitCode) (see $installLog)"
@@ -297,7 +315,11 @@ try {
                     $reader = New-Object System.IO.StreamReader($pipe, [System.Text.Encoding]::UTF8)
                     $buf = New-Object System.Collections.Generic.List[string]
                     while ($buf.Count -lt 100000) {
-                        $line = $reader.ReadLine()
+                        $readTask = $reader.ReadLineAsync()
+                        if (-not $readTask.Wait(5000)) {
+                            throw "timed out waiting for line from \\.\pipe\sebwatch-net"
+                        }
+                        $line = $readTask.Result
                         if ($null -eq $line) { break }
                         $buf.Add($line)
                         if ($line -eq 'end') { break }
@@ -319,7 +341,11 @@ try {
                 throw "helper reply too short ($($lines.Count) lines)"
             }
             $expectedHeader = if ($expectedVersion) { "sebwatch-net 1 $expectedVersion" } else { 'sebwatch-net 1 ' }
-            if (-not $lines[0].StartsWith($expectedHeader)) {
+            if ($expectedVersion) {
+                if ($lines[0] -ne $expectedHeader) {
+                    throw "unexpected header '$($lines[0])', expected '$expectedHeader'"
+                }
+            } elseif (-not $lines[0].StartsWith($expectedHeader)) {
                 throw "unexpected header '$($lines[0])', expected prefix '$expectedHeader'"
             }
             if (-not ($lines | Where-Object { $_ -match '^generation \d+$' })) {
@@ -341,7 +367,7 @@ try {
         # 9. MSI uninstall
         Invoke-Check 'msi-uninstall' {
             $p = Start-Process -FilePath 'msiexec.exe' `
-                -ArgumentList @('/x', "`"$Msi`"", '/qn', '/l*v', "`"$uninstallLog`"") `
+                -ArgumentList @('/x', "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$uninstallLog`"") `
                 -Wait -PassThru
             if ($p.ExitCode -ne 0) {
                 throw "msiexec /x exited with code $($p.ExitCode) (see $uninstallLog)"
@@ -351,13 +377,42 @@ try {
 
         # 10. Nothing left behind after uninstall
         Invoke-Check 'msi-nothing-left' {
-            $q = Invoke-Native 'sc.exe' @('query', 'SebWatchHelper')
+            $q = $null
+            $deadline = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $q = Invoke-Native 'sc.exe' @('query', 'SebWatchHelper')
+                if ($q.ExitCode -ne 1072) { break }
+                Start-Sleep -Milliseconds 250
+            } while ($deadline.ElapsedMilliseconds -lt 10000)
             if ($q.ExitCode -ne 1060) {
                 throw "SebWatchHelper still present (sc.exe query exited $($q.ExitCode))"
             }
+
             $etw = Invoke-Native 'logman.exe' @('query', 'SebWatchETW', '-ets')
             if ($etw.ExitCode -eq 0) {
                 throw "SebWatchETW session still active after uninstall"
+            }
+
+            $pipeStillUp = $false
+            $pipeCheck = $null
+            try {
+                $pipeCheck = New-Object System.IO.Pipes.NamedPipeClientStream(
+                    '.', 'sebwatch-net', [System.IO.Pipes.PipeDirection]::In)
+                $pipeCheck.Connect(250)
+                $pipeStillUp = $true
+            } catch {
+                $pipeStillUp = $false
+            } finally {
+                if ($pipeCheck) { $pipeCheck.Dispose() }
+            }
+            if ($pipeStillUp) {
+                throw "\\.\pipe\sebwatch-net still accepting connections after uninstall"
+            }
+
+            $arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -eq 'SebWatch' } | Select-Object -First 1
+            if ($arp) {
+                throw "Add/Remove Programs entry for SebWatch still present after uninstall"
             }
             if (Test-Path -LiteralPath $installDir) {
                 throw "$installDir still exists after uninstall"
@@ -403,12 +458,20 @@ try {
         }
     }
 } finally {
-    foreach ($pidToKill in $script:StartedPids) {
-        Stop-Process -Id $pidToKill -Force -ErrorAction SilentlyContinue
+    foreach ($p in $script:StartedProcs) {
+        try {
+            if (-not $p.HasExited) {
+                $p.Kill()
+                [void]$p.WaitForExit(10000)
+            }
+        } catch {
+        } finally {
+            $p.Dispose()
+        }
     }
     if ($msiInstalled) {
         Start-Process -FilePath 'msiexec.exe' `
-            -ArgumentList @('/x', "`"$Msi`"", '/qn') `
+            -ArgumentList @('/x', "`"$Msi`"", '/qn', '/norestart') `
             -Wait -ErrorAction SilentlyContinue | Out-Null
     }
     Remove-Item -Path $zipStage -Recurse -Force -ErrorAction SilentlyContinue

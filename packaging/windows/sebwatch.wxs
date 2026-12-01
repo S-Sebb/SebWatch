@@ -15,7 +15,9 @@
     <SummaryInformation Description="SebWatch Installer"
                         Manufacturer="S-Sebb" />
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="SebWatchIcon.ico" SourceFile="$(var.IconPath)" />
@@ -23,13 +25,16 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/S-Sebb/SebWatch" />
     <Property Id="ARPHELPLINK" Value="https://github.com/S-Sebb/SebWatch/issues" />
     <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- Author the Start Menu shortcut as advertised (passes ICE43/ICE57 with a file KeyPath and
+         no HKCU writes in a per-machine install), while creating a regular .lnk at install time. -->
+    <Property Id="DISABLEADVTSHORTCUTS" Value="1" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="SebWatch" />
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
 
-    <Feature Id="Main" Title="SebWatch" Level="1" Absent="disallow">
+    <Feature Id="Main" Title="SebWatch" Level="1" AllowAbsent="no">
       <ComponentRef Id="SebWatchApp" />
       <ComponentRef Id="SebWatchHelperService" />
       <ComponentRef Id="SebWatchLicense" />
@@ -48,7 +53,7 @@
                   Description="See what each app uses: CPU, memory, GPU, disk and network"
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="SebWatchIcon.ico"
-                  Advertise="no" />
+                  Advertise="yes" />
       </File>
     </Component>
 

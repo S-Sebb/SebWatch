@@ -18,6 +18,8 @@ on:
         "scripts/package",
         "scripts/test-packages",
         "scripts/test-windows-packages.ps1",
+        "crates/net/**",
+        "art/sebwatch.ico",
         "Cargo.toml",
         "Cargo.lock",
       ]
@@ -134,8 +136,22 @@ jobs:
         run: |
           Get-ChildItem -Path 'target\logs' -Include 'msi-*.log', 'windows-packages-*.log' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
             Write-Output "=== $($_.Name) ==="
+            if ($_.Name -like 'msi-*.log') {
+              $hits = Select-String -Path $_.FullName -Pattern 'Return value 3' -Context 2, 2 -ErrorAction SilentlyContinue
+              if ($hits) {
+                Write-Output "--- Return value 3 matches ---"
+                $hits | ForEach-Object { $_.ToString() }
+              }
+            }
             Get-Content -Path $_.FullName -Tail 100 -ErrorAction SilentlyContinue
           }
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-package-test-logs
+          path: target/logs/
+          if-no-files-found: ignore
 
   attach:
     if: github.event_name == 'push'

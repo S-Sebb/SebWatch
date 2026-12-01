@@ -20,8 +20,8 @@ Every release ships with patch notes.
    never publishes.
 5. Once all four packages and `SHA256SUMS` are attached, publish it:
    `gh release edit vX.Y.Z --draft=false`. Running copies find it within a day: the menu's
-   Version section reads GitHub's latest release, shows its body as the patch notes and
-   installs its package by these names (see "Updates" below).
+   Version section reads GitHub's latest release, shows its body as the patch notes and (on
+   Linux today; Windows in #123) installs its package by these names (see "Updates" below).
 
 ## Packages
 
@@ -34,16 +34,16 @@ Every release ships with patch notes.
   URL, and removes with `sudo dnf remove sebwatch`. The AppImage runs where it is, after
   `chmod +x`.
 - Windows: `packaging/windows/sebwatch.wxs` builds a per-machine x64 MSI with a pinned WiX v5
-  CLI and `WixToolset.Util.wixext` installed under `target/tools/`. The MSI installs
-  `sebwatch.exe`, `sebwatch-net.exe` and `LICENSE` into `C:\Program Files\SebWatch`, creates an
-  all-users Start Menu shortcut, writes `HKLM\Software\SebWatch\InstallDir` (used by self-update
-  to distinguish MSI from portable installs), and always installs and starts the `SebWatchHelper`
-  Windows service (`LocalSystem`, auto-start, restart on failure). Removing SebWatch stops the
-  service and its `SebWatchETW` kernel session and deletes the service, files, shortcut and
-  registry key.
+  CLI and `WixToolset.Util.wixext` installed under `target/tools/` (and validated with
+  `wix msi validate`). The MSI installs `sebwatch.exe`, `sebwatch-net.exe` and `LICENSE` into
+  `C:\Program Files\SebWatch`, creates an all-users Start Menu shortcut, writes
+  `HKLM\Software\SebWatch\InstallDir` (so Windows self-update in #123 can distinguish MSI from
+  portable installs), and always installs and starts the `SebWatchHelper` Windows service
+  (`LocalSystem`, auto-start, restart on failure). Removing SebWatch stops the service and its
+  `SebWatchETW` kernel session and deletes the service, files, shortcut and registry key.
 - Windows portable zip: `SebWatch-X.Y.Z-x86_64.zip` contains `sebwatch.exe` and `LICENSE` only
-  (no `sebwatch-net.exe`), so Disk and Download/Upload stay hidden without an administrator
-  install. Both Windows packages are unsigned in 0.3.0 (SmartScreen prompts on first run).
+  (no `sebwatch-net.exe`), so Disk and Download/Upload stay hidden unless the helper service is
+  installed separately. Both Windows packages are unsigned (SmartScreen prompts on first run).
 - `scripts/test-windows-packages.ps1` (run elevated on Windows) installs the MSI silently,
   checks the files, Start Menu shortcut, registry entry, running `SebWatchHelper` service,
   active `SebWatchETW` session and live `\\.\pipe\sebwatch-net` reply, launches the installed
@@ -62,11 +62,12 @@ Every release ships with patch notes.
 ## Updates
 
 The menu's Version section (#97) asks `repos/S-Sebb/SebWatch/releases/latest`, so only a
-published release reaches users, and a draft or a deleted one never does. Update downloads the
-matching package from that release (`SebWatch-X.Y.Z-x86_64.AppImage`,
-`sebwatch-X.Y.Z-1.x86_64.rpm`, `SebWatch-X.Y.Z-x86_64.msi` or `SebWatch-X.Y.Z-x86_64.zip`) and
-refuses it unless its SHA-256 matches the line for it in `SHA256SUMS`, so keep those names and
-the checksums file. Copies installed with `scripts/install` only point to the release page.
+published release reaches users, and a draft or a deleted one never does. Update currently
+downloads `SebWatch-X.Y.Z-x86_64.AppImage` or `sebwatch-X.Y.Z-1.x86_64.rpm` from that release
+and refuses it unless its SHA-256 matches `SHA256SUMS`; Windows self-update (#123) will use
+`SebWatch-X.Y.Z-x86_64.msi` and `SebWatch-X.Y.Z-x86_64.zip` from the same `SHA256SUMS`, so
+keep all four names and the checksums file. Copies installed with `scripts/install` only point
+to the release page.
 
 ## Patch-note format
 

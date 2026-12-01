@@ -102,6 +102,9 @@ msi)
         -d "IconPath=$(winpath "$PWD/art/sebwatch.ico")" \
         -o "$(winpath "$msi")" \
         "$(winpath "$PWD/packaging/windows/sebwatch.wxs")" >&2
+    MSYS_NO_PATHCONV=1 "$wix" msi validate \
+        -intermediateFolder "$(winpath "$wix_tmp")" \
+        "$(winpath "$msi")" >&2
     echo "$msi"
     ;;
 zip)
