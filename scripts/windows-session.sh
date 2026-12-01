@@ -193,7 +193,7 @@ cleanup_session() {
     rdp= tunnel=
     [ -n "$created" ] || return 0
     # Logging the session off ends every process the run started in it.
-    T=300 tps >"$cleanup_log" 2>&1 <<EOF
+    T=900 tps >"$cleanup_log" 2>&1 <<EOF
 \$name = '$name'; \$dir = '$dir'; \$sid = '$sid'; \$session = '$session_id'
 Get-ScheduledTask -TaskName \$name -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:\$false
 # The session recorded at logon (or, if the run stopped before that, this run's user's), logged
