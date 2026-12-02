@@ -4,7 +4,8 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, OnceLock};
 
 use slint::ComponentHandle;
 use slint::winit_030::winit::event::WindowEvent;
@@ -41,6 +42,25 @@ const KDE_READ_ERROR: &str = "Could not read KDE shortcuts.";
 
 /// The connection that owns `NAME`, kept open until the app exits.
 static OWNER: OnceLock<Connection> = OnceLock::new();
+/// Tracks whether `blockGlobalShortcuts(true)` is currently active so `BlockGuard::drop` and the
+/// panic hook can balance it at most once.
+static GLOBAL_SHORTCUTS_BLOCKED: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_INSTALLED: Once = Once::new();
+
+fn install_unblock_panic_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if GLOBAL_SHORTCUTS_BLOCKED.swap(false, Ordering::SeqCst)
+                && let Ok(connection) = Connection::session()
+                && let Ok(accel) = global_accel(&connection)
+            {
+                let _ = accel.block_global_shortcuts(false);
+            }
+            prev(info);
+        }));
+    });
+}
 
 /// Guard that balances `org.kde.KGlobalAccel.blockGlobalShortcuts(true)` with `(false)` when
 /// dropped (on finish, cancel, focus loss, window close, or thread exit).
@@ -48,6 +68,9 @@ struct BlockGuard;
 
 impl Drop for BlockGuard {
     fn drop(&mut self) {
+        if !GLOBAL_SHORTCUTS_BLOCKED.swap(false, Ordering::SeqCst) {
+            return;
+        }
         let result = BUS
             .try_with(|bus| {
                 let borrow = bus.borrow();
@@ -359,12 +382,20 @@ fn bind_keys(accel: &impl Accel, new: Keys) -> zbus::Result<BindOutcome> {
             if took_from_system_monitor {
                 let _ = restore_system_monitor(accel);
             }
+            if !old.is_empty() {
+                let _ = accel.do_register(SEBWATCH);
+                let _ = accel.set_shortcut(SEBWATCH, &old);
+            }
             return Err(error);
         }
     };
     if !assigned.contains(&code) {
         if took_from_system_monitor {
             let _ = restore_system_monitor(accel);
+        }
+        if !old.is_empty() {
+            let _ = accel.do_register(SEBWATCH);
+            let _ = accel.set_shortcut(SEBWATCH, &old);
         }
         let holder = holder_conflict(accel, new)?.unwrap_or_else(|| "another app".into());
         return Ok(BindOutcome::Conflict(holder));
@@ -470,8 +501,12 @@ fn record(on: bool) {
         if BLOCK_GUARD.with_borrow(Option::is_some) {
             return;
         }
+        install_unblock_panic_hook();
         match with_accel(|accel| accel.block_global_shortcuts(true)) {
-            Ok(()) => BLOCK_GUARD.set(Some(BlockGuard)),
+            Ok(()) => {
+                GLOBAL_SHORTCUTS_BLOCKED.store(true, Ordering::SeqCst);
+                BLOCK_GUARD.set(Some(BlockGuard));
+            }
             Err(error) => {
                 eprintln!("sebwatch: cannot block global shortcuts while recording: {error}");
             }
@@ -685,6 +720,7 @@ mod tests {
         blocked: RefCell<Vec<bool>>,
         fail_do_register: Cell<bool>,
         fail_set_shortcut: Cell<bool>,
+        reject_key: Cell<Option<i32>>,
     }
 
     impl FakeAccel {
@@ -746,6 +782,9 @@ mod tests {
             let mut map = self.actions.borrow_mut();
             let mut accepted = Vec::new();
             for &k in keys {
+                if self.reject_key.get() == Some(k) {
+                    continue;
+                }
                 let held_elsewhere = map
                     .iter()
                     .any(|(other_id, (_, other_keys))| other_id != &id && other_keys.contains(&k));
@@ -847,6 +886,33 @@ mod tests {
         assert!(bind_keys(&accel, shortcut::DEFAULT).is_err());
         assert_eq!(accel.keys_of(SYSTEM_MONITOR), vec![META_ESC]);
         assert!(accel.keys_of(SEBWATCH).is_empty());
+    }
+
+    #[test]
+    fn rejected_set_shortcut_restores_previous_sebwatch_binding() {
+        let accel = FakeAccel::with_system_monitor();
+        let alt_f1 = Keys::parse("Alt+F1").unwrap();
+        let ctrl_k = Keys::parse("Ctrl+K").unwrap();
+        accel.set_entry(SEBWATCH, vec![alt_f1.to_qt()]);
+
+        // Simulate Plasma rejecting `Ctrl+K` at `setShortcut` time (e.g. another app owns
+        // multi-stroke `Ctrl+K, Ctrl+C`) even though `action(Ctrl+K)` returned empty.
+        accel.reject_key.set(Some(ctrl_k.to_qt()));
+        assert_eq!(
+            bind_keys(&accel, ctrl_k).unwrap(),
+            BindOutcome::Conflict("another app".into())
+        );
+        assert_eq!(accel.keys_of(SEBWATCH), vec![alt_f1.to_qt()]);
+
+        // Same when taking Win+Esc from System Monitor is rejected by `setShortcut`: both
+        // System Monitor's Win+Esc and SebWatch's previous binding are restored.
+        accel.reject_key.set(Some(META_ESC));
+        assert_eq!(
+            bind_keys(&accel, shortcut::DEFAULT).unwrap(),
+            BindOutcome::Conflict("another app".into())
+        );
+        assert_eq!(accel.keys_of(SEBWATCH), vec![alt_f1.to_qt()]);
+        assert_eq!(accel.keys_of(SYSTEM_MONITOR), vec![META_ESC]);
     }
 
     #[test]

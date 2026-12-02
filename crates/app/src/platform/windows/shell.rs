@@ -314,19 +314,31 @@ fn raise(window: MainWindow) {
     });
 }
 
-/// Registers `keys` as the shortcut in place of the one before; None unregisters it. False when
-/// another app has the keys (or a punctuation key has no unshifted VK on this layout), leaving no
-/// shortcut.
-fn register(keys: Option<Keys>) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegisterError {
+    Taken,
+    UnsupportedOnLayout,
+}
+
+fn register_error_message(keys: Keys, error: RegisterError) -> String {
+    match error {
+        RegisterError::Taken => taken(keys),
+        RegisterError::UnsupportedOnLayout => {
+            format!("{} isn't available on this keyboard layout.", keys.name())
+        }
+    }
+}
+
+/// Registers `keys` as the shortcut in place of the one before; None unregisters it.
+fn register(keys: Option<Keys>) -> Result<(), RegisterError> {
     let (modifiers, key) = match keys {
         None => (0, 0),
-        Some(keys) => match keys.to_win32() {
-            Some(pair) => pair,
-            None => return false,
-        },
+        Some(keys) => keys.to_win32().ok_or(RegisterError::UnsupportedOnLayout)?,
     };
     // SAFETY: the listening window lives until exit; its thread answers the message.
-    unsafe { SendMessageW(LISTENER.get(), SET_KEYS, modifiers as WPARAM, key as LPARAM) != 0 }
+    let ok =
+        unsafe { SendMessageW(LISTENER.get(), SET_KEYS, modifiers as WPARAM, key as LPARAM) != 0 };
+    ok.then_some(()).ok_or(RegisterError::Taken)
 }
 
 fn taken(keys: Keys) -> String {
@@ -346,20 +358,27 @@ fn saved() -> Option<Keys> {
 
 /// The keys to show and, with the shortcut on, registered: `shortcut::pick`'s.
 fn turn_on(global: &Shortcut) {
-    let (keys, registered) = shortcut::pick(saved(), |keys| register(Some(keys)));
+    let mut last_error = RegisterError::Taken;
+    let (keys, registered) = shortcut::pick(saved(), |keys| match register(Some(keys)) {
+        Ok(()) => true,
+        Err(error) => {
+            last_error = error;
+            false
+        }
+    });
     global.set_keys(keys.name().into());
     global.set_error(
         if registered {
             String::new()
         } else {
-            taken(keys)
+            register_error_message(keys, last_error)
         }
         .into(),
     );
 }
 
 /// New keys from the menu: registered in place of the old ones (with the shortcut on) and saved,
-/// or named as taken.
+/// or named as taken / unavailable on this layout.
 fn take(window: &MainWindow, new: Keys) {
     let global = window.global::<Shortcut>();
     if !global.get_recording() {
@@ -367,9 +386,14 @@ fn take(window: &MainWindow, new: Keys) {
     }
     stop_recording(&global);
     let old = Keys::parse(&global.get_keys());
-    if global.get_on() && Some(new) != old && !register(Some(new)) {
-        register(old);
-        global.set_error(taken(new).into());
+    if global.get_on()
+        && Some(new) != old
+        && let Err(error) = register(Some(new))
+    {
+        if error == RegisterError::Taken {
+            let _ = register(old);
+        }
+        global.set_error(register_error_message(new, error).into());
         return;
     }
     global.set_error("".into());
@@ -411,7 +435,7 @@ fn setup_shortcut(window: &MainWindow) {
         if on {
             turn_on(&global);
         } else {
-            register(None);
+            let _ = register(None);
             global.set_error("".into());
         }
         settings::save_shortcut_on(on);

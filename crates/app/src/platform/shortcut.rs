@@ -434,12 +434,7 @@ impl Keys {
         if self.modifiers.meta {
             mods |= QT_META;
         }
-        let key = if self.modifiers.shift && self.key == KeyCode::Tab {
-            QT_KEY_BACKTAB
-        } else {
-            self.key.to_qt()
-        };
-        mods | key
+        mods | self.key.to_qt()
     }
 
     /// Parses a combined Qt key code returned by `KGlobalAccel` back into `Keys`.
@@ -669,17 +664,18 @@ mod tests {
             assert_eq!(Keys::from_qt(keys.to_qt()), Some(keys), "{name}");
         }
 
-        // Shift+Tab emits Qt::Key_Backtab (0x0100_0002), while plain Ctrl+Tab emits Qt::Key_Tab.
+        // KDE kglobalacceld normalizes Shift+Tab to Qt::SHIFT | Qt::Key_Tab; from_qt also accepts
+        // Qt::Key_Backtab (0x0100_0002) leniently.
         let ctrl_shift_tab = Keys::parse("Ctrl+Shift+Tab").unwrap();
-        assert_eq!(ctrl_shift_tab.to_qt(), QT_CTRL | QT_SHIFT | 0x0100_0002);
+        assert_eq!(ctrl_shift_tab.to_qt(), QT_CTRL | QT_SHIFT | 0x0100_0001);
         assert_eq!(Keys::from_qt(ctrl_shift_tab.to_qt()), Some(ctrl_shift_tab));
+        assert_eq!(
+            Keys::from_qt(QT_CTRL | QT_SHIFT | 0x0100_0002),
+            Some(ctrl_shift_tab)
+        );
         assert_eq!(
             Keys::parse("Ctrl+Tab").unwrap().to_qt(),
             QT_CTRL | 0x0100_0001
-        );
-        assert_eq!(
-            Keys::from_qt(QT_CTRL | QT_SHIFT | 0x0100_0001),
-            Some(ctrl_shift_tab)
         );
         assert_eq!(
             Keys::from_qt(QT_CTRL | 0x0100_0005),
