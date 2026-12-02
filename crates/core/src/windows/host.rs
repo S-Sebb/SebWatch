@@ -42,6 +42,8 @@ pub struct Windows {
     disk: Lazy<Query>,
     /// The last disk counters read.
     disk_read: Option<(u64, u64)>,
+    /// While true (initial startup reading only), skip slow PDH disk and DXGI/PDH GPU init.
+    defer_slow_init: bool,
     /// Whole-system CPU (`GetSystemTimes`) and PDH disk captured alongside `refresh()` so a
     /// subsequent ETW named-pipe wait cannot skew their timestamp relative to `cpu_now`.
     whole_cpu_io: Option<CpuIo>,
@@ -108,6 +110,9 @@ impl Windows {
         // Drives are read again at most once a refresh, when a path names a device none
         // stands for: a drive mounted since.
         let mut devices_read = false;
+        // Deduplicate PE subsystem reads within this refresh (many processes share one `.exe`),
+        // without keeping stale results across refreshes if a read transiently fails or changes.
+        let mut windowed_paths = HashMap::new();
         for p in &self.table {
             let key = (p.pid, p.create_time);
             if !self.known.contains_key(&key) {
@@ -119,7 +124,9 @@ impl Windows {
                     path = nt.as_ref().map(|nt| ntprocess::dos_path(nt, &self.devices));
                 }
                 let package = naming::package_of(p.pid);
-                let windowed = path.as_deref().is_some_and(windowed);
+                let windowed = path
+                    .as_deref()
+                    .is_some_and(|p| cached_windowed(&mut windowed_paths, p, windowed));
                 self.known.insert(
                     key,
                     Known {
@@ -167,13 +174,20 @@ impl Windows {
     }
 
     fn sample_whole_cpu_io(&mut self) -> Option<CpuIo> {
-        let read = self.disk.get(cpu::disk_query).and_then(cpu::disk);
-        let disk = cpu::disk_or_last(read, &mut self.disk_read);
+        let disk = if self.defer_slow_init {
+            None
+        } else {
+            let read = self.disk.get(cpu::disk_query).and_then(cpu::disk);
+            cpu::disk_or_last(read, &mut self.disk_read)
+        };
         cpu::busy().ok().map(|busy| cpu::cpu_io(busy, disk))
     }
 
     /// Every card's use, read anew unless the last reading is from this refresh.
     fn cards(&mut self) -> Vec<Card> {
+        if self.defer_slow_init {
+            return Vec::new();
+        }
         let Ok(g) = self.gpu.get(Gpu::new) else {
             return Vec::new();
         };
@@ -280,6 +294,21 @@ fn windowed(path: &str) -> bool {
     read.is_ok() && apps::windowed(&head) == Some(true)
 }
 
+/// Looks up `path` in `cache` (lowercased), calling `read` at most once per unique path.
+fn cached_windowed(
+    cache: &mut HashMap<String, bool>,
+    path: &str,
+    read: impl FnOnce(&str) -> bool,
+) -> bool {
+    let key = path.to_lowercase();
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    let result = read(path);
+    cache.insert(key, result);
+    result
+}
+
 impl Host for Windows {
     const LABELS: Labels = Labels {
         swap: "Page file",
@@ -302,6 +331,7 @@ impl Host for Windows {
             cpu: Cpu::default(),
             disk: Lazy::NotBuilt,
             disk_read: None,
+            defer_slow_init: false,
             whole_cpu_io: None,
             etw: EtwTracker::default(),
             etw_fresh: EtwFresh::Stale,
@@ -319,11 +349,17 @@ impl Host for Windows {
         }
     }
 
+    fn set_defer_slow_init(&mut self, defer: bool) {
+        self.defer_slow_init = defer;
+    }
+
     fn memory(&mut self) -> io::Result<MemorySnapshot> {
         // The queries first: the table's CPU times must be read as close as can be to when the
         // window takes the time of the reading.
         self.pdh.get(Counters::new)?;
-        let _ = self.disk.get(cpu::disk_query);
+        if !self.defer_slow_init {
+            let _ = self.disk.get(cpu::disk_query);
+        }
         self.refresh()?;
         self.whole_cpu_io = self.sample_whole_cpu_io();
         let perf = *self.perf.insert(memory::performance()?);
@@ -333,7 +369,9 @@ impl Host for Windows {
 
     /// Without the page lists: free and standby pages are one, Free.
     fn totals(&mut self) -> io::Result<Totals> {
-        let _ = self.disk.get(cpu::disk_query);
+        if !self.defer_slow_init {
+            let _ = self.disk.get(cpu::disk_query);
+        }
         self.refresh()?;
         self.whole_cpu_io = self.sample_whole_cpu_io();
         let perf = *self.perf.insert(memory::performance()?);
@@ -560,5 +598,56 @@ mod tests {
         let named = host.identify(&exe, None);
         assert_ne!(named.name, "cmd");
         assert_eq!(named.icon, r"C:\Windows\System32\cmd.exe");
+    }
+
+    #[test]
+    fn windowed_paths_caches_case_insensitively() {
+        let mut cache = HashMap::new();
+        let mut calls = 0usize;
+        let run = |cache: &mut HashMap<String, bool>, calls: &mut usize, path: &str, result| {
+            cached_windowed(cache, path, |_| {
+                *calls += 1;
+                result
+            })
+        };
+
+        assert!(run(
+            &mut cache,
+            &mut calls,
+            r"C:\Program Files\App\App.exe",
+            true
+        ));
+        assert!(run(
+            &mut cache,
+            &mut calls,
+            r"c:\program files\app\app.exe",
+            false
+        ));
+        assert_eq!(calls, 1);
+
+        assert!(!run(
+            &mut cache,
+            &mut calls,
+            r"C:\Windows\System32\conhost.exe",
+            false
+        ));
+        assert!(!run(
+            &mut cache,
+            &mut calls,
+            r"C:\WINDOWS\SYSTEM32\CONHOST.EXE",
+            true
+        ));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn defer_slow_init_leaves_disk_and_gpu_unbuilt() {
+        let mut host = Windows::new();
+        host.set_defer_slow_init(true);
+        assert!(host.cards().is_empty());
+        assert!(matches!(host.gpu, Lazy::NotBuilt));
+        let whole = host.sample_whole_cpu_io().expect("GetSystemTimes");
+        assert_eq!(whole.io, None);
+        assert!(matches!(host.disk, Lazy::NotBuilt));
     }
 }

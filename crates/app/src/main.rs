@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use sebwatch_core::host::{Host, Native};
@@ -570,23 +570,40 @@ fn read_loop(
     window: Weak<MainWindow>,
 ) {
     let mut expanded = HashSet::new();
+    // On Windows the startup reading defers slow PDH disk and DXGI/PDH GPU initialization off
+    // the critical path; run one full reading immediately in the background to populate them.
+    let mut immediate = cfg!(windows);
     loop {
-        let event = toggles.recv_timeout(REFRESH);
-        if paused.load(Ordering::Relaxed) {
-            if let Ok(now) = event {
-                expanded = now;
-            }
-            continue;
-        }
-        match event {
-            Ok(now) => expanded = now,
-            // A minimised or hidden window reads nothing.
-            Err(RecvTimeoutError::Timeout) => {
-                if shown.as_deref().is_some_and(|s| !platform::shown::take(s)) {
-                    continue;
+        if immediate {
+            immediate = false;
+            loop {
+                match toggles.try_recv() {
+                    Ok(now) => expanded = now,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => return,
+            if paused.load(Ordering::Relaxed) {
+                continue;
+            }
+        } else {
+            let event = toggles.recv_timeout(REFRESH);
+            if paused.load(Ordering::Relaxed) {
+                if let Ok(now) = event {
+                    expanded = now;
+                }
+                continue;
+            }
+            match event {
+                Ok(now) => expanded = now,
+                // A minimised or hidden window reads nothing.
+                Err(RecvTimeoutError::Timeout) => {
+                    if shown.as_deref().is_some_and(|s| !platform::shown::take(s)) {
+                        continue;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
         match reader.read(REFRESH, &expanded) {
             Ok(snapshot) => {
@@ -670,6 +687,13 @@ fn run() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     update::clean_old();
+    // Overlap the initial system reading with `MainWindow::new()` and shell setup so startup
+    // isn't serialized behind both.
+    let initial = std::thread::spawn(|| {
+        let mut reader = live::Reader::new();
+        let first = reader.read_initial(REFRESH, &HashSet::new());
+        (reader, first)
+    });
     let window = MainWindow::new()?;
     frame::decorate(&window);
     // The theme first: SebChat's shadow adds to the window's size.
@@ -717,14 +741,16 @@ fn run() -> Result<(), slint::PlatformError> {
     );
     net_helper::setup(&window);
 
-    let mut reader = live::Reader::new();
-    let first = reader
-        .read(REFRESH, &HashSet::new())
-        .unwrap_or_else(|error| {
-            eprintln!("sebwatch: cannot read memory use: {error}");
-            platform::shell::fatal(&error.to_string());
-            std::process::exit(1);
-        });
+    let (reader, first) = initial.join().unwrap_or_else(|_| {
+        eprintln!("sebwatch: initial reading panicked");
+        platform::shell::fatal("initial reading panicked");
+        std::process::exit(1);
+    });
+    let first = first.unwrap_or_else(|error| {
+        eprintln!("sebwatch: cannot read memory use: {error}");
+        platform::shell::fatal(&error.to_string());
+        std::process::exit(1);
+    });
     let (toggled, toggles) = mpsc::channel();
     let paused = Arc::new(AtomicBool::new(false));
     let resumed = toggled.clone();
