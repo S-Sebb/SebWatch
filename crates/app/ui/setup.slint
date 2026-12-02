@@ -264,6 +264,7 @@ component SetupRow inherits HorizontalLayout {
 component KbdBadge inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
+    in property <bool> menu-icon: false;
     height: 26px;
     min-width: 56px;
     border-radius: Theme.picnic ? 0 : 4px;
@@ -271,7 +272,7 @@ component KbdBadge inherits Rectangle {
     border-width: Theme.picnic ? 2px : 1px;
     border-color: root.active ? Theme.accent : (Theme.picnic ? Theme.outline : Theme.button-line);
 
-    HorizontalLayout {
+    if !root.menu-icon: HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
         alignment: center;
@@ -283,6 +284,19 @@ component KbdBadge inherits Rectangle {
             font-weight: 700;
             vertical-alignment: center;
             horizontal-alignment: center;
+        }
+    }
+    // Drawn as vector bars matching MainWindow's menu button so it renders identically even when
+    // the active font lacks U+2630 (e.g. Nunito on Windows).
+    if root.menu-icon: Rectangle {
+        width: 100%;
+        height: 100%;
+        for i in 3: Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: Theme.fluent ? (parent.height - 10px) / 2 + i * 4.5px : (parent.height - 12px) / 2 + i * 5px;
+            width: Theme.fluent ? 14px : 16px;
+            height: Theme.picnic ? 2.5px : Theme.fluent ? 1px : 1.5px;
+            background: Theme.fg;
         }
     }
 }
@@ -1010,7 +1024,7 @@ export component SetupWindow inherits Window {
                     HorizontalLayout {
                         spacing: 12px;
                         alignment: start;
-                        KbdBadge { text: "☰"; min-width: 92px; }
+                        KbdBadge { menu-icon: true; min-width: 92px; }
                         Text {
                             text: L10n.setup-tip-menu;
                             color: Theme.fg;
