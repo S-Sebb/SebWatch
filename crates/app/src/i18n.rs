@@ -672,8 +672,8 @@ pub fn gpu_bar_title(name: Option<&str>, vendor: &str) -> String {
 
 pub fn igpu_bar_title(name: Option<&str>, vendor: &str) -> String {
     match (current(), name.map(str::trim).filter(|n| !n.is_empty())) {
-        (Language::En, Some(name)) => format!("{name} available memory"),
-        (Language::En, None) => format!("{vendor} GPU available memory"),
+        (Language::En, Some(name)) => format!("{name} Available Memory"),
+        (Language::En, None) => format!("{vendor} GPU Available Memory"),
         (Language::ZhCn, Some(name)) => format!("{name} 可用内存"),
         (Language::ZhCn, None) => format!("{vendor} GPU 可用内存"),
     }

@@ -1587,7 +1587,7 @@ fn bars_stay_inside_their_cards() {
             if !(label.starts_with("Memory,")
                 || label.starts_with(&swap)
                 || label.contains(" VRAM,")
-                || label.contains(" available memory,"))
+                || label.contains(" Available Memory,"))
             {
                 continue;
             }

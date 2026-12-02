@@ -2240,10 +2240,10 @@ mod tests {
         let zen = shown.rows.iter().find(|r| r.name == "Zen Browser").unwrap();
         assert_eq!(zen.igpu_tip, "");
         assert_eq!(cell(&shown, "Discord"), (NONE.into(), NONE.into()));
-        // Its memory bar (#96, #179, #189): exact GPU name + "available memory", total capacity
+        // Its memory bar (#96, #179, #189): exact GPU name + "Available Memory", total capacity
         // and dashed Free segment matching the dGPU VRAM bar.
         let bar = shown.igpu_memory.as_ref().unwrap();
-        assert_eq!(bar.title, "Intel Iris Xe Graphics available memory");
+        assert_eq!(bar.title, "Intel Iris Xe Graphics Available Memory");
         assert_eq!(bar.total, "976 MB used of 7.6 GB");
         assert_eq!(
             names(bar),
@@ -2269,7 +2269,7 @@ mod tests {
         assert_eq!(fallback_shown.vram.unwrap().title, "NVIDIA GPU VRAM");
         assert_eq!(
             fallback_shown.igpu_memory.unwrap().title,
-            "Intel GPU available memory"
+            "Intel GPU Available Memory"
         );
 
         // Sorted by it, the busiest first.
