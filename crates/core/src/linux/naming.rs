@@ -1,4 +1,4 @@
-//! Friendly name and icon name for a cgroup leaf (see docs/accounting.md, "Apps are cgroups").
+//! Friendly name and icon name for a cgroup leaf.
 //!
 //! Order: a running Android emulator gets its own name; then a Steam game its shortcut or manifest
 //! name; then the `.desktop` file of the desktop or Flatpak id in the leaf name; then the unit
