@@ -3,6 +3,8 @@
 //! where files go, icons, the clock and the network helper. Each platform has the same modules
 //! with the same functions, so the rest of the app names `platform::…` without `cfg`.
 
+pub mod shortcut;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

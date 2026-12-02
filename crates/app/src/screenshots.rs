@@ -769,20 +769,30 @@ fn screenshots() {
         }
         helper.set_bundled("".into());
         crate::present(&ui, crate::sample::snapshot());
-        // #120: the Shortcut section, as on Windows: the keys, recording new ones, keys taken.
+        // #120, #182: the Shortcut section: the keys, recording new ones, keys taken, and
+        // non-KDE Linux's muted note.
         let shortcut = ui.global::<Shortcut>();
         shortcut.set_shown(true);
         shortcut.set_keys("Win+Esc".into());
-        for (file, recording, held, error) in [
-            ("normal", false, "", ""),
-            ("recording", true, "Ctrl+Alt+…", ""),
+        for (file, recording, held, error, unavailable) in [
+            ("normal", false, "", "", ""),
+            ("recording", true, "Ctrl+Alt+…", "", ""),
             (
                 "taken",
                 false,
                 "",
                 "Ctrl+Shift+Esc is taken by another app.",
+                "",
+            ),
+            (
+                "unavailable",
+                false,
+                "",
+                "",
+                "Global shortcuts require KDE Plasma.",
             ),
         ] {
+            shortcut.set_unavailable(unavailable.into());
             shot.pointer(menu.0, menu.1, true);
             shortcut.set_recording(recording);
             shortcut.set_held(held.into());
@@ -796,6 +806,7 @@ fn screenshots() {
             shot.tap(Key::Escape);
         }
         shortcut.set_shown(false);
+        shortcut.set_unavailable("".into());
         shortcut.set_error("".into());
         updates.set_running("0.2.1".into());
 
@@ -1490,6 +1501,45 @@ fn shortcut_records_keys() {
         pressed.borrow()[1..],
         [("\u{1b}".into(), false, false, false, true)],
         "Win+Esc is recorded"
+    );
+    // Releasing all modifiers clears `held`.
+    assert_eq!(shortcut.get_held(), "");
+    shot.tap(Key::Escape);
+    assert!(!shortcut.get_recording());
+
+    // Activating "Change shortcut…" directly also focuses and records.
+    shot.render();
+    let change = ElementHandle::find_by_accessible_label(&ui, "Change shortcut…")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+        .expect("Change shortcut… button");
+    change.invoke_accessible_default_action();
+    assert!(shortcut.get_recording());
+    shot.key(Key::Control, true);
+    shot.key(Key::Alt, true);
+    shot.tap("m");
+    shot.key(Key::Alt, false);
+    shot.key(Key::Control, false);
+    assert_eq!(
+        pressed.borrow()[2..],
+        [("m".into(), true, true, false, false)],
+        "pointer-started recording captures chords"
+    );
+    shot.tap(Key::Escape);
+
+    // When unavailable (non-KDE Linux), the controls are hidden while the muted note stays shown.
+    shortcut.set_unavailable("Global shortcuts require KDE Plasma.".into());
+    shot.render();
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Change shortcut…")
+            .next()
+            .is_none(),
+        "Change shortcut… is hidden when unavailable"
+    );
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Global shortcuts require KDE Plasma.")
+            .next()
+            .is_some(),
+        "unavailable note is shown"
     );
 }
 

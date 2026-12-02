@@ -317,7 +317,7 @@ fn raise(window: MainWindow) {
 /// Registers `keys` as the shortcut in place of the one before; None unregisters it. False when
 /// another app has the keys, leaving no shortcut.
 fn register(keys: Option<Keys>) -> bool {
-    let (modifiers, key) = keys.map_or((0, 0), |k| (k.modifiers, k.key));
+    let (modifiers, key) = keys.map_or((0, 0), Keys::to_win32);
     // SAFETY: the listening window lives until exit; its thread answers the message.
     unsafe { SendMessageW(LISTENER.get(), SET_KEYS, modifiers as WPARAM, key as LPARAM) != 0 }
 }

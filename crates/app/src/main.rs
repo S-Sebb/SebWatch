@@ -713,7 +713,11 @@ fn run() -> Result<(), slint::PlatformError> {
             save_size(&window);
             // Whether from the system or SebWatch's own close button: no shortcut is recorded
             // while the window is gone (an install can keep it running).
-            window.global::<Shortcut>().set_recording(false);
+            let shortcut = window.global::<Shortcut>();
+            if shortcut.get_recording() {
+                shortcut.set_recording(false);
+                shortcut.invoke_record(false);
+            }
         }
         // An install running finishes first, with the window gone.
         if version::close() {
