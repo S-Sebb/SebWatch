@@ -4,8 +4,10 @@
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -36,6 +38,8 @@ const SERIES: usize = 7;
 const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 /// "Scan as admin" shows while Other used space is at least this share of the drive.
 const ADMIN_WORTH: f64 = 0.01;
+/// Only Linux currently supports elevating a disk scan (via `pkexec`).
+const SUPPORTS_ADMIN_SCAN: bool = cfg!(target_os = "linux");
 
 /// A drive's scan: its folders, and the drive's space when it was scanned, so the chart adds up
 /// whatever the drive holds now.
@@ -191,7 +195,8 @@ impl Scan {
 fn saved(drive: &Path) -> Option<PathBuf> {
     Some(
         crate::platform::files::cache_dir()?
-            .join("sebwatch/disk")
+            .join("sebwatch")
+            .join("disk")
             .join(file_name(drive)),
     )
 }
@@ -209,6 +214,7 @@ fn file_name(drive: &Path) -> String {
 
 /// Why a disk scan failed, kept structured so it renders live in the active language.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum ScanError {
     StartScan(String),
     FindBinary(String),
@@ -302,15 +308,22 @@ pub struct Job {
 pub fn run(job: &Job) -> Ended {
     let (drive, progress) = (job.path.as_path(), job.progress.as_ref());
     let ended = if job.admin {
-        // An AppImage's binary sits in this user's FUSE mount, which root can't open: root runs
-        // the AppImage file itself.
-        let program = match crate::update::Install::detect() {
-            crate::update::Install::AppImage(file) => Ok(file),
-            _ => std::env::current_exe(),
-        };
-        match program {
-            Ok(program) => as_admin(&["pkexec".as_ref(), program.as_os_str()], drive, progress),
-            Err(error) => Ended::Failed(ScanError::FindBinary(error.to_string())),
+        #[cfg(target_os = "linux")]
+        {
+            // An AppImage's binary sits in this user's FUSE mount, which root can't open: root runs
+            // the AppImage file itself.
+            let program = match crate::update::Install::detect() {
+                crate::update::Install::AppImage(file) => Ok(file),
+                _ => std::env::current_exe(),
+            };
+            match program {
+                Ok(program) => as_admin(&["pkexec".as_ref(), program.as_os_str()], drive, progress),
+                Err(error) => Ended::Failed(ScanError::FindBinary(error.to_string())),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ended::Failed(ScanError::NotAllowedAdmin)
         }
     } else {
         match Native::scan(drive, progress) {
@@ -334,6 +347,7 @@ pub fn run(job: &Job) -> Ended {
 /// progress and then its scan from a pipe while its errors drain. Cancel kills pkexec while it
 /// still asks for the password; once root's scan runs, this user can't signal it, so Cancel
 /// closes the pipe instead, which ends it at its next progress line.
+#[cfg(target_os = "linux")]
 fn as_admin(command: &[&std::ffi::OsStr], drive: &Path, progress: &Progress) -> Ended {
     let child = Command::new(command[0])
         .args(&command[1..])
@@ -535,7 +549,8 @@ pub struct Disk {
 }
 
 impl Disk {
-    /// The mounted drives now; the chosen one stays chosen while mounted, else `/`'s drive is.
+    /// The mounted drives now; the chosen one stays chosen while mounted, else `/`, `%SystemDrive%\`,
+    /// `C:\`, or the first drive is.
     pub fn set_drives(&mut self, drives: Vec<Mount>) {
         self.drives = drives;
         if !self
@@ -543,8 +558,9 @@ impl Disk {
             .iter()
             .any(|d| Some(&d.path) == self.chosen.as_ref())
         {
-            let root = self.drives.iter().find(|d| d.path == Path::new("/"));
-            self.chosen = root.or(self.drives.first()).map(|d| d.path.clone());
+            let system_drive = std::env::var("SystemDrive").ok();
+            self.chosen =
+                default_drive(&self.drives, system_drive.as_deref()).map(|d| d.path.clone());
             self.zoom.clear();
             self.hover = None;
         }
@@ -894,14 +910,13 @@ impl Disk {
             names.push(folder.name.clone());
         }
         let full = |trail: &[usize]| {
-            let mut path = drive.path.clone();
-            path.extend(names.iter().skip(1));
+            let mut parts: Vec<&str> = names.iter().skip(1).map(String::as_str).collect();
             let mut f = centre;
             for &i in trail {
                 f = &f.folders[i];
-                path.push(&f.name);
+                parts.push(f.name.as_str());
             }
-            path.display().to_string()
+            join_display_path(&drive.path, parts)
         };
         let hovered = match self.hover {
             Some(Hover::Piece(i)) if i < self.pieces.len() => Some(i),
@@ -929,7 +944,7 @@ impl Disk {
                 .collect(),
         );
         let hovered_row = hovered.map(|i| self.pieces[i].row);
-        let admin_worth = !view.scanning && !scan.admin;
+        let admin_worth = SUPPORTS_ADMIN_SCAN && !view.scanning && !scan.admin;
         view.rows = model(
             self.pieces
                 .iter()
@@ -971,6 +986,56 @@ impl Disk {
         }
         view
     }
+}
+
+/// Picks the initial drive when none is chosen: `/` on Unix, else `%SystemDrive%\`, else `C:\`,
+/// else the first mounted drive.
+fn default_drive<'a>(drives: &'a [Mount], system_drive: Option<&str>) -> Option<&'a Mount> {
+    if let Some(root) = drives.iter().find(|d| d.path == Path::new("/")) {
+        return Some(root);
+    }
+    if let Some(sys) = system_drive.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut target = sys.to_string();
+        if !target.ends_with('\\') && !target.ends_with('/') {
+            target.push('\\');
+        }
+        if let Some(found) = drives
+            .iter()
+            .find(|d| d.path.to_string_lossy().eq_ignore_ascii_case(&target))
+        {
+            return Some(found);
+        }
+    }
+    drives
+        .iter()
+        .find(|d| d.path.to_string_lossy().eq_ignore_ascii_case(r"C:\"))
+        .or_else(|| drives.first())
+}
+
+/// Joins subfolder names onto a drive root for tooltips without double separators on Windows
+/// drive roots (`C:\` + `Users` -> `C:\Users`, even when tested on Linux).
+fn join_display_path<'a>(root: &Path, parts: impl IntoIterator<Item = &'a str>) -> String {
+    let root_str = root.to_string_lossy();
+    let bytes = root_str.as_bytes();
+    let windows_path = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/');
+    if windows_path {
+        let mut out = root_str.into_owned();
+        for part in parts {
+            if !out.ends_with('\\') && !out.ends_with('/') {
+                out.push('\\');
+            }
+            out.push_str(part);
+        }
+        return out;
+    }
+    let mut path = root.to_path_buf();
+    for part in parts {
+        path.push(part);
+    }
+    path.display().to_string()
 }
 
 /// `path`'s scan, if it is of the filesystem mounted there now: a drive swapped while the app
@@ -1504,7 +1569,11 @@ pub mod tests {
             .filter(|r| r.admin)
             .map(|r| r.name.as_str())
             .collect();
-        assert_eq!(admin, ["Other used space"]);
+        if SUPPORTS_ADMIN_SCAN {
+            assert_eq!(admin, ["Other used space"]);
+        } else {
+            assert!(admin.is_empty());
+        }
     }
 
     #[test]
@@ -2081,8 +2150,6 @@ pub mod tests {
     }
 
     /// The root half writes what the app half reads.
-    // Windows' scanner is a stub so far.
-    #[cfg(target_os = "linux")]
     #[test]
     fn serve_writes_progress_lines_then_the_scan() {
         let root = tempfile::tempdir().unwrap();
@@ -2133,5 +2200,97 @@ pub mod tests {
         assert_eq!(disk.render(SystemTime::now()).centre_name, "home");
         assert!(disk.crumb(0));
         assert_eq!(disk.render(SystemTime::now()).centre_name, "used");
+    }
+
+    #[test]
+    fn default_drive_prefers_root_then_system_drive_then_c_drive() {
+        let mount = |path: &str| Mount {
+            path: path.into(),
+            label: "SSD".into(),
+            used: 10 * G,
+            total: 100 * G,
+            id: 1,
+        };
+        let linux = [mount("/mnt/Storage"), mount("/")];
+        assert_eq!(
+            default_drive(&linux, Some("C:")).unwrap().path,
+            Path::new("/")
+        );
+
+        let win_with_b = [mount(r"B:\"), mount(r"C:\"), mount(r"D:\")];
+        assert_eq!(
+            default_drive(&win_with_b, None).unwrap().path,
+            Path::new(r"C:\")
+        );
+        assert_eq!(
+            default_drive(&win_with_b, Some("D:")).unwrap().path,
+            Path::new(r"D:\")
+        );
+        assert_eq!(
+            default_drive(&win_with_b, Some(r"d:\")).unwrap().path,
+            Path::new(r"D:\")
+        );
+
+        let no_c = [mount(r"D:\"), mount(r"E:\")];
+        assert_eq!(default_drive(&no_c, None).unwrap().path, Path::new(r"D:\"));
+    }
+
+    #[test]
+    fn windows_drive_breadcrumbs_and_tooltip_paths_join_cleanly() {
+        assert_eq!(join_display_path(Path::new(r"C:\"), []), r"C:\");
+        assert_eq!(
+            join_display_path(Path::new(r"C:\"), ["Users", "tony", "Downloads"]),
+            r"C:\Users\tony\Downloads"
+        );
+        assert_eq!(
+            join_display_path(Path::new(r"D:\Data"), ["Games"]),
+            r"D:\Data\Games"
+        );
+
+        let tree = folder(
+            r"C:\",
+            200 * G,
+            vec![
+                folder(
+                    "Users",
+                    150 * G,
+                    vec![folder(
+                        "tony",
+                        140 * G,
+                        vec![folder_with_files("Downloads", 80 * G, 80 * G, vec![])],
+                    )],
+                ),
+                folder("Windows", 50 * G, vec![]),
+            ],
+        );
+        let mount = Mount {
+            path: r"C:\".into(),
+            label: "Windows".into(),
+            used: 200 * G,
+            total: 500 * G,
+            id: 0x1234_5678,
+        };
+        let scan = Scan {
+            tree,
+            at: SystemTime::now(),
+            used: mount.used,
+            total: mount.total,
+            id: mount.id,
+            admin: false,
+        };
+        let mut disk = Disk::default();
+        disk.set_drives(vec![mount]);
+        disk.add(r"C:\".into(), scan);
+        disk.render(SystemTime::now());
+        assert!(disk.row(0)); // Users
+        disk.render(SystemTime::now());
+        assert!(disk.row(0)); // tony
+        disk.point(0.5, 0.5);
+        let view = disk.render(SystemTime::now());
+        let crumbs: Vec<String> = slint::Model::iter(&view.crumbs)
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(crumbs, [r"C:\", "Users", "tony"]);
+        assert_eq!(view.tip_title, r"C:\Users\tony · 140.0 GB");
     }
 }

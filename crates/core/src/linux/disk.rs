@@ -11,8 +11,14 @@ use std::sync::atomic::Ordering;
 use crate::disk::{Folder, KEPT, Mount, Progress, Space};
 use crate::model::DiskCounter;
 
-/// Filesystems smaller than this (an EFI partition, `/boot`) aren't worth a picture.
+/// Filesystems smaller than this aren't worth a picture.
 const SMALLEST: u64 = 1 << 30;
+
+/// Boot and EFI system partitions aren't user-facing drives on the Disk page regardless of size
+/// (e.g. Fedora/Nobara's 2 GB `/boot`).
+fn is_boot_mount(path: &Path) -> bool {
+    path.starts_with("/boot") || path.starts_with("/efi")
+}
 
 /// Btrfs superblock magic (`BTRFS_SUPER_MAGIC` in `linux/magic.h`).
 const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
@@ -141,27 +147,44 @@ struct MountCandidate {
     top_level: bool,
 }
 
-/// Disk filesystems in `/proc/self/mounts`: on a block device, not a loop device (snaps), each
-/// device and btrfs subvolume once, at its first mount point (bind mounts share it), collapsing
-/// child btrfs subvolumes mounted strictly under another mount of the same btrfs filesystem when
-/// scanning the parent will reach them.
+/// Disk filesystems in `/proc/self/mounts`: on a block device, not a loop device (snaps),
+/// excluding `/boot` and `/efi` mounts, each device and btrfs subvolume once, at its first mount
+/// point (bind mounts share it), collapsing child btrfs subvolumes mounted strictly under another
+/// mount of the same btrfs filesystem when scanning the parent will reach them.
 pub fn mounts() -> Vec<Mount> {
     let text = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    let all_mounts = parse_all_mounts(&text);
+    collect_mounts(
+        &text,
+        space,
+        model,
+        |path| open(path).and_then(|fd| btrfs_fsid(fd.as_raw_fd())),
+        lstat_dev,
+    )
+}
+
+fn collect_mounts(
+    text: &str,
+    space_of: impl Fn(&Path) -> Option<Space>,
+    model_of: impl Fn(&str) -> Option<String>,
+    fsid_of: impl Fn(&Path) -> Option<[u8; 16]>,
+    stat_dev: impl FnMut(&Path) -> Option<u64>,
+) -> Vec<Mount> {
+    let all_mounts = parse_all_mounts(text);
     let entries: Vec<MountCandidate> = disk_mounts(&all_mounts)
         .into_iter()
+        .filter(|entry| !is_boot_mount(&entry.path))
         .filter_map(|entry| {
-            let Space { used, total, id } = space(&entry.path)?;
+            let Space { used, total, id } = space_of(&entry.path)?;
             if total < SMALLEST {
                 return None;
             }
             let top_level = entry.fs_type == "btrfs" && is_top_level_subvol(&entry);
             let fsid = (entry.fs_type == "btrfs")
-                .then(|| open(&entry.path).and_then(|fd| btrfs_fsid(fd.as_raw_fd())))
+                .then(|| fsid_of(&entry.path))
                 .flatten();
             Some(MountCandidate {
                 mount: Mount {
-                    label: model(&entry.device).unwrap_or(entry.fs_type),
+                    label: model_of(&entry.device).unwrap_or(entry.fs_type),
                     path: entry.path,
                     used,
                     total,
@@ -182,13 +205,9 @@ pub fn mounts() -> Vec<Mount> {
         |mid, id| {
             mid.fs_type == "btrfs"
                 && !is_top_level_subvol(mid)
-                && known
-                    .get(&mid.path)
-                    .copied()
-                    .or_else(|| open(&mid.path).and_then(|fd| btrfs_fsid(fd.as_raw_fd())))
-                    == Some(id)
+                && known.get(&mid.path).copied().or_else(|| fsid_of(&mid.path)) == Some(id)
         },
-        lstat_dev,
+        stat_dev,
     )
 }
 
@@ -274,7 +293,10 @@ fn collapse_btrfs_mounts(
 #[cfg(test)]
 fn parse_mounts(text: &str) -> Vec<(String, PathBuf, String)> {
     let all_mounts = parse_all_mounts(text);
-    let mounts = disk_mounts(&all_mounts);
+    let mounts: Vec<MountEntry> = disk_mounts(&all_mounts)
+        .into_iter()
+        .filter(|m| !is_boot_mount(&m.path))
+        .collect();
     mounts
         .iter()
         .filter(|m| {
@@ -875,7 +897,7 @@ mod tests {
     #[test]
     fn btrfs_child_subvolumes_collapse_under_parent_mount() {
         // Standard Btrfs layout: /, /home, /swap on the same partition collapse to /,
-        // while /boot (ext4) and /mnt/Storage (another device) stay.
+        // /boot (ext4) is excluded as a boot mount, and /mnt/Storage (another device) stays.
         let text = "/dev/nvme0n1p3 / btrfs rw,subvol=/@ 0 0\n\
                     /dev/nvme0n1p3 /home btrfs rw,subvol=/@home 0 0\n\
                     /dev/nvme0n1p3 /swap btrfs rw,subvol=/@swap 0 0\n\
@@ -885,7 +907,6 @@ mod tests {
             parse_mounts(text),
             [
                 ("/dev/nvme0n1p3".into(), "/".into(), "btrfs".into()),
-                ("/dev/nvme0n1p2".into(), "/boot".into(), "ext4".into()),
                 ("/dev/sda1".into(), "/mnt/Storage".into(), "btrfs".into()),
             ]
         );
@@ -969,6 +990,104 @@ mod tests {
         assert_eq!(
             parse_mounts(top_level_parent),
             [("/dev/nvme0n1p3".into(), "/".into(), "btrfs".into())]
+        );
+    }
+
+    #[test]
+    fn mounts_excludes_boot_and_efi_regardless_of_size() {
+        const GIB: u64 = 1 << 30;
+        let text = "/dev/nvme0n1p1 /boot/efi vfat rw 0 0\n\
+                    /dev/nvme0n1p2 /boot ext4 rw 0 0\n\
+                    /dev/nvme0n1p3 /efi vfat rw 0 0\n\
+                    /dev/nvme0n1p4 / btrfs rw,subvol=/@ 0 0\n\
+                    /dev/nvme0n1p4 /home btrfs rw,subvol=/@home 0 0\n\
+                    /dev/sda1 /mnt/Storage ext4 rw 0 0\n\
+                    /dev/sdb1 /boot2 ext4 rw 0 0\n\
+                    /dev/sdc1 /mnt/tiny ext4 rw 0 0\n";
+        let spaces = HashMap::from([
+            (
+                Path::new("/boot/efi"),
+                Space {
+                    used: GIB / 2,
+                    total: 2 * GIB,
+                    id: 1,
+                },
+            ),
+            (
+                Path::new("/boot"),
+                Space {
+                    used: 400 << 20,
+                    total: 2 * GIB,
+                    id: 2,
+                },
+            ),
+            (
+                Path::new("/efi"),
+                Space {
+                    used: 100 << 20,
+                    total: 2 * GIB,
+                    id: 3,
+                },
+            ),
+            (
+                Path::new("/"),
+                Space {
+                    used: 200 * GIB,
+                    total: 500 * GIB,
+                    id: 4,
+                },
+            ),
+            (
+                Path::new("/home"),
+                Space {
+                    used: 200 * GIB,
+                    total: 500 * GIB,
+                    id: 5,
+                },
+            ),
+            (
+                Path::new("/mnt/Storage"),
+                Space {
+                    used: 800 * GIB,
+                    total: 2000 * GIB,
+                    id: 6,
+                },
+            ),
+            (
+                Path::new("/boot2"),
+                Space {
+                    used: GIB,
+                    total: 10 * GIB,
+                    id: 7,
+                },
+            ),
+            (
+                Path::new("/mnt/tiny"),
+                Space {
+                    used: 100 << 20,
+                    total: 512 << 20,
+                    id: 8,
+                },
+            ),
+        ]);
+        let fsid_root = [7u8; 16];
+        let mounts = collect_mounts(
+            text,
+            |p| spaces.get(p).copied(),
+            |_| Some("SSD".into()),
+            |p| matches!(p.to_str(), Some("/" | "/home")).then_some(fsid_root),
+            |_| Some(30),
+        );
+        let paths: Vec<&Path> = mounts.iter().map(|m| m.path.as_path()).collect();
+        // 2 GiB /boot, /boot/efi, and /efi are excluded; /mnt/tiny (< 1 GiB) is excluded;
+        // /home collapses under /; /, /mnt/Storage, and prefix-trap /boot2 remain.
+        assert_eq!(
+            paths,
+            [
+                Path::new("/"),
+                Path::new("/mnt/Storage"),
+                Path::new("/boot2")
+            ]
         );
     }
 
