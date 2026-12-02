@@ -29,9 +29,6 @@ pub struct Windows {
     devices: Vec<(String, String)>,
     /// By PID and start.
     known: HashMap<(u32, u64), Known>,
-    /// Whether an image path (lowercased) is a windowed subsystem executable; avoids reopening the
-    /// same `.exe` for every process that shares it.
-    windowed_paths: HashMap<String, bool>,
     services: HashMap<u32, Vec<Service>>,
     table: Vec<NtProcess>,
     groups: HashMap<u32, GroupKey>,
@@ -113,6 +110,9 @@ impl Windows {
         // Drives are read again at most once a refresh, when a path names a device none
         // stands for: a drive mounted since.
         let mut devices_read = false;
+        // Deduplicate PE subsystem reads within this refresh (many processes share one `.exe`),
+        // without keeping stale results across refreshes if a read transiently fails or changes.
+        let mut windowed_paths = HashMap::new();
         for p in &self.table {
             let key = (p.pid, p.create_time);
             if !self.known.contains_key(&key) {
@@ -126,7 +126,7 @@ impl Windows {
                 let package = naming::package_of(p.pid);
                 let windowed = path
                     .as_deref()
-                    .is_some_and(|p| cached_windowed(&mut self.windowed_paths, p, windowed));
+                    .is_some_and(|p| cached_windowed(&mut windowed_paths, p, windowed));
                 self.known.insert(
                     key,
                     Known {
@@ -322,7 +322,6 @@ impl Host for Windows {
         Self {
             devices: ntprocess::devices(),
             known: HashMap::new(),
-            windowed_paths: HashMap::new(),
             services: HashMap::new(),
             table: Vec::new(),
             groups: HashMap::new(),

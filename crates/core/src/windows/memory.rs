@@ -117,6 +117,7 @@ const PERF_DATA_BLOCK_SIZE: usize = 88;
 const PERF_OBJECT_TYPE_SIZE: usize = 64;
 const PERF_COUNTER_DEF_SIZE: usize = 40;
 const PERF_COUNTER_BLOCK_SIZE: usize = 4;
+const PERF_NO_INSTANCES_VAL: i32 = -1;
 const PERF_SIZE_MASK: u32 = 0x300;
 const PERF_SIZE_DWORD_BITS: u32 = 0x000;
 const PERF_SIZE_LARGE_BITS: u32 = 0x100;
@@ -259,8 +260,8 @@ pub fn parse_perf_memory(buf: &[u8], indices: &MemoryIndices) -> io::Result<[u64
 
         // The Memory object is singleton (`PERF_NO_INSTANCES == -1`): its counter block sits
         // directly after the counter definitions without instance headers.
-        if num_instances >= 0 {
-            return Err(bad("Memory PERF_OBJECT_TYPE unexpectedly has instances"));
+        if num_instances != PERF_NO_INSTANCES_VAL {
+            return Err(bad("Memory PERF_OBJECT_TYPE unexpected NumInstances"));
         }
         if defs_end
             .checked_add(PERF_COUNTER_BLOCK_SIZE)
@@ -408,6 +409,7 @@ pub use native::*;
 #[cfg(windows)]
 mod native {
     use std::io;
+    use std::sync::Mutex;
 
     use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
     use windows_sys::Win32::Foundation::{
@@ -492,7 +494,20 @@ mod native {
                 format!("Perflib\\009 Counter has unexpected type {kind}"),
             ));
         }
-        let mut words = vec![0u16; (bytes as usize).div_ceil(2).max(1)];
+        if !bytes.is_multiple_of(2) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Perflib\\009 Counter has odd byte length {bytes}"),
+            ));
+        }
+        let word_count = (bytes as usize) / 2;
+        if word_count > MAX_PERF_WORDS {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "Perflib\\009 Counter table exceeded limit",
+            ));
+        }
+        let mut words = vec![0u16; word_count.max(1)];
         loop {
             let mut len = (words.len() * 2) as u32;
             // SAFETY: `words` holds `len` bytes.
@@ -507,7 +522,13 @@ mod native {
                 )
             };
             if status == ERROR_MORE_DATA {
-                let next = (len as usize).div_ceil(2).max(words.len() * 2);
+                if !len.is_multiple_of(2) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Perflib\\009 Counter has odd byte length {len}"),
+                    ));
+                }
+                let next = ((len as usize) / 2).max(words.len() * 2);
                 if next > MAX_PERF_WORDS {
                     return Err(io::Error::new(
                         io::ErrorKind::OutOfMemory,
@@ -526,10 +547,21 @@ mod native {
                     format!("Perflib\\009 Counter has unexpected type {kind}"),
                 ));
             }
+            if !len.is_multiple_of(2) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Perflib\\009 Counter has odd byte length {len}"),
+                ));
+            }
             let word_len = ((len as usize) / 2).min(words.len());
             return parse_perflib_indices(&words[..word_len]);
         }
     }
+
+    /// Coordinates `RegCloseKey(HKEY_PERFORMANCE_DATA)` across live [`PerfMemory`] instances so
+    /// the process-wide predefined handle is only closed when the last queried reader drops, and
+    /// cannot race with a newly registering reader.
+    static ACTIVE_PERF_READERS: Mutex<usize> = Mutex::new(0);
 
     /// Direct `HKEY_PERFORMANCE_DATA` reader for the `"Memory"` object alone (~0.5 ms init,
     /// avoiding PDH's ~1 s system-wide Perflib initialization).
@@ -555,7 +587,13 @@ mod native {
         }
 
         pub fn read(&mut self) -> io::Result<[u64; 7]> {
-            self.queried = true;
+            if !self.queried {
+                let mut active = ACTIVE_PERF_READERS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *active += 1;
+                self.queried = true;
+            }
             loop {
                 let mut kind = 0u32;
                 let mut len = (self.buf.len() * 8) as u32;
@@ -600,9 +638,16 @@ mod native {
     impl Drop for PerfMemory {
         fn drop(&mut self) {
             if self.queried {
-                // SAFETY: MSDN recommends closing `HKEY_PERFORMANCE_DATA` when finished so perf
-                // counter DLLs are not kept loaded.
-                unsafe { RegCloseKey(HKEY_PERFORMANCE_DATA) };
+                let mut active = ACTIVE_PERF_READERS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *active = active.saturating_sub(1);
+                if *active == 0 {
+                    // SAFETY: MSDN recommends closing `HKEY_PERFORMANCE_DATA` when finished so
+                    // perf counter DLLs are not kept loaded; held under the lock so no new
+                    // reader can register while closing.
+                    unsafe { RegCloseKey(HKEY_PERFORMANCE_DATA) };
+                }
             }
         }
     }
@@ -1048,12 +1093,14 @@ mod tests {
             io::ErrorKind::NotFound
         );
 
-        // Unexpected instances (NumInstances >= 0).
-        let with_inst = build_perf_block(None, 4, 1, &defs, false);
-        assert_eq!(
-            parse_perf_memory(&with_inst, &indices).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        // Unexpected NumInstances (both >= 0 and invalid negative values other than -1).
+        for bad_instances in [0, 1, -2] {
+            let with_inst = build_perf_block(None, 4, bad_instances, &defs, false);
+            assert_eq!(
+                parse_perf_memory(&with_inst, &indices).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
 
         // Mismatched counter type vs size (DWORD flag with 8-byte size).
         let mut bad_size_defs = defs;
@@ -1070,8 +1117,8 @@ mod tests {
     fn perf_struct_offsets_match_windows_sys() {
         use std::mem::{offset_of, size_of};
         use windows_sys::Win32::System::Performance::{
-            PERF_COUNTER_BLOCK, PERF_COUNTER_DEFINITION, PERF_DATA_BLOCK, PERF_OBJECT_TYPE,
-            PERF_SIZE_DWORD, PERF_SIZE_LARGE,
+            PERF_COUNTER_BLOCK, PERF_COUNTER_DEFINITION, PERF_DATA_BLOCK, PERF_NO_INSTANCES,
+            PERF_OBJECT_TYPE, PERF_SIZE_DWORD, PERF_SIZE_LARGE,
         };
 
         assert_eq!(size_of::<PERF_DATA_BLOCK>(), PERF_DATA_BLOCK_SIZE);
@@ -1102,6 +1149,7 @@ mod tests {
         assert_eq!(size_of::<PERF_COUNTER_BLOCK>(), PERF_COUNTER_BLOCK_SIZE);
         assert_eq!(offset_of!(PERF_COUNTER_BLOCK, ByteLength), 0);
 
+        assert_eq!(PERF_NO_INSTANCES, PERF_NO_INSTANCES_VAL);
         assert_eq!(PERF_SIZE_DWORD, PERF_SIZE_DWORD_BITS);
         assert_eq!(PERF_SIZE_LARGE, PERF_SIZE_LARGE_BITS);
     }
