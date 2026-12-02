@@ -28,11 +28,15 @@ pub struct Space {
 }
 
 /// A folder and the space everything in it takes. Its folders are the ones kept (at least
-/// [`KEPT`]), biggest first; the rest of its size is its files and the folders left out.
+/// [`KEPT`]), biggest first; `files` is the space taken by files directly inside it (not in
+/// subfolders), `small_folders` records whether any subfolder smaller than [`KEPT`] contributed
+/// space without being kept in `folders`, and the rest of `size` is directory metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Folder {
     pub name: String,
     pub size: u64,
+    pub files: u64,
+    pub small_folders: bool,
     pub folders: Vec<Folder>,
 }
 

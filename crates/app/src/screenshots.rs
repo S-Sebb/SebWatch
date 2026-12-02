@@ -2374,6 +2374,219 @@ fn tiles_grow_and_shrink_without_panicking() {
     }
 }
 
+/// #178: DrivePicker popup stays within the window as seen even with long drive models,
+/// and an unscanned/scanning drive renders its Used+Free donut, rows, and Scan/Cancel button.
+#[test]
+fn disk_picker_and_unscanned_layout() {
+    use sebwatch_core::disk::Mount;
+    let (shot, ui) = sample_window();
+    let g: u64 = 1 << 30;
+    let drives = vec![
+        Mount {
+            path: "/".into(),
+            label: "SAMSUNG MZVL21T0HCLR-00B00".into(),
+            used: 758 * g,
+            total: 951 * g,
+            id: 1,
+        },
+        Mount {
+            path: "/mnt/Storage".into(),
+            label: "J.ZAO KP SERIES 2TB SSD".into(),
+            used: 1268 * g,
+            total: 1907 * g,
+            id: 2,
+        },
+        Mount {
+            path: "/mnt/Archive".into(),
+            label: "Western Digital WD_BLACK SN850X NVMe SSD With Very Long Name".into(),
+            used: 2400 * g,
+            total: 3600 * g,
+            id: 3,
+        },
+    ];
+    crate::DISK.set(Default::default());
+    crate::DISK.with_borrow_mut(|d| {
+        d.set_drives(drives.clone());
+    });
+    crate::setup_pages(&ui, 0, drives.clone(), None, |_| {});
+    ui.set_page(2);
+    crate::show_disk(&ui);
+
+    // Unscanned idle state: Scan button, Used + Free rows, centre text.
+    shot.render();
+    assert_eq!(ui.get_disk().centre_size, "758.0 GB");
+    assert_eq!(ui.get_disk().centre_name, "used");
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Scan")
+            .any(|e| e.accessible_role() == Some(AccessibleRole::Button)),
+        "unscanned drive offers Scan button"
+    );
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Used, 758.0 GB, 80%")
+            .next()
+            .is_some(),
+        "Used row shown for unscanned drive"
+    );
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Free, 193.0 GB, 20%")
+            .next()
+            .is_some(),
+        "Free row shown for unscanned drive"
+    );
+
+    // DrivePicker popup stays strictly inside the visible window (clear of SebChat's shadow).
+    let drop = ui.global::<WindowFrame>().get_drop();
+    let _ = drop;
+    for (choice, width, height) in [
+        (ThemeChoice::Light, 1000u32, 844u32),
+        (ThemeChoice::Light, 760, 480),
+        (ThemeChoice::Sebchat, 1000, 844),
+        (ThemeChoice::Sebchat, 760, 480),
+    ] {
+        ui.global::<Theme>().set_choice(choice);
+        let d = ui.global::<WindowFrame>().get_drop() as u32;
+        let at = Shot {
+            width: width + d,
+            height: height + d,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        at.window.set_size(PhysicalSize::new(at.width, at.height));
+        let closed = at.render();
+        let picker = ElementHandle::find_by_accessible_label(&ui, "Drive")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+            .expect("the Drive picker");
+        let (x, y) = middle(&picker);
+        at.pointer(x, y, true);
+        let open = at.render();
+        let changed_xs: Vec<u32> = (0..open.len())
+            .filter(|&i| open[i] != closed[i])
+            .map(|i| i as u32 % at.width)
+            .collect();
+        assert!(!changed_xs.is_empty(), "{choice:?} {width}: popup opened");
+        let max_x = *changed_xs.iter().max().unwrap();
+        // Keep clear of SebChat's 9 px drop shadow (width is the window as seen).
+        assert!(
+            max_x < width,
+            "{choice:?} {width}×{height}: DrivePicker popup spilled to x={max_x} (seen width {width})"
+        );
+        at.tap(Key::Escape);
+        at.render();
+    }
+
+    // Clicking a drive row selects that drive AND closes the popup.
+    ui.on_drive_chosen({
+        let weak = ui.as_weak();
+        move |i| {
+            let ui = weak.unwrap();
+            if let Some(d) = ui.get_disk().drives.row_data(i as usize) {
+                let path = std::path::PathBuf::from(d.path.as_str());
+                crate::DISK.with_borrow_mut(|disk| disk.choose(&path));
+                crate::show_disk(&ui);
+            }
+        }
+    });
+    ui.global::<Theme>().set_choice(ThemeChoice::Light);
+    shot.window.set_size(PhysicalSize::new(1000, 844));
+    shot.render();
+    let picker = ElementHandle::find_by_accessible_label(&ui, "Drive")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+        .expect("the Drive picker");
+    let (p_pos, p_size) = (picker.absolute_position(), picker.size());
+    let (px, py) = middle(&picker);
+    shot.pointer(px, py, true);
+    let open = shot.render();
+    // Click the second row (y = picker bottom + 2px gap + 4px pad + 28px + 14px).
+    shot.pointer(
+        p_pos.x + 40.0,
+        p_pos.y + p_size.height + 2.0 + 4.0 + 42.0,
+        true,
+    );
+    let after_pick = shot.render();
+    assert_eq!(ui.get_disk().drive, 1, "clicking row 1 switches to drive 1");
+    // Popup closed: pixels differ from open state and Escape changes nothing.
+    assert_ne!(open, after_pick);
+    shot.tap(Key::Escape);
+    assert_eq!(
+        after_pick,
+        shot.render(),
+        "picking a drive row closes the DrivePicker popup"
+    );
+
+    // Long drive list in a short 480px window clamps height and top y cleanly inside the viewport.
+    let many: Vec<Mount> = (0..20)
+        .map(|i| Mount {
+            path: format!("/mnt/disk-{i}").into(),
+            label: format!("Drive Model {i}"),
+            used: 100 * g,
+            total: 500 * g,
+            id: 100 + i as u64,
+        })
+        .collect();
+    crate::DISK.with_borrow_mut(|d| d.set_drives(many));
+    crate::show_disk(&ui);
+    let short = Shot {
+        width: 760,
+        height: 480,
+        now: shot.now.clone(),
+        window: shot.window.clone(),
+    };
+    short.window.set_size(PhysicalSize::new(760, 480));
+    let closed_short = short.render();
+    let picker = ElementHandle::find_by_accessible_label(&ui, "Drive")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+        .expect("the Drive picker");
+    let (px, py) = middle(&picker);
+    short.pointer(px, py, true);
+    let open_short = short.render();
+    let changed_ys: Vec<u32> = (0..open_short.len())
+        .filter(|&i| open_short[i] != closed_short[i])
+        .map(|i| i as u32 / short.width)
+        .collect();
+    assert!(!changed_ys.is_empty(), "tall drive list popup opened");
+    let min_y = *changed_ys.iter().min().unwrap();
+    let max_y = *changed_ys.iter().max().unwrap();
+    assert!(
+        min_y >= 1 && max_y < short.height,
+        "tall DrivePicker popup stayed inside 480px viewport (y={min_y}..={max_y})"
+    );
+    short.tap(Key::Escape);
+    short.render();
+
+    // Restore original drives cleanly for the scanning state check.
+    crate::DISK.set(Default::default());
+    crate::DISK.with_borrow_mut(|d| d.set_drives(drives));
+    crate::show_disk(&ui);
+    shot.window.set_size(PhysicalSize::new(1000, 844));
+    shot.render();
+
+    // Scanning state: Cancel button and live progress bar/text, keeping Used + Free rows.
+    crate::DISK.with_borrow_mut(|d| {
+        if let Some(job) = d.start(crate::disk::Ask::IfOld, std::time::SystemTime::now()) {
+            job.progress
+                .files
+                .store(42_100, std::sync::atomic::Ordering::Relaxed);
+            job.progress
+                .bytes
+                .store(128 * g, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    crate::show_disk(&ui);
+    shot.render();
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Cancel")
+            .any(|e| e.accessible_role() == Some(AccessibleRole::Button)),
+        "scanning drive offers Cancel button"
+    );
+    assert!(
+        ui.get_disk()
+            .progress_text
+            .contains("42,100 files, 128.0 GB so far"),
+        "got {}",
+        ui.get_disk().progress_text
+    );
+}
+
 /// The sample without the network helper: Download and Upload hidden.
 fn no_net() -> crate::model::Snapshot {
     let mut s = crate::sample::snapshot();

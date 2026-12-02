@@ -1789,12 +1789,15 @@ fn igpu_tile(igpu: &Igpu, history: &History, nvidia: Tile) -> Tile {
 const KB: f64 = 1024.0;
 const MB: f64 = KB * 1024.0;
 const GB: f64 = MB * 1024.0;
+const TB: f64 = GB * 1024.0;
 
-/// Binary sizes with KDE's short unit names: "2.7 GB", "441 MB", "5.8 MB", "102 KB".
+/// Binary sizes with KDE's short unit names: "1.2 TB", "2.7 GB", "441 MB", "5.8 MB", "102 KB".
 pub fn bytes(n: u64) -> String {
     let n = n as f64;
     // A unit steps up at 1000 of the one below, so no figure needs four digits.
-    let (value, unit) = if n >= 1000.0 * MB {
+    let (value, unit) = if n >= 1000.0 * GB {
+        (n / TB, "TB")
+    } else if n >= 1000.0 * MB {
         (n / GB, "GB")
     } else if n >= 1000.0 * KB {
         (n / MB, "MB")
@@ -1805,7 +1808,7 @@ pub fn bytes(n: u64) -> String {
     } else {
         (n, "B")
     };
-    if unit == "GB" || value < 10.0 && unit != "B" {
+    if matches!(unit, "TB" | "GB") || value < 10.0 && unit != "B" {
         format!("{value:.1} {unit}")
     } else {
         format!("{value:.0} {unit}")
@@ -1851,6 +1854,8 @@ mod tests {
         assert_eq!(bytes(2_899_102_924), "2.7 GB");
         assert_eq!(bytes(16_428_249_088), "15.3 GB");
         assert_eq!(bytes(1013 * 1024 * 1024), "1.0 GB");
+        assert_eq!(bytes(1268 * 1024 * 1024 * 1024), "1.2 TB");
+        assert_eq!(bytes(2 * 1024 * 1024 * 1024 * 1024), "2.0 TB");
     }
 
     #[test]
