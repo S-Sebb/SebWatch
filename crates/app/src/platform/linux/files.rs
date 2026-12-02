@@ -1,6 +1,6 @@
 //! Where SebWatch keeps its files on Linux (the XDG folders), and keeping them to this user.
 
-use std::fs::{DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -37,8 +37,4 @@ pub fn private_dir(builder: &mut DirBuilder) -> &mut DirBuilder {
 /// Makes a folder that exists already enterable by this user only.
 pub fn make_private(dir: &Path) -> io::Result<()> {
     std::fs::set_permissions(dir, Permissions::from_mode(0o700))
-}
-
-pub fn make_executable(file: &File) -> io::Result<()> {
-    file.set_permissions(Permissions::from_mode(0o755))
 }

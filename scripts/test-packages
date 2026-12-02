@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
-# Tests the release packages in clean containers (podman or docker): the rpm installed with dnf
-# on Fedora, started, and removed leaving nothing; the AppImage started on Fedora and on Ubuntu
-# with only what a desktop has. Each start runs on a private Xvfb inside the container, so
-# nothing shows on the desktop, and passes when the window is up after a few seconds.
-# Usage: scripts/test-packages [RPM] [APPIMAGE] (default: the ones scripts/package wrote).
+# Tests the Linux self-extracting installer (SebWatch-setup-*-linux-x86_64.sh) in a clean Fedora
+# container (podman or docker): checks --help, verifies payload checksums and installs the embedded
+# RPM via --install-rpm-only, validates the installed files and .desktop entry, launches both
+# SebWatch and its setup wizard on a private Xvfb, and verifies dnf remove leaves nothing behind.
+# Usage: scripts/test-packages [INSTALLER.sh] (default: the one scripts/package linux wrote).
 # One line per check; full logs in target/logs/packages-*.log.
 set -u
 cd "$(dirname "$0")/.."
 
 fedora=fedora:44
-ubuntu=ubuntu:24.04
 
 if [ "${1:-}" = --inside ]; then
-    # In the container: /src is the checkout, /pkg the package. One PASS or FAIL line per check.
-    kind=$2 package=/pkg/$3
+    # In the container: /src is the checkout, /pkg the installer. One PASS or FAIL line per check.
+    package=/pkg/$2
     status=0
     check() { # name timeout command...
         local name=$1 limit=$2; shift 2
@@ -25,100 +24,67 @@ if [ "${1:-}" = --inside ]; then
             status=1
         fi
     }
-    # Starts the app on a private X server and checks its window is up after six seconds.
-    starts() { # command...
+    # Starts a SebWatch window (app or setup wizard) on a private X server and checks it stays up.
+    starts() { # title-regex command...
+        local title=$1; shift
         Xvfb :99 -screen 0 1280x900x24 -nolisten tcp & local xvfb=$!
         sleep 2
         DISPLAY=:99 XDG_RUNTIME_DIR=$(mktemp -d) "$@" & local app=$!
         sleep 6
         local up=0
-        kill -0 $app && DISPLAY=:99 xwininfo -root -tree | grep -q '"SebWatch [0-9.]*": ("" "sebwatch")' && up=1
+        kill -0 $app && DISPLAY=:99 xwininfo -root -tree | grep -qE "$title" && up=1
         DISPLAY=:99 xwininfo -root -tree
         kill $app $xvfb
         wait
         [ $up = 1 ]
     }
-    # Ubuntu's primary archive has outages (#107): try it twice, then switch the container's
-    # sources to each mirror in turn until one serves every index.
-    apt_update() {
-        local sources=/etc/apt/sources.list.d/ubuntu.sources mirror
-        for mirror in '' '' http://mirrors.edge.kernel.org/ubuntu/ http://azure.archive.ubuntu.com/ubuntu/; do
-            if [ -n "$mirror" ]; then
-                echo "apt: switching to $mirror"
-                sed -i -E "s|^URIs: .*|URIs: $mirror|" "$sources"
-            fi
-            apt-get update --error-on=any -o Acquire::http::Timeout=20 && return
-            sleep 5
-        done
-        return 1
-    }
     # A desktop's own libraries and fonts plus the test's tools, none of them SebWatch's.
     desktop() {
-        if command -v dnf >/dev/null; then
-            dnf -y install --setopt=install_weak_deps=False xorg-x11-server-Xvfb xwininfo \
-                mesa-dri-drivers mesa-libEGL libglvnd-glx dejavu-sans-fonts fontconfig \
-                libxkbcommon-x11 libwayland-client libwayland-cursor libwayland-egl \
-                libXcursor libXi libXrandr desktop-file-utils
-        else
-            apt_update || return
-            DEBIAN_FRONTEND=noninteractive apt-get install -y \
-                --no-install-recommends xvfb x11-utils libgl1-mesa-dri libegl1 libgl1 \
-                fonts-dejavu-core fontconfig libxkbcommon-x11-0 libwayland-client0 \
-                libwayland-cursor0 libwayland-egl1 libx11-xcb1 libxcursor1 libxi6 libxrandr2
-        fi
+        dnf -y install --setopt=install_weak_deps=False xorg-x11-server-Xvfb xwininfo \
+            mesa-dri-drivers mesa-libEGL libglvnd-glx dejavu-sans-fonts fontconfig \
+            libxkbcommon-x11 libwayland-client libwayland-cursor libwayland-egl \
+            libXcursor libXi libXrandr desktop-file-utils
     }
-    export -f starts desktop apt_update
-    case $kind in
-    rpm)
-        # The rpm goes in first, so its own Requires bring its libraries.
-        check rpm-install 600 dnf -y install "$package"
-        check rpm-files 10 bash -c 'rpm -ql sebwatch >/tmp/files &&
-            grep -qx /usr/bin/sebwatch /tmp/files &&
-            grep -qx /usr/libexec/sebwatch-net /tmp/files &&
-            grep -qx /usr/lib/systemd/system/sebwatch-net.socket /tmp/files &&
-            grep -qx /usr/share/applications/sebwatch.desktop /tmp/files &&
-            [ "$(grep -c "^/usr/share/icons/hicolor/.*/apps/sebwatch.png$" /tmp/files)" = 9 ] &&
-            while read -r f; do [ -e "$f" ] || { echo "missing $f"; exit 1; }; done </tmp/files'
-        check rpm-desktop-tools 600 desktop
-        check desktop-file-validate 10 desktop-file-validate /usr/share/applications/sebwatch.desktop
-        check rpm-starts 30 starts sebwatch
-        check rpm-remove 300 dnf -y remove sebwatch
-        check rpm-nothing-left 10 bash -c '! rpm -q sebwatch &&
-            while read -r f; do [ ! -e "$f" ] || { echo "left $f"; exit 1; }; done </tmp/files &&
-            [ ! -e /usr/share/licenses/sebwatch ]'
-        ;;
-    appimage)
-        check desktop-tools 600 desktop
-        # Containers have no FUSE: the AppImage unpacks itself to a temporary folder instead.
-        check starts 30 starts "$package" --appimage-extract-and-run
-        check appimage-net-helper 60 bash -c 'cd /tmp && "$0" --appimage-extract >/dev/null &&
-            [ -x squashfs-root/usr/bin/sebwatch-net ]' "$package"
-        ;;
-    esac
+    export -f starts desktop
+
+    check installer-help 10 bash -c 'sh "$0" --help | grep -q -- "--install-rpm-only"' "$package"
+    # The installer verifies its SHA-256 manifest and installs the embedded RPM via dnf.
+    check installer-install 600 sh "$package" --install-rpm-only
+    check installer-files 10 bash -c 'rpm -ql sebwatch >/tmp/files &&
+        grep -qx /usr/bin/sebwatch /tmp/files &&
+        grep -qx /usr/libexec/sebwatch-net /tmp/files &&
+        grep -qx /usr/lib/systemd/system/sebwatch-net.socket /tmp/files &&
+        grep -qx /usr/lib/systemd/system/sebwatch-net.service /tmp/files &&
+        grep -qx /usr/share/applications/sebwatch.desktop /tmp/files &&
+        [ "$(grep -c "^/usr/share/icons/hicolor/.*/apps/sebwatch.png$" /tmp/files)" = 9 ] &&
+        while read -r f; do [ -e "$f" ] || { echo "missing $f"; exit 1; }; done </tmp/files'
+    check desktop-tools 600 desktop
+    check desktop-file-validate 10 desktop-file-validate /usr/share/applications/sebwatch.desktop
+    check app-starts 30 starts '"SebWatch [0-9.]*": \("" "sebwatch"\)' sebwatch
+    check wizard-starts 30 starts '"SebWatch Setup":' sebwatch --setup-step 2
+    check rpm-remove 300 dnf -y remove sebwatch
+    check rpm-nothing-left 10 bash -c '! rpm -q sebwatch &&
+        while read -r f; do [ ! -e "$f" ] || { echo "left $f"; exit 1; }; done </tmp/files &&
+        [ ! -e /usr/share/licenses/sebwatch ]'
     exit $status
 fi
 
-rpm=${1:-$(ls target/packages/sebwatch-*.x86_64.rpm 2>/dev/null | tail -n1)}
-appimage=${2:-$(ls target/packages/SebWatch-*-x86_64.AppImage 2>/dev/null | tail -n1)}
+installer=${1:-$(ls target/packages/SebWatch-setup-*-linux-x86_64.sh 2>/dev/null | tail -n1)}
 runtime=$(command -v podman || command -v docker) || { echo "MISSING: podman or docker"; exit 1; }
-[ -f "$rpm" ] || { echo "MISSING: rpm (run scripts/package rpm or pass its path)"; exit 1; }
-[ -f "$appimage" ] || { echo "MISSING: AppImage (run scripts/package appimage or pass its path)"; exit 1; }
+[ -f "$installer" ] || { echo "MISSING: Linux installer (run scripts/package linux or pass its path)"; exit 1; }
 logs=$PWD/target/logs
 mkdir -p "$logs"
 
-status=0
-run() { # name image package
-    local name=$1 image=$2 package=$3 log=$logs/packages-$1.log kind=rpm
-    [[ $package == *.AppImage ]] && kind=appimage
-    : >"$log"
-    timeout 1500 "$runtime" run --rm --security-opt label=disable -v "$PWD:/src:ro" -v "$(dirname "$(realpath "$package")"):/pkg:ro" \
-        -v "$logs:/logs-host" "$image" bash -c 'mkdir /logs && touch /logs/detail.log &&
-            /src/scripts/test-packages --inside "$@"; s=$?; cp /logs/detail.log /logs-host/packages-'"$name"'.log; exit $s' \
-        _ "$kind" "$(basename "$package")" | sed "s/^\(PASS\|FAIL\) /\1 $name /"
-    local s=${PIPESTATUS[0]}
-    [ "$s" = 0 ] || { status=1; [ "$s" = 124 ] && echo "FAIL $name timed out"; echo "   (see $log)"; }
-}
-run fedora-rpm "$fedora" "$rpm"
-run fedora-appimage "$fedora" "$appimage"
-run ubuntu-appimage "$ubuntu" "$appimage"
-exit $status
+log=$logs/packages-fedora-setup.log
+: >"$log"
+timeout 1500 "$runtime" run --rm --security-opt label=disable -v "$PWD:/src:ro" -v "$(dirname "$(realpath "$installer")"):/pkg:ro" \
+    -v "$logs:/logs-host" "$fedora" bash -c 'mkdir /logs && touch /logs/detail.log &&
+        /src/scripts/test-packages --inside "$@"; s=$?; cp /logs/detail.log /logs-host/packages-fedora-setup.log; exit $s' \
+    _ "$(basename "$installer")" | sed "s/^\(PASS\|FAIL\) /\1 fedora-setup /"
+s=${PIPESTATUS[0]}
+if [ "$s" != 0 ]; then
+    [ "$s" = 124 ] && echo "FAIL fedora-setup timed out"
+    echo "   (see $log)"
+    exit 1
+fi
+exit 0

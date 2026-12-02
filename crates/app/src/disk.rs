@@ -310,13 +310,7 @@ pub fn run(job: &Job) -> Ended {
     let ended = if job.admin {
         #[cfg(target_os = "linux")]
         {
-            // An AppImage's binary sits in this user's FUSE mount, which root can't open: root runs
-            // the AppImage file itself.
-            let program = match crate::update::Install::detect() {
-                crate::update::Install::AppImage(file) => Ok(file),
-                _ => std::env::current_exe(),
-            };
-            match program {
+            match std::env::current_exe() {
                 Ok(program) => as_admin(&["pkexec".as_ref(), program.as_os_str()], drive, progress),
                 Err(error) => Ended::Failed(ScanError::FindBinary(error.to_string())),
             }

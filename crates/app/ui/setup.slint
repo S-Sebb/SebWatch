@@ -1,0 +1,1077 @@
+// SebWatch's setup wizard (#191): SebChat/Picnic-themed 4-step installer window
+// (Welcome -> Installing -> Common settings -> Ready), launched by Linux's self-extracting `.sh`
+// installer from Welcome, and by Windows' Inno Setup `.exe` directly at Common settings.
+// Theme and Language changes preview live across the wizard.
+
+import { Theme, ThemeChoice, Card } from "theme.slint";
+import { L10n, LanguageChoice } from "l10n.slint";
+import { WindowBody, WindowEdges, WindowFrame } from "frame.slint";
+
+export struct SetupCheck {
+    // 0: Network/Disk helper running, 1: Global shortcut bound / available.
+    kind: int,
+    ok: bool,
+    text: string,
+    action: string,
+}
+
+export global SetupState {
+    in property <string> version;
+    // 0 on Linux (.sh starts at Welcome), 2 on Windows (Inno Setup opens at Common settings).
+    in property <int> first-step: 0;
+    // Upgrading over a completed install skips Welcome & Common settings.
+    in property <bool> upgrade: false;
+    // 0 Welcome, 1 Installing, 2 Common settings, 3 Ready.
+    in-out property <int> step: 0;
+    // 0 packages (pkexec), 1 finishing, 2 failed.
+    in-out property <int> install-phase: 0;
+    in-out property <string> install-error;
+
+    // Common settings state.
+    in-out property <ThemeChoice> theme-choice: ThemeChoice.sebchat;
+    in-out property <LanguageChoice> language-choice: LanguageChoice.system;
+    in-out property <bool> shortcut-on: true;
+    in-out property <string> shortcut-keys: "Win+Esc";
+    in-out property <bool> shortcut-recording: false;
+    in-out property <string> shortcut-error;
+    in-out property <string> shortcut-unavailable;
+    in-out property <bool> helper-on: true;
+    in-out property <bool> auto-update: true;
+    in-out property <bool> common-busy: false;
+    in-out property <string> common-error;
+
+    // Ready page checks and finish toggle.
+    in property <[SetupCheck]> ready-checks;
+    in property <bool> ready: false;
+    in property <int> fixing: -1;
+    in property <string> ready-error;
+    in-out property <bool> open-app: true;
+
+    callback start-install();
+    callback theme-changed(ThemeChoice);
+    callback language-changed(LanguageChoice);
+    callback shortcut-record(bool);
+    callback shortcut-pressed(string, bool, bool, bool, bool);
+    callback save-common();
+    callback recheck();
+    callback fix(int);
+    callback finish();
+}
+
+component SetupButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    property <bool> hovered: touch.has-hover && root.enabled;
+    property <bool> pressed: touch.pressed && root.enabled;
+
+    min-height: 32px;
+    border-radius: Theme.picnic ? 0 : 4px;
+    background: !root.enabled ? (Theme.picnic ? Theme.alt : Theme.track)
+        : root.primary ? (root.pressed ? Theme.accent.darker(15%) : root.hovered ? Theme.accent.darker(8%) : Theme.accent)
+        : (root.pressed ? Theme.selection : root.hovered ? Theme.hover : Theme.button);
+    border-width: Theme.picnic ? 2px : 1px;
+    border-color: !root.enabled ? Theme.line
+        : root.primary ? (Theme.picnic ? Theme.outline : Theme.accent)
+        : Theme.button-line;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: !root.enabled ? Theme.muted : root.primary ? Theme.fill-ink : Theme.fg;
+            font-family: Theme.font;
+            font-size: Theme.font-size;
+            font-weight: root.primary ? 700 : Theme.weight;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+}
+
+component SetupSwitch inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback toggled(bool);
+
+    width: 40px;
+    height: 22px;
+    border-radius: Theme.picnic ? 0 : 11px;
+    background: !root.enabled ? Theme.track : root.checked ? Theme.accent : Theme.track;
+    border-width: Theme.picnic ? 2px : 1px;
+    border-color: Theme.picnic ? Theme.outline : (root.checked ? Theme.accent : Theme.button-line);
+
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: Theme.picnic ? 0 : 7px;
+        background: Theme.picnic ? #FFF7E8 : (root.checked ? Theme.fill-ink : Theme.view);
+        border-width: Theme.picnic ? 1.5px : 0;
+        border-color: Theme.outline;
+        animate x { duration: 120ms; }
+    }
+
+    TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if root.enabled {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+            }
+        }
+    }
+}
+
+component SetupSegmented inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current;
+    in property <bool> enabled: true;
+    callback selected(int);
+
+    height: 30px;
+    border-radius: Theme.picnic ? 0 : 4px;
+    background: Theme.picnic ? Theme.alt : Theme.bg;
+    border-width: Theme.picnic ? 2px : 1px;
+    border-color: Theme.picnic ? Theme.outline : Theme.button-line;
+    clip: true;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for option[i] in root.options: Rectangle {
+            property <bool> active: i == root.current;
+            border-radius: Theme.picnic ? 0 : 3px;
+            background: self.active ? Theme.accent : (seg-touch.has-hover && root.enabled ? Theme.hover : transparent);
+            min-width: 56px;
+
+            accessible-role: button;
+            accessible-label: option;
+            accessible-action-default => {
+                if root.enabled {
+                    root.selected(i);
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                alignment: center;
+                Text {
+                    text: option;
+                    color: i == root.current ? Theme.fill-ink : Theme.fg;
+                    font-family: Theme.font;
+                    font-size: Theme.small;
+                    font-weight: i == root.current ? 700 : Theme.weight;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+            }
+
+            seg-touch := TouchArea {
+                mouse-cursor: root.enabled ? pointer : default;
+                clicked => {
+                    if root.enabled {
+                        root.selected(i);
+                    }
+                }
+            }
+        }
+    }
+}
+
+component SetupDivider inherits Rectangle {
+    height: Theme.picnic ? 2px : 1px;
+    background: Theme.line;
+}
+
+component SetupRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle;
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-top: 9px;
+    padding-bottom: 9px;
+    spacing: 12px;
+    alignment: space-between;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 2px;
+        horizontal-stretch: 1;
+        Text {
+            text: root.title;
+            color: Theme.fg;
+            font-family: Theme.font;
+            font-size: Theme.font-size;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+        if root.subtitle != "": Text {
+            text: root.subtitle;
+            color: Theme.muted;
+            font-family: Theme.font;
+            font-size: Theme.small;
+            font-weight: Theme.weight;
+            wrap: word-wrap;
+        }
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        @children
+    }
+}
+
+component KbdBadge inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    height: 26px;
+    min-width: 56px;
+    border-radius: Theme.picnic ? 0 : 4px;
+    background: root.active ? Theme.selection : (Theme.picnic ? Theme.alt : Theme.bg);
+    border-width: Theme.picnic ? 2px : 1px;
+    border-color: root.active ? Theme.accent : (Theme.picnic ? Theme.outline : Theme.button-line);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.active ? Theme.accent : Theme.fg;
+            font-family: Theme.font;
+            font-size: Theme.small;
+            font-weight: 700;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+component StatusMark inherits Rectangle {
+    in property <bool> ok;
+    width: 20px;
+    height: 20px;
+    border-radius: Theme.picnic ? 0 : 10px;
+    background: root.ok ? #199e70 : Theme.warning;
+    border-width: Theme.picnic ? 2px : 0;
+    border-color: Theme.outline;
+
+    Path {
+        width: 12px;
+        height: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        commands: root.ok ? "M 2 6.2 L 5 9.2 L 10 3" : "M 6 2.5 L 6 6.8 M 6 9.3 L 6 9.6";
+        stroke: #ffffff;
+        stroke-width: 1.8px;
+    }
+}
+
+component SetupWindowButton inherits Rectangle {
+    in property <bool> close-btn: false;
+    callback clicked();
+    property <bool> hovered: touch.has-hover;
+    property <bool> pressed: touch.pressed;
+    property <bool> on-fill: root.close-btn && (self.hovered || self.pressed);
+
+    width: Theme.picnic ? 34px : Theme.fluent ? 46px : 24px;
+    height: Theme.picnic ? 28px : Theme.fluent ? 32px : 24px;
+
+    accessible-role: button;
+    accessible-label: root.close-btn ? L10n.win-close : L10n.win-minimise;
+    accessible-action-default => { root.clicked(); }
+
+    if !Theme.picnic && !Theme.fluent: Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: root.close-btn ? (root.pressed ? Theme.negative.darker(20%) : root.hovered ? Theme.negative : transparent) : root.pressed ? Theme.fg.with-alpha(0.3) : root.hovered ? Theme.fg.with-alpha(0.15) : transparent;
+        Path {
+            width: 18px;
+            height: 18px;
+            viewbox-width: 18;
+            viewbox-height: 18;
+            commands: root.close-btn ? "M 5 5 L 13 13 M 13 5 L 5 13" : "M 4.5 7.5 L 9 12 L 13.5 7.5";
+            stroke: root.on-fill ? Theme.fill-ink : Theme.fg;
+            stroke-width: 1.3px;
+        }
+    }
+    if Theme.fluent: Rectangle {
+        background: root.close-btn ? (root.pressed ? #c42b1ce6 : root.hovered ? #c42b1c : transparent) : root.pressed ? WindowFrame.caption-pressed : root.hovered ? WindowFrame.caption-hover : transparent;
+        Path {
+            width: 10px;
+            height: 10px;
+            viewbox-width: 10;
+            viewbox-height: 10;
+            commands: root.close-btn ? "M 0 0 L 10 10 M 10 0 L 0 10" : "M 0 5.5 L 10 5.5";
+            stroke: root.on-fill ? #ffffff : Theme.fg;
+            stroke-width: 1px;
+        }
+    }
+    if Theme.picnic: Card {
+        width: 100%;
+        height: 100%;
+        inset: 0;
+        fill: root.hovered || root.pressed ? (root.close-btn ? Theme.negative : Theme.selection) : Theme.view;
+        high: root.pressed ? #ECD0AE : #ffffff;
+        low: root.pressed ? #ffffff : #ECD0AE;
+    }
+    if Theme.picnic: Path {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        viewbox-width: 7;
+        viewbox-height: 7;
+        commands: root.close-btn ? "M 0 0 h 2 v 1 h -2 z M 5 0 h 2 v 1 h -2 z M 0 1 h 3 v 1 h -3 z M 4 1 h 3 v 1 h -3 z M 1 2 h 5 v 1 h -5 z M 2 3 h 3 v 1 h -3 z M 1 4 h 5 v 1 h -5 z M 0 5 h 3 v 1 h -3 z M 4 5 h 3 v 1 h -3 z M 0 6 h 2 v 1 h -2 z M 5 6 h 2 v 1 h -2 z" : "M 0 5 h 7 v 2 h -7 z";
+        fill: root.on-fill ? #ffffff : Theme.outline;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component SetupTitleBar inherits Rectangle {
+    property <length> base: Theme.picnic ? 3px : Theme.fluent ? 0 : 1px;
+    height: (Theme.picnic ? 50px : Theme.fluent ? 38px : 36px) + self.base;
+    background: Theme.picnic ? Theme.view : Theme.fluent ? Theme.bg : Theme.dark ? #292c30 : #dee0e2;
+
+    TouchArea {
+        property <bool> left;
+        moved => {
+            if self.pressed && self.left && abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y) > 4px {
+                WindowFrame.drag();
+            }
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                self.left = event.button == PointerEventButton.left;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        height: root.height - root.base - (Theme.picnic ? 3px : 0);
+        y: 0;
+        padding-left: 14px;
+        padding-right: Theme.picnic ? 10px : Theme.fluent ? 0 : 6px;
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("../../../art/icons/hicolor/32x32/apps/sebwatch.png");
+                width: Theme.picnic ? 32px : 20px;
+                height: self.width;
+                image-rendering: Theme.picnic ? pixelated : smooth;
+            }
+        }
+
+        Text {
+            text: "SebWatch";
+            font-family: Theme.picnic ? Theme.display-font : Theme.font;
+            font-size: Theme.picnic ? 26px : 15px;
+            font-weight: Theme.picnic ? 400 : 700;
+            color: Theme.fg;
+            vertical-alignment: center;
+        }
+
+        if SetupState.version != "": Text {
+            text: SetupState.version;
+            font-family: Theme.font;
+            font-size: Theme.small;
+            font-weight: Theme.weight;
+            color: Theme.muted;
+            vertical-alignment: center;
+            y: Theme.picnic ? 2px : 0px;
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+
+        if !SetupState.upgrade: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 24px;
+                border-radius: Theme.picnic ? 0 : 12px;
+                background: Theme.selection;
+                border-width: Theme.picnic ? 2px : 1px;
+                border-color: Theme.picnic ? Theme.outline : Theme.line;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    alignment: center;
+                    Text {
+                        text: L10n.setup-step-prefix + (SetupState.step - SetupState.first-step + 1) + L10n.setup-step-of + (4 - SetupState.first-step) + L10n.setup-step-suffix;
+                        color: Theme.fg;
+                        font-family: Theme.font;
+                        font-size: Theme.small;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: Theme.picnic ? 6px : 2px;
+                SetupWindowButton {
+                    close-btn: false;
+                    clicked => { WindowFrame.minimize(); }
+                }
+                SetupWindowButton {
+                    close-btn: true;
+                    clicked => { WindowFrame.close(); }
+                }
+            }
+        }
+    }
+
+    if Theme.picnic: Rectangle {
+        y: root.height - 6px;
+        height: 3px;
+        background: Theme.line;
+    }
+    Rectangle {
+        y: root.height - root.base;
+        height: root.base;
+        background: Theme.picnic ? Theme.outline : Theme.line;
+    }
+}
+
+export component SetupWindow inherits Window {
+    title: L10n.setup-window-title;
+    icon: @image-url("../../../art/icons/hicolor/64x64/apps/sebwatch.png");
+    preferred-width: 600px + WindowFrame.drop;
+    preferred-height: 550px + WindowFrame.drop;
+    min-width: 540px + WindowFrame.drop;
+    min-height: 500px + WindowFrame.drop;
+    no-frame: true;
+    background: transparent;
+    default-font-family: Theme.font;
+    default-font-size: Theme.font-size;
+
+    // Captures shortcut chords while recording on the Common settings page.
+    shortcut-scope := FocusScope {
+        width: 0;
+        height: 0;
+        key-pressed(event) => {
+            if !SetupState.shortcut-recording {
+                return reject;
+            }
+            if event.text == Key.Escape && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift && !event.modifiers.meta {
+                SetupState.shortcut-recording = false;
+                SetupState.shortcut-record(false);
+                return accept;
+            }
+            SetupState.shortcut-pressed(
+                event.text,
+                event.modifiers.control,
+                event.modifiers.alt,
+                event.modifiers.shift,
+                event.modifiers.meta,
+            );
+            return accept;
+        }
+    }
+
+    property <bool> recording: SetupState.shortcut-recording;
+    changed recording => {
+        if self.recording {
+            shortcut-scope.focus();
+        }
+    }
+
+    body := WindowBody {
+        width: 100%;
+        height: 100%;
+
+        bar := SetupTitleBar { }
+    }
+
+    VerticalLayout {
+        x: body.inner-x;
+        y: body.inner-y + bar.height;
+        width: body.inner-width;
+        height: body.inner-height - bar.height;
+        padding: 18px;
+        spacing: 14px;
+
+            // Step 0: Welcome (Linux .sh installer).
+            if SetupState.step == 0: VerticalLayout {
+                spacing: 14px;
+                vertical-stretch: 1;
+                Card {
+                    vertical-stretch: 1;
+                    inset: 22px;
+                    gap: 12px;
+                    VerticalLayout {
+                        vertical-stretch: 1;
+                        alignment: center;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 84px;
+                                height: 84px;
+                                border-radius: Theme.picnic ? 0 : 16px;
+                                background: Theme.picnic ? #FDE0E6 : Theme.selection;
+                                border-width: Theme.picnic ? 3px : 1px;
+                                border-color: Theme.picnic ? Theme.outline : Theme.line;
+                                Image {
+                                    source: @image-url("../../../art/icons/hicolor/128x128/apps/sebwatch.png");
+                                    width: 64px;
+                                    height: 64px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+                        }
+                        Text {
+                            text: L10n.setup-welcome-title;
+                            color: Theme.accent;
+                            font-family: Theme.title-font;
+                            font-size: Theme.picnic && !L10n.cjk ? 28px : 20px;
+                            font-weight: Theme.title-weight;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: L10n.setup-welcome-intro;
+                            color: Theme.fg;
+                            font-family: Theme.font;
+                            font-size: Theme.font-size;
+                            font-weight: Theme.weight;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        SetupDivider { }
+                        Text {
+                            text: L10n.setup-welcome-details;
+                            color: Theme.fg;
+                            font-family: Theme.font;
+                            font-size: Theme.font-size;
+                            font-weight: Theme.weight;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: L10n.setup-welcome-upgrade;
+                            color: Theme.muted;
+                            font-family: Theme.font;
+                            font-size: Theme.small;
+                            font-weight: Theme.weight;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    SetupButton {
+                        text: L10n.setup-install-btn;
+                        primary: true;
+                        min-width: 120px;
+                        clicked => { SetupState.start-install(); }
+                    }
+                }
+            }
+
+            // Step 1: Installing (Linux .sh installer via pkexec).
+            if SetupState.step == 1: VerticalLayout {
+                spacing: 14px;
+                vertical-stretch: 1;
+                Card {
+                    vertical-stretch: 1;
+                    inset: 24px;
+                    gap: 14px;
+                    VerticalLayout {
+                        vertical-stretch: 1;
+                        alignment: center;
+                        spacing: 14px;
+                        Text {
+                            text: L10n.setup-installing-title;
+                            color: Theme.accent;
+                            font-family: Theme.title-font;
+                            font-size: Theme.picnic && !L10n.cjk ? 26px : 19px;
+                            font-weight: Theme.title-weight;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: SetupState.install-phase == 0 ? L10n.setup-phase-packages
+                                : SetupState.install-phase == 1 ? L10n.setup-phase-finishing
+                                : L10n.setup-phase-failed;
+                            color: SetupState.install-phase == 2 ? Theme.negative : Theme.fg;
+                            font-family: Theme.font;
+                            font-size: 15px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        if SetupState.install-phase != 2: Text {
+                            text: SetupState.install-phase == 0
+                                ? L10n.setup-phase-packages-hint
+                                : L10n.setup-phase-finishing-hint;
+                            color: Theme.muted;
+                            font-family: Theme.font;
+                            font-size: Theme.small;
+                            font-weight: Theme.weight;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        if SetupState.install-phase != 2: Rectangle {
+                            height: 16px;
+                            border-radius: Theme.picnic ? 0 : 8px;
+                            background: Theme.track;
+                            border-width: Theme.picnic ? 2px : 1px;
+                            border-color: Theme.picnic ? Theme.outline : Theme.line;
+                            clip: true;
+                            Rectangle {
+                                x: 0;
+                                y: 0;
+                                width: SetupState.install-phase == 0 ? parent.width * 0.45 : parent.width * 0.85;
+                                height: parent.height;
+                                background: Theme.accent;
+                                animate width { duration: 250ms; }
+                            }
+                        }
+                        if SetupState.install-phase == 2 && SetupState.install-error != "": Rectangle {
+                            border-radius: Theme.picnic ? 0 : 4px;
+                            background: Theme.negative-bg;
+                            border-width: Theme.picnic ? 2px : 1px;
+                            border-color: Theme.negative;
+                            HorizontalLayout {
+                                padding: 12px;
+                                Text {
+                                    text: SetupState.install-error;
+                                    color: Theme.negative;
+                                    font-family: Theme.font;
+                                    font-size: Theme.small;
+                                    font-weight: Theme.weight;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    if SetupState.install-phase == 2: SetupButton {
+                        text: L10n.setup-retry-btn;
+                        primary: true;
+                        min-width: 110px;
+                        clicked => { SetupState.start-install(); }
+                    }
+                }
+            }
+
+            // Step 2: Common settings (shared on Linux & Windows).
+            if SetupState.step == 2: VerticalLayout {
+                spacing: 14px;
+                vertical-stretch: 1;
+                Card {
+                    vertical-stretch: 1;
+                    inset: 0;
+                    gap: 0;
+                    VerticalLayout {
+                        padding-top: 14px;
+                        padding-bottom: 6px;
+                        VerticalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-bottom: 8px;
+                            spacing: 3px;
+                            Text {
+                                text: L10n.setup-common-title;
+                                color: Theme.accent;
+                                font-family: Theme.title-font;
+                                font-size: Theme.picnic && !L10n.cjk ? 24px : 18px;
+                                font-weight: Theme.title-weight;
+                            }
+                            Text {
+                                text: L10n.setup-common-subtitle;
+                                color: Theme.muted;
+                                font-family: Theme.font;
+                                font-size: Theme.small;
+                                font-weight: Theme.weight;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        SetupDivider { }
+
+                        SetupRow {
+                            title: L10n.theme-heading;
+                            VerticalLayout {
+                                alignment: center;
+                                SetupSegmented {
+                                    options: [
+                                        L10n.theme-system,
+                                        L10n.theme-light,
+                                        L10n.theme-dark,
+                                        L10n.theme-sebchat,
+                                    ];
+                                    current: SetupState.theme-choice == ThemeChoice.system ? 0
+                                        : SetupState.theme-choice == ThemeChoice.light ? 1
+                                        : SetupState.theme-choice == ThemeChoice.dark ? 2
+                                        : 3;
+                                    enabled: !SetupState.common-busy;
+                                    selected(i) => {
+                                        SetupState.theme-choice = i == 0 ? ThemeChoice.system
+                                            : i == 1 ? ThemeChoice.light
+                                            : i == 2 ? ThemeChoice.dark
+                                            : ThemeChoice.sebchat;
+                                        SetupState.theme-changed(SetupState.theme-choice);
+                                    }
+                                }
+                            }
+                        }
+
+                        SetupDivider { }
+
+                        SetupRow {
+                            title: L10n.language-heading;
+                            VerticalLayout {
+                                alignment: center;
+                                SetupSegmented {
+                                    options: [L10n.language-system, "English", "简体中文"];
+                                    current: SetupState.language-choice == LanguageChoice.system ? 0
+                                        : SetupState.language-choice == LanguageChoice.english ? 1
+                                        : 2;
+                                    enabled: !SetupState.common-busy;
+                                    selected(i) => {
+                                        SetupState.language-choice = i == 0 ? LanguageChoice.system
+                                            : i == 1 ? LanguageChoice.english
+                                            : LanguageChoice.zh-cn;
+                                        SetupState.language-changed(SetupState.language-choice);
+                                    }
+                                }
+                            }
+                        }
+
+                        SetupDivider { }
+
+                        VerticalLayout {
+                            SetupRow {
+                                title: L10n.setup-shortcut-title;
+                                if SetupState.shortcut-unavailable != "": VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: SetupState.shortcut-unavailable;
+                                        color: Theme.muted;
+                                        font-family: Theme.font;
+                                        font-size: Theme.small;
+                                        font-weight: Theme.weight;
+                                    }
+                                }
+                                if SetupState.shortcut-unavailable == "": HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: end;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        KbdBadge {
+                                            text: SetupState.shortcut-recording ? L10n.setup-shortcut-press : SetupState.shortcut-keys;
+                                            active: SetupState.shortcut-recording;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        SetupButton {
+                                            text: SetupState.shortcut-recording ? L10n.cancel : L10n.setup-shortcut-change;
+                                            enabled: !SetupState.common-busy && SetupState.shortcut-on;
+                                            min-height: 26px;
+                                            clicked => {
+                                                SetupState.shortcut-recording = !SetupState.shortcut-recording;
+                                                SetupState.shortcut-record(SetupState.shortcut-recording);
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        SetupSwitch {
+                                            checked <=> SetupState.shortcut-on;
+                                            enabled: !SetupState.common-busy;
+                                            label: L10n.setup-shortcut-title;
+                                            toggled(on) => {
+                                                if !on && SetupState.shortcut-recording {
+                                                    SetupState.shortcut-recording = false;
+                                                    SetupState.shortcut-record(false);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if SetupState.shortcut-error != "": HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-bottom: 6px;
+                                Text {
+                                    text: SetupState.shortcut-error;
+                                    color: Theme.negative;
+                                    font-family: Theme.font;
+                                    font-size: Theme.small;
+                                    font-weight: Theme.weight;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        SetupDivider { }
+
+                        SetupRow {
+                            title: Theme.windows ? L10n.setup-helper-title-windows : L10n.setup-helper-title-linux;
+                            subtitle: Theme.windows ? L10n.setup-helper-desc-windows : L10n.setup-helper-desc-linux;
+                            VerticalLayout {
+                                alignment: center;
+                                SetupSwitch {
+                                    checked <=> SetupState.helper-on;
+                                    enabled: !SetupState.common-busy;
+                                    label: Theme.windows ? L10n.setup-helper-title-windows : L10n.setup-helper-title-linux;
+                                }
+                            }
+                        }
+
+                        SetupDivider { }
+
+                        SetupRow {
+                            title: L10n.version-auto-check;
+                            subtitle: L10n.version-auto-check-desc;
+                            VerticalLayout {
+                                alignment: center;
+                                SetupSwitch {
+                                    checked <=> SetupState.auto-update;
+                                    enabled: !SetupState.common-busy;
+                                    label: L10n.version-auto-check;
+                                }
+                            }
+                        }
+
+                        if SetupState.common-error != "": HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            Text {
+                                text: SetupState.common-error;
+                                color: Theme.negative;
+                                font-family: Theme.font;
+                                font-size: Theme.small;
+                                font-weight: Theme.weight;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    SetupButton {
+                        text: SetupState.common-busy ? L10n.setup-saving-btn : L10n.setup-next-btn;
+                        primary: true;
+                        enabled: !SetupState.common-busy;
+                        min-width: 110px;
+                        clicked => {
+                            if SetupState.shortcut-recording {
+                                SetupState.shortcut-recording = false;
+                                SetupState.shortcut-record(false);
+                            }
+                            SetupState.save-common();
+                        }
+                    }
+                }
+            }
+
+            // Step 3: Ready (live checks, tips, and launch toggle).
+            if SetupState.step == 3: VerticalLayout {
+                spacing: 12px;
+                vertical-stretch: 1;
+
+                Card {
+                    vertical-stretch: 0;
+                    inset: 18px;
+                    gap: 8px;
+                    Text {
+                        text: SetupState.ready ? L10n.setup-ready-title
+                            : SetupState.ready-checks.length == 0 ? L10n.setup-checking-title
+                            : L10n.setup-almost-ready-title;
+                        color: Theme.accent;
+                        font-family: Theme.title-font;
+                        font-size: Theme.picnic && !L10n.cjk ? 24px : 18px;
+                        font-weight: Theme.title-weight;
+                    }
+                    if !SetupState.ready && SetupState.ready-checks.length > 0: Text {
+                        text: L10n.setup-still-to-do;
+                        color: Theme.muted;
+                        font-family: Theme.font;
+                        font-size: Theme.small;
+                        font-weight: Theme.weight;
+                        wrap: word-wrap;
+                    }
+                    for check[i] in SetupState.ready-checks: HorizontalLayout {
+                        spacing: 10px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        VerticalLayout {
+                            alignment: center;
+                            StatusMark { ok: check.ok; }
+                        }
+                        Text {
+                            text: check.text;
+                            color: Theme.fg;
+                            font-family: Theme.font;
+                            font-size: Theme.font-size;
+                            font-weight: Theme.weight;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                        if !check.ok && check.action != "": VerticalLayout {
+                            alignment: center;
+                            SetupButton {
+                                text: SetupState.fixing == i ? "…" : check.action;
+                                primary: true;
+                                enabled: SetupState.fixing < 0;
+                                min-width: 84px;
+                                min-height: 28px;
+                                clicked => { SetupState.fix(i); }
+                            }
+                        }
+                    }
+                    if SetupState.ready-error != "": Text {
+                        text: SetupState.ready-error;
+                        color: Theme.negative;
+                        font-family: Theme.font;
+                        font-size: Theme.small;
+                        font-weight: Theme.weight;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if SetupState.ready: Card {
+                    vertical-stretch: 0;
+                    inset: 16px;
+                    gap: 8px;
+                    if SetupState.shortcut-on && SetupState.shortcut-unavailable == "": HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+                        KbdBadge { text: SetupState.shortcut-keys; min-width: 92px; }
+                        Text {
+                            text: L10n.setup-tip-shortcut;
+                            color: Theme.fg;
+                            font-family: Theme.font;
+                            font-size: Theme.font-size;
+                            font-weight: Theme.weight;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+                        KbdBadge { text: "☰"; min-width: 92px; }
+                        Text {
+                            text: L10n.setup-tip-menu;
+                            color: Theme.fg;
+                            font-family: Theme.font;
+                            font-size: Theme.font-size;
+                            font-weight: Theme.weight;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    padding-top: 4px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            SetupSwitch {
+                                checked <=> SetupState.open-app;
+                                label: L10n.setup-open-app;
+                            }
+                        }
+                        Text {
+                            text: L10n.setup-open-app;
+                            color: Theme.fg;
+                            font-family: Theme.font;
+                            font-size: Theme.font-size;
+                            font-weight: Theme.weight;
+                            vertical-alignment: center;
+                        }
+                    }
+                    SetupButton {
+                        text: L10n.setup-finish-btn;
+                        primary: true;
+                        min-width: 110px;
+                        clicked => { SetupState.finish(); }
+                    }
+                }
+            }
+        }
+
+    WindowEdges {
+        width: 100%;
+        height: 100%;
+    }
+
+    property <int> current-step: SetupState.step;
+    changed current-step => {
+        if self.current-step == 3 {
+            SetupState.recheck();
+        }
+    }
+    Timer {
+        interval: 2s;
+        running: SetupState.step == 3 && SetupState.fixing < 0;
+        triggered => { SetupState.recheck(); }
+    }
+}

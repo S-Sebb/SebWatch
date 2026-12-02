@@ -349,8 +349,8 @@ fn start_update(weak: Weak<MainWindow>) {
                 s.work.closing
             });
             match done {
-                // Closed meanwhile: discard any unlaunched MSI staging; an already-replaced binary
-                // runs on the next start.
+                // Closed meanwhile: discard any unlaunched Windows Setup staging; an already-
+                // replaced Linux package runs on the next start.
                 Ok(after) if closing => {
                     after.discard();
                     let _ = slint::quit_event_loop();

@@ -20,6 +20,7 @@ mod sample;
 #[cfg(all(test, target_os = "linux"))]
 mod screenshots;
 mod settings;
+mod setup;
 mod update;
 mod version;
 
@@ -786,6 +787,10 @@ fn run() -> Result<(), slint::PlatformError> {
         }
         return Ok(());
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some((start, cli_lang)) = setup::parse_args(&args) {
+        return setup::run(start, cli_lang);
+    }
     if !platform::shell::first_instance() {
         return Ok(());
     }
@@ -940,7 +945,7 @@ fn run() -> Result<(), slint::PlatformError> {
     window.show()?;
     slint::run_event_loop_until_quit()?;
     // Closed for an update: release the single-instance lock, then start the new version or hand
-    // off to the staged Windows MSI installer.
+    // off to the staged Windows installer.
     if let Some(after) = version::after() {
         platform::shell::release();
         update::finish(after);

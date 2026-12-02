@@ -494,6 +494,30 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// Probes whether `keys` can currently be registered as a Win32 global hotkey without keeping it.
+pub fn setup_probe_shortcut(keys: Keys) -> Result<(), String> {
+    let (mods, vk) = keys
+        .to_win32()
+        .ok_or_else(|| i18n::shortcut_unavailable_layout(&keys.name()))?;
+    const PROBE_ID: i32 = 0x5EB1;
+    // SAFETY: NULL hWnd registers a thread-local hotkey that we immediately unregister on success.
+    let ok = unsafe {
+        RegisterHotKey(
+            std::ptr::null_mut(),
+            PROBE_ID,
+            mods | MOD_NOREPEAT,
+            u32::from(vk),
+        )
+    };
+    if ok != 0 {
+        // SAFETY: unregistering the hotkey just registered with the same NULL hWnd and ID.
+        unsafe { UnregisterHotKey(std::ptr::null_mut(), PROBE_ID) };
+        Ok(())
+    } else {
+        Err(taken(keys))
+    }
+}
+
 /// A start that failed: started from Explorer, there is no stderr to read it on.
 pub fn fatal(error: &str) {
     // SAFETY: both strings are NUL-terminated and outlive the call.
