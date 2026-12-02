@@ -94,9 +94,15 @@ fn read_system_net(
 ) -> Option<BTreeMap<String, (u64, u64)>> {
     let text = fs::read_to_string(proc_net_dev).ok()?;
     let ifaces = parse_proc_net_dev(&text);
-    Some(select_interfaces(&ifaces, |iface| {
-        sys_class_net.join(iface).join("device").exists()
-    }))
+    Some(select_interfaces(
+        &ifaces,
+        |iface| sys_class_net.join(iface).join("device").exists(),
+        |iface| {
+            fs::read_to_string(sys_class_net.join(iface).join("ifindex"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+        },
+    ))
 }
 
 /// Parses `/proc/net/dev` into `(interface_name, rx_bytes, tx_bytes)`.
@@ -118,10 +124,13 @@ pub(crate) fn parse_proc_net_dev(text: &str) -> Vec<(String, u64, u64)> {
 }
 
 /// Selects non-`lo` interfaces that satisfy `has_device` (physical NICs), falling back to all
-/// non-`lo` interfaces if none satisfy `has_device`.
+/// non-`lo` interfaces if none satisfy `has_device`. Keys each interface with its `ifindex`
+/// (`"{name}#{ifindex}"`) when readable so an interface name reused between polls starts a fresh
+/// baseline rather than diffing against the old interface's counters.
 fn select_interfaces(
     ifaces: &[(String, u64, u64)],
     has_device: impl Fn(&str) -> bool,
+    ifindex: impl Fn(&str) -> Option<u32>,
 ) -> BTreeMap<String, (u64, u64)> {
     let non_lo: Vec<&(String, u64, u64)> =
         ifaces.iter().filter(|(name, _, _)| name != "lo").collect();
@@ -133,7 +142,13 @@ fn select_interfaces(
     let chosen = if hw.is_empty() { non_lo } else { hw };
     chosen
         .into_iter()
-        .map(|(name, rx, tx)| (name.clone(), (*rx, *tx)))
+        .map(|(name, rx, tx)| {
+            let key = match ifindex(name) {
+                Some(idx) => format!("{name}#{idx}"),
+                None => name.clone(),
+            };
+            (key, (*rx, *tx))
+        })
         .collect()
 }
 
@@ -165,23 +180,38 @@ tailscale0: 12345     20    0    0    0     0          0         0    54321     
     }
 
     #[test]
-    fn prefers_hardware_interfaces_and_falls_back_to_non_loopback() {
+    fn prefers_hardware_interfaces_and_keys_by_ifindex() {
         let ifaces = parse_proc_net_dev(SAMPLE_NET_DEV);
-        // Hardware NICs present: excludes lo, docker0, tailscale0.
-        let selected = select_interfaces(&ifaces, |name| {
-            matches!(name, "ens6f0np0" | "ens6f1np1" | "wlp2s0")
-        });
+        // Hardware NICs present: excludes lo, docker0, tailscale0; keys include ifindex when known.
+        let selected = select_interfaces(
+            &ifaces,
+            |name| matches!(name, "ens6f0np0" | "ens6f1np1" | "wlp2s0"),
+            |name| match name {
+                "ens6f0np0" => Some(2),
+                "ens6f1np1" => Some(3),
+                // Missing ifindex falls back to plain interface name.
+                _ => None,
+            },
+        );
         assert_eq!(
             selected,
             BTreeMap::from([
-                ("ens6f0np0".into(), (0, 0)),
-                ("ens6f1np1".into(), (12_049_392_552_022, 8_655_387_251_598)),
+                ("ens6f0np0#2".into(), (0, 0)),
+                (
+                    "ens6f1np1#3".into(),
+                    (12_049_392_552_022, 8_655_387_251_598)
+                ),
                 ("wlp2s0".into(), (500_000, 200_000)),
             ])
         );
 
+        // Reusing an interface name with a new ifindex produces a distinct key.
+        let recreated = select_interfaces(&ifaces, |name| name == "ens6f1np1", |_| Some(9));
+        assert!(recreated.contains_key("ens6f1np1#9"));
+        assert!(!recreated.contains_key("ens6f1np1#3"));
+
         // Container/VM with no `/sys/class/net/<iface>/device`: falls back to all non-lo.
-        let fallback = select_interfaces(&ifaces, |_| false);
+        let fallback = select_interfaces(&ifaces, |_| false, |_| None);
         assert_eq!(fallback.len(), 5);
         assert!(!fallback.contains_key("lo"));
         assert_eq!(fallback["docker0"], (99_999, 88_888));

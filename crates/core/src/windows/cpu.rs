@@ -89,10 +89,11 @@ pub fn processes(
     sample
 }
 
-/// One PDH reading of `\PhysicalDisk(*)`: the `_Total` sum and each physical disk apart.
+/// One PDH reading of `\PhysicalDisk(*)`: the `_Total` sum (only when both `_Total` channels were
+/// validly read) and each physical disk apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskSample {
-    pub total: (u64, u64),
+    pub total: Option<(u64, u64)>,
     pub disks: Vec<DiskCounter>,
 }
 
@@ -100,7 +101,7 @@ pub struct DiskSample {
 /// `_Total` and per-physical-disk counters, sorted with `C:` first then by disk number.
 ///
 /// Only instances whose read AND write channels were both validly read are kept, so a partial
-/// PDH collect never defaults one side to `0` and distorts the delta.
+/// PDH collect never defaults one side to `0` or substitutes a smaller partial sum for `_Total`.
 pub fn parse_pdh_disks(reads: &[(String, i64)], writes: &[(String, i64)]) -> Option<DiskSample> {
     let mut by_instance: BTreeMap<String, (Option<u64>, Option<u64>)> = BTreeMap::new();
     for (name, v) in reads {
@@ -109,7 +110,7 @@ pub fn parse_pdh_disks(reads: &[(String, i64)], writes: &[(String, i64)]) -> Opt
     for (name, v) in writes {
         by_instance.entry(name.clone()).or_default().1 = Some((*v).max(0) as u64);
     }
-    let total_entry = by_instance
+    let total = by_instance
         .remove("_Total")
         .and_then(|(r, w)| Some((r?, w?)));
     let mut disks: Vec<DiskCounter> = by_instance
@@ -125,7 +126,7 @@ pub fn parse_pdh_disks(reads: &[(String, i64)], writes: &[(String, i64)]) -> Opt
             })
         })
         .collect();
-    if total_entry.is_none() && disks.is_empty() {
+    if total.is_none() && disks.is_empty() {
         return None;
     }
     disks.sort_by_key(|d| {
@@ -136,14 +137,6 @@ pub fn parse_pdh_disks(reads: &[(String, i64)], writes: &[(String, i64)]) -> Opt
                 .and_then(|n| n.parse::<u32>().ok())
                 .unwrap_or(u32::MAX);
         (!is_c, idx, d.id.clone())
-    });
-    let total = total_entry.unwrap_or_else(|| {
-        disks.iter().fold((0u64, 0u64), |(r, w), d| {
-            (
-                r.saturating_add(d.read_bytes),
-                w.saturating_add(d.write_bytes),
-            )
-        })
     });
     Some(DiskSample { total, disks })
 }
@@ -363,7 +356,7 @@ mod tests {
             ("2".into(), 100),
         ];
         let sample = parse_pdh_disks(&reads, &writes).unwrap();
-        assert_eq!(sample.total, (900, 450));
+        assert_eq!(sample.total, Some((900, 450)));
         assert_eq!(
             sample.disks,
             [
@@ -387,24 +380,30 @@ mod tests {
                 },
             ]
         );
-        // C: sorts first even when it has a higher disk index.
+        // C: sorts first even when it has a higher disk index; absent `_Total` stays None rather
+        // than substituting a sum of individual disks.
         let reordered = parse_pdh_disks(
             &[("0 D:".into(), 10), ("1 C:".into(), 20)],
             &[("0 D:".into(), 1), ("1 C:".into(), 2)],
         )
         .unwrap();
-        assert_eq!(reordered.total, (30, 3));
+        assert_eq!(reordered.total, None);
         assert_eq!(reordered.disks[0].label, "C:");
         assert_eq!(reordered.disks[1].label, "D:");
 
-        // Partial instance missing either read or write channel is omitted so deltas aren't skewed.
+        // Partial instance or partial `_Total` missing either channel is omitted so baselines stay
+        // clean and un-skewed.
         let partial = parse_pdh_disks(
-            &[("0 C:".into(), 100), ("1 D:".into(), 50)],
+            &[
+                ("_Total".into(), 999),
+                ("0 C:".into(), 100),
+                ("1 D:".into(), 50),
+            ],
             &[("0 C:".into(), 200), ("2 E:".into(), 75)],
         )
         .unwrap();
         assert_eq!(partial.disks.len(), 1);
         assert_eq!(partial.disks[0].label, "C:");
-        assert_eq!(partial.total, (100, 200));
+        assert_eq!(partial.total, None);
     }
 }

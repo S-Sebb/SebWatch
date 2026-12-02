@@ -183,8 +183,12 @@ impl Windows {
         } else {
             match self.disk.get(cpu::disk_query).and_then(cpu::disk_sample) {
                 Ok(sample) => {
-                    self.disks_this_refresh = Some(Some(sample.disks));
-                    cpu::disk_or_last(Ok(sample.total), &mut self.disk_read)
+                    self.disks_this_refresh =
+                        Some((!sample.disks.is_empty()).then_some(sample.disks));
+                    let total = sample
+                        .total
+                        .ok_or_else(|| io::Error::other("PDH _Total disk counter incomplete"));
+                    cpu::disk_or_last(total, &mut self.disk_read)
                 }
                 Err(e) => {
                     self.disks_this_refresh = Some(None);
@@ -554,7 +558,7 @@ impl Host for Windows {
             .get(cpu::disk_query)
             .and_then(cpu::disk_sample)
             .ok()
-            .map(|s| s.disks)
+            .and_then(|s| (!s.disks.is_empty()).then_some(s.disks))
     }
 
     fn mounts() -> Vec<Mount> {

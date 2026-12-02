@@ -15,8 +15,23 @@ use sebwatch_core::net;
 use crate::model::{App, Closed, DiskRate, Exited, Igpu, Part, Snapshot, Unreadable};
 
 type AppDiskSnapshot = (Instant, BTreeMap<GroupKey, (u64, u64)>);
-type PhysicalDiskSnapshot = (Instant, Vec<DiskCounter>);
 type SysNetSnapshot = (Instant, BTreeMap<String, (u64, u64)>);
+
+struct DiskBaseline {
+    at: Instant,
+    read_bytes: u64,
+    write_bytes: u64,
+    missed: u8,
+}
+
+#[derive(Default)]
+struct DiskTracker {
+    /// Per-disk baseline timestamp and counters, updated individually so a single disk missing
+    /// one PDH channel keeps its previous baseline and timestamp across that tick.
+    baselines: BTreeMap<String, DiskBaseline>,
+    /// Last fresh display order `(id, label)` for emitting `0 B/s` on a failed collect (`None`).
+    order: Vec<(String, String)>,
+}
 
 pub struct Reader {
     host: Native,
@@ -26,8 +41,8 @@ pub struct Reader {
     /// tolerated transient helper outage (`Counters::cached`) doesn't advance the baseline
     /// timestamp and cause a rate spike on recovery.
     last_app_disk: Option<AppDiskSnapshot>,
-    /// The last fresh per-physical-disk counters and timestamp, for the multi-disk Disk tile.
-    last_disks: Option<PhysicalDiskSnapshot>,
+    /// Per-physical-disk baselines and timestamps, for the multi-disk Disk tile.
+    last_disks: DiskTracker,
     /// The last fresh per-interface network counters `(rx_bytes, tx_bytes)`, for the Network tile.
     last_sys_net: Option<SysNetSnapshot>,
     /// The last process sample of each expanded app, for its processes' CPU.
@@ -259,53 +274,73 @@ fn sys_net_step(
 }
 
 /// Computes per-physical-disk `(read + write)` bytes/s from cumulative disk counters. The first
-/// reading of a disk reports `0` bytes/s while preserving its label. On a transient read failure
-/// (`None`), keeps `last`'s baseline timestamp and counters untouched and emits `0` bytes/s for
-/// the previously known disks so recovery divides accumulated bytes by the full elapsed interval.
+/// reading of a disk reports `0` bytes/s while preserving its label. Each disk keeps its own
+/// baseline timestamp and counters so:
+/// - On a failed collect (`None`), all baselines stay untouched and the previously known disks
+///   report `0` bytes/s so recovery divides by the full elapsed interval.
+/// - When a single disk is transiently absent for one fresh read (e.g. missing one PDH channel),
+///   its baseline and timestamp stay intact for its next reading; disks absent for more than one
+///   consecutive fresh read are pruned.
 fn disk_rates_step(
-    last: &mut Option<PhysicalDiskSnapshot>,
+    tracker: &mut DiskTracker,
     sample: Option<Vec<DiskCounter>>,
     now: Instant,
 ) -> Vec<DiskRate> {
     let Some(counters) = sample else {
-        return last
-            .as_ref()
-            .map(|(_, prev)| {
-                prev.iter()
-                    .map(|c| DiskRate {
-                        id: c.id.clone(),
-                        label: c.label.clone(),
-                        bytes_per_s: 0,
-                    })
-                    .collect()
+        return tracker
+            .order
+            .iter()
+            .map(|(id, label)| DiskRate {
+                id: id.clone(),
+                label: label.clone(),
+                bytes_per_s: 0,
             })
-            .unwrap_or_default();
+            .collect();
     };
-    let prev = last.as_ref();
-    let rates = counters
-        .iter()
-        .map(|c| {
-            let bytes_per_s = prev
-                .and_then(|(then, prev_list)| {
-                    let secs = now.saturating_duration_since(*then).as_secs_f64();
-                    let p = prev_list.iter().find(|p| p.id == c.id)?;
-                    (secs > 0.0).then(|| {
-                        let delta = c
-                            .read_bytes
-                            .saturating_sub(p.read_bytes)
-                            .saturating_add(c.write_bytes.saturating_sub(p.write_bytes));
-                        (delta as f64 / secs) as u64
-                    })
+    let mut seen = HashSet::with_capacity(counters.len());
+    let mut rates = Vec::with_capacity(counters.len());
+    let mut order = Vec::with_capacity(counters.len());
+    for c in counters {
+        let bytes_per_s = tracker
+            .baselines
+            .get(&c.id)
+            .and_then(|prev| {
+                let secs = now.saturating_duration_since(prev.at).as_secs_f64();
+                (secs > 0.0).then(|| {
+                    let delta = c
+                        .read_bytes
+                        .saturating_sub(prev.read_bytes)
+                        .saturating_add(c.write_bytes.saturating_sub(prev.write_bytes));
+                    (delta as f64 / secs) as u64
                 })
-                .unwrap_or(0);
-            DiskRate {
-                id: c.id.clone(),
-                label: c.label.clone(),
-                bytes_per_s,
-            }
-        })
-        .collect();
-    *last = Some((now, counters));
+            })
+            .unwrap_or(0);
+        seen.insert(c.id.clone());
+        tracker.baselines.insert(
+            c.id.clone(),
+            DiskBaseline {
+                at: now,
+                read_bytes: c.read_bytes,
+                write_bytes: c.write_bytes,
+                missed: 0,
+            },
+        );
+        order.push((c.id.clone(), c.label.clone()));
+        rates.push(DiskRate {
+            id: c.id,
+            label: c.label,
+            bytes_per_s,
+        });
+    }
+    tracker.baselines.retain(|id, entry| {
+        if seen.contains(id) {
+            true
+        } else {
+            entry.missed = entry.missed.saturating_add(1);
+            entry.missed <= 1
+        }
+    });
+    tracker.order = order;
     rates
 }
 
@@ -315,7 +350,7 @@ impl Reader {
             host: Native::new(),
             last: None,
             last_app_disk: None,
-            last_disks: None,
+            last_disks: DiskTracker::default(),
             last_sys_net: None,
             drills: HashMap::new(),
             cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
@@ -832,8 +867,8 @@ mod tests {
     use sebwatch_core::net::Counters;
 
     use super::{
-        NetRates, apply_app_disk_rates, disk_rates_step, home_as_tilde, net_rates_step, nvml_due,
-        sum_known, sys_net_step,
+        DiskTracker, NetRates, apply_app_disk_rates, disk_rates_step, home_as_tilde,
+        net_rates_step, nvml_due, sum_known, sys_net_step,
     };
 
     #[test]
@@ -1084,7 +1119,12 @@ mod tests {
         let t1 = t0 + Duration::from_secs(2);
         let t2 = t0 + Duration::from_secs(4);
         let t3 = t0 + Duration::from_secs(6);
-        let mut last = None;
+        let t4 = t0 + Duration::from_secs(8);
+        let t5 = t0 + Duration::from_secs(10);
+        let t6 = t0 + Duration::from_secs(12);
+        let t7 = t0 + Duration::from_secs(14);
+        let t8 = t0 + Duration::from_secs(16);
+        let mut tracker = DiskTracker::default();
         let d = |id: &str, label: &str, r, w| DiskCounter {
             id: id.into(),
             label: label.into(),
@@ -1092,10 +1132,10 @@ mod tests {
             write_bytes: w,
         };
         // Transient None before any baseline exists -> empty.
-        assert!(disk_rates_step(&mut last, None, t0).is_empty());
+        assert!(disk_rates_step(&mut tracker, None, t0).is_empty());
 
         let first = disk_rates_step(
-            &mut last,
+            &mut tracker,
             Some(vec![
                 d("nvme0n1", "/", 1000, 500),
                 d("nvme1n1", "Storage", 0, 0),
@@ -1110,7 +1150,7 @@ mod tests {
         );
 
         let second = disk_rates_step(
-            &mut last,
+            &mut tracker,
             Some(vec![
                 d("nvme0n1", "/", 5000, 2500),
                 d("nvme1n1", "Storage", 2000, 0),
@@ -1122,7 +1162,7 @@ mod tests {
 
         // Failed PDH collect at t2 emits 0 B/s for the previously known disks while keeping t1's
         // baseline intact; recovery at t3 (4 s after t1) divides the full 4 s delta by 4 s.
-        let missed = disk_rates_step(&mut last, None, t2);
+        let missed = disk_rates_step(&mut tracker, None, t2);
         assert_eq!(
             missed
                 .iter()
@@ -1131,7 +1171,7 @@ mod tests {
             [("/", 0), ("Storage", 0)]
         );
         let recovered = disk_rates_step(
-            &mut last,
+            &mut tracker,
             Some(vec![
                 d("nvme0n1", "/", 13_000, 6_500),
                 d("nvme1n1", "Storage", 6_000, 0),
@@ -1142,6 +1182,52 @@ mod tests {
         assert_eq!(recovered[0].bytes_per_s, 3000);
         // nvme1n1: 4000 read / 4 s = 1000 B/s (not 2000 B/s).
         assert_eq!(recovered[1].bytes_per_s, 1000);
+
+        // Single disk transiently missing for one fresh read (e.g. partial PDH channel at t4):
+        // nvme0n1 advances normally over 2 s, while nvme1n1 keeps its t3 baseline and divides
+        // over 4 s when it returns at t5.
+        let partial = disk_rates_step(
+            &mut tracker,
+            Some(vec![d("nvme0n1", "/", 17_000, 8_500)]),
+            t4,
+        );
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].bytes_per_s, 3000);
+
+        let single_recovered = disk_rates_step(
+            &mut tracker,
+            Some(vec![
+                d("nvme0n1", "/", 21_000, 10_500),
+                d("nvme1n1", "Storage", 14_000, 0),
+            ]),
+            t5,
+        );
+        // nvme0n1: 6000 / 2 s = 3000 B/s; nvme1n1: 8000 / 4 s = 2000 B/s (not 4000 B/s).
+        assert_eq!(single_recovered[0].bytes_per_s, 3000);
+        assert_eq!(single_recovered[1].bytes_per_s, 2000);
+
+        // A disk absent for >1 consecutive fresh read (t6 and t7) is pruned so re-appearing at t8
+        // establishes a clean 0 B/s baseline instead of diffing against stale counters.
+        let _ = disk_rates_step(
+            &mut tracker,
+            Some(vec![d("nvme0n1", "/", 25_000, 12_500)]),
+            t6,
+        );
+        let _ = disk_rates_step(
+            &mut tracker,
+            Some(vec![d("nvme0n1", "/", 29_000, 14_500)]),
+            t7,
+        );
+        let reattached = disk_rates_step(
+            &mut tracker,
+            Some(vec![
+                d("nvme0n1", "/", 33_000, 16_500),
+                d("nvme1n1", "Storage", 999_999, 0),
+            ]),
+            t8,
+        );
+        assert_eq!(reattached[0].bytes_per_s, 3000);
+        assert_eq!(reattached[1].bytes_per_s, 0);
     }
 
     #[test]
