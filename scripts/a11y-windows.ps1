@@ -582,14 +582,16 @@ try {
     $menuDescOk = $menuBtn -and ($menuBtn.Description -like '*Theme*') -and ($menuBtn.Description -like '*shortcut*') -and ($menuBtn.Description -like '*version*')
     Check 'menu button describes Theme, shortcut and version' ([bool]$menuDescOk) "description='$($menuBtn.Description)'"
 
-    # 2. Tiles (Totals list): CPU first, Disk last, with values in descriptions.
+    # 2. Tiles (Totals list): CPU first, Disk present, Network last, with values in descriptions.
     $tiles = Get-ListItems 'Totals'
     $tileNames = @($tiles | ForEach-Object { $_.Name })
-    $tilesOk = $tiles.Count -ge 2 -and $tileNames[0] -eq 'CPU' -and $tileNames[-1] -eq 'Disk' `
+    $diskTile = $tiles | Where-Object { $_.Name -eq 'Disk' } | Select-Object -First 1
+    $tilesOk = $tiles.Count -ge 3 -and $tileNames[0] -eq 'CPU' -and ($null -ne $diskTile) -and $tileNames[-1] -eq 'Network' `
         -and ($tiles[0].Description -match 'cores|unavailable') `
-        -and ($tiles[-1].Description -match 'MB/s read \+ write|unavailable')
+        -and ($diskTile.Description -match 'MB/s|KB/s|GB/s|B/s|unavailable') `
+        -and ($tiles[-1].Description -match 'Down|unavailable')
     $tileSummary = ($tiles | ForEach-Object { "$($_.Name)='$($_.Description)'" }) -join '; '
-    Check 'tiles have CPU, Disk and readable descriptions' $tilesOk $tileSummary
+    Check 'tiles have CPU, Disk, Network and readable descriptions' $tilesOk $tileSummary
 
     # 3. Column headers: Name first, RAM in use, CPU (cores); Windows-hidden columns absent.
     $headers = Get-ListItems 'Columns'

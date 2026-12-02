@@ -358,8 +358,31 @@ fn raw_pid_gen(raw: &Counters, pid: u32) -> u64 {
     raw.pid_gen.get(&pid).copied().unwrap_or(0)
 }
 
+/// Summary of one `MIB_IF_ROW2` entry for cross-platform filtering and unit tests.
+#[derive(Debug, Clone, Copy)]
+pub struct IfRowSummary {
+    pub hardware: bool,
+    pub oper_up: bool,
+    pub loopback: bool,
+    pub in_octets: u64,
+    pub out_octets: u64,
+}
+
+/// Sums `(in_octets, out_octets)` over active, non-loopback hardware interfaces, matching
+/// Windows Task Manager's Network totals.
+pub fn sum_hardware_interfaces(rows: &[IfRowSummary]) -> (u64, u64) {
+    rows.iter()
+        .filter(|r| r.hardware && r.oper_up && !r.loopback)
+        .fold((0u64, 0u64), |(rx, tx), r| {
+            (
+                rx.saturating_add(r.in_octets),
+                tx.saturating_add(r.out_octets),
+            )
+        })
+}
+
 #[cfg(windows)]
-pub use native::read;
+pub use native::{read, system_net};
 
 #[cfg(windows)]
 mod native {
@@ -372,6 +395,10 @@ mod native {
         ERROR_SUCCESS, GENERIC_READ, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
         WAIT_OBJECT_0,
     };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
     use windows_sys::Win32::Security::{
         CreateWellKnownSid, EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
@@ -385,7 +412,38 @@ mod native {
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
     use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
+    use super::{IfRowSummary, sum_hardware_interfaces};
     use crate::net::Counters;
+
+    /// System-wide cumulative `(rx_bytes, tx_bytes)` across active hardware interfaces via
+    /// `GetIfTable2`, without requiring the privileged helper.
+    pub fn system_net() -> Option<(u64, u64)> {
+        let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+        // SAFETY: `GetIfTable2` allocates `table` on success; freed with `FreeMibTable` below.
+        let status = unsafe { GetIfTable2(&mut table) };
+        if status != ERROR_SUCCESS || table.is_null() {
+            return None;
+        }
+        // SAFETY: `table` is non-null and holds `NumEntries` contiguous `MIB_IF_ROW2` entries.
+        let rows = unsafe {
+            let count = (*table).NumEntries as usize;
+            std::slice::from_raw_parts((*table).Table.as_ptr(), count)
+        };
+        let summaries: Vec<IfRowSummary> = rows
+            .iter()
+            .map(|r| IfRowSummary {
+                // Bit 0 of `InterfaceAndOperStatusFlags` is `HardwareInterface`.
+                hardware: r.InterfaceAndOperStatusFlags._bitfield & 0x01 != 0,
+                oper_up: r.OperStatus == IfOperStatusUp,
+                loopback: r.Type == IF_TYPE_SOFTWARE_LOOPBACK,
+                in_octets: r.InOctets,
+                out_octets: r.OutOctets,
+            })
+            .collect();
+        // SAFETY: `table` was allocated by `GetIfTable2`.
+        unsafe { FreeMibTable(table.cast()) };
+        Some(sum_hardware_interfaces(&summaries))
+    }
 
     /// Total time allowed to connect and read one snapshot from the helper.
     const TIMEOUT: Duration = Duration::from_secs(1);
@@ -1155,5 +1213,52 @@ mod tests {
             accounting::rates(&d2, &d3, Duration::from_secs(1))[&app_b].io,
             Some((3000.0, 1000.0))
         );
+    }
+
+    #[test]
+    fn sums_only_active_non_loopback_hardware_interfaces() {
+        let rows = [
+            // Active Wi-Fi hardware NIC -> counted.
+            IfRowSummary {
+                hardware: true,
+                oper_up: true,
+                loopback: false,
+                in_octets: 1_000,
+                out_octets: 400,
+            },
+            // Active Ethernet hardware NIC -> counted.
+            IfRowSummary {
+                hardware: true,
+                oper_up: true,
+                loopback: false,
+                in_octets: 2_500,
+                out_octets: 600,
+            },
+            // Disconnected hardware NIC -> skipped.
+            IfRowSummary {
+                hardware: true,
+                oper_up: false,
+                loopback: false,
+                in_octets: 9_999,
+                out_octets: 9_999,
+            },
+            // Virtual/VPN filter adapter (not hardware) -> skipped.
+            IfRowSummary {
+                hardware: false,
+                oper_up: true,
+                loopback: false,
+                in_octets: 5_000,
+                out_octets: 5_000,
+            },
+            // Loopback -> skipped.
+            IfRowSummary {
+                hardware: true,
+                oper_up: true,
+                loopback: true,
+                in_octets: 8_888,
+                out_octets: 8_888,
+            },
+        ];
+        assert_eq!(sum_hardware_interfaces(&rows), (3_500, 1_000));
     }
 }

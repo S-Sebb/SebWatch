@@ -7,8 +7,9 @@ use std::io;
 use windows_sys::Win32::System::Performance::{
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE,
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_RAW_COUNTER,
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhGetFormattedCounterValue, PdhGetRawCounterValue, PdhOpenQueryW,
+    PDH_RAW_COUNTER_ITEM_W, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+    PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhGetRawCounterArrayW,
+    PdhGetRawCounterValue, PdhOpenQueryW,
 };
 
 pub use windows_sys::Win32::System::Performance::{PDH_FMT_DOUBLE, PDH_FMT_LARGE};
@@ -157,6 +158,41 @@ impl Query {
                 // SAFETY: as above.
                 let name = unsafe { wide_str(item.szName) };
                 (name, item.FmtValue)
+            })
+            .collect())
+    }
+
+    /// Wildcard counter `i`'s raw instances at the last collect, by name; invalid items are
+    /// omitted. Used for `\PhysicalDisk(*)\Disk Read/Write Bytes/sec` running byte totals.
+    pub fn raw_values(&self, i: usize) -> io::Result<Vec<(String, i64)>> {
+        let counter = self.counters[i];
+        let (mut size, mut count) = (0u32, 0u32);
+        // SAFETY: asking for the buffer size, with no buffer.
+        let status =
+            unsafe { PdhGetRawCounterArrayW(counter, &mut size, &mut count, std::ptr::null_mut()) };
+        if status != PDH_MORE_DATA {
+            check(status, &self.paths[i])?;
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let items = buf.as_mut_ptr().cast::<PDH_RAW_COUNTER_ITEM_W>();
+        // SAFETY: `buf` holds `size` bytes, as requested.
+        let status = unsafe { PdhGetRawCounterArrayW(counter, &mut size, &mut count, items) };
+        check(status, &self.paths[i])?;
+        // SAFETY: PDH wrote `count` items to `buf`, their names NUL-ended within it.
+        let items = unsafe { std::slice::from_raw_parts(items, count as usize) };
+        Ok(items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.RawValue.CStatus,
+                    PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
+                )
+            })
+            .map(|item| {
+                // SAFETY: as above.
+                let name = unsafe { wide_str(item.szName) };
+                (name, item.RawValue.FirstValue)
             })
             .collect())
     }

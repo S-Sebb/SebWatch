@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 use crate::disk::{Folder, Mount, Progress, Space};
 use crate::host::Host;
 use crate::model::{
-    AppName, CLOSED_APPS, Capabilities, CpuIo, CpuIoSample, GroupKey, Igpu, IgpuAppUsage,
-    IgpuUsage, Labels, MemorySnapshot, Nvidia, NvidiaGpu, NvidiaUsage, ProcessRow, ProcessSample,
-    SERVICE_ICON, Totals, Zswap,
+    AppName, CLOSED_APPS, Capabilities, CpuIo, CpuIoSample, DiskCounter, GroupKey, Igpu,
+    IgpuAppUsage, IgpuUsage, Labels, MemorySnapshot, Nvidia, NvidiaGpu, NvidiaUsage, ProcessRow,
+    ProcessSample, SERVICE_ICON, Totals, Zswap,
 };
 use crate::net;
 
 use super::apps::{self, Extra, Service};
-use super::cpu::{self, Cpu};
+use super::cpu::{self, Cpu, DiskSample};
 use super::gpu::{self, Adapter, Card, GpuQuery};
 use super::memory::{self, Counters, Performance};
 use super::naming;
@@ -40,13 +40,15 @@ pub struct Windows {
     cpu: Cpu,
     /// The disks' byte counts: without them the Disk tile is unavailable.
     disk: Lazy<Query>,
-    /// The last disk counters read.
-    disk_read: Option<(u64, u64)>,
+    /// The last disk counters read (`_Total` and per physical disk).
+    disk_read: Option<DiskSample>,
     /// While true (initial startup reading only), skip slow PDH disk and DXGI/PDH GPU init.
     defer_slow_init: bool,
     /// Whole-system CPU (`GetSystemTimes`) and PDH disk captured alongside `refresh()` so a
     /// subsequent ETW named-pipe wait cannot skew their timestamp relative to `cpu_now`.
     whole_cpu_io: Option<CpuIo>,
+    /// Per-disk snapshot captured alongside `whole_cpu_io` in the same PDH collect.
+    disks_this_refresh: Option<Vec<DiskCounter>>,
     /// Per-app and per-process disk and network counters from the `SebWatchHelper` ETW service.
     etw: EtwTracker,
     /// Tracks whether `etw` was already read in this refresh by `cpu_io` or `net` so whichever
@@ -174,12 +176,14 @@ impl Windows {
     }
 
     fn sample_whole_cpu_io(&mut self) -> Option<CpuIo> {
-        let disk = if self.defer_slow_init {
+        let sample = if self.defer_slow_init {
             None
         } else {
-            let read = self.disk.get(cpu::disk_query).and_then(cpu::disk);
-            cpu::disk_or_last(read, &mut self.disk_read)
+            let read = self.disk.get(cpu::disk_query).and_then(cpu::disk_sample);
+            cpu::disk_sample_or_last(read, &mut self.disk_read)
         };
+        self.disks_this_refresh = sample.as_ref().map(|s| s.disks.clone());
+        let disk = sample.map(|s| s.total);
         cpu::busy().ok().map(|busy| cpu::cpu_io(busy, disk))
     }
 
@@ -333,6 +337,7 @@ impl Host for Windows {
             disk_read: None,
             defer_slow_init: false,
             whole_cpu_io: None,
+            disks_this_refresh: None,
             etw: EtwTracker::default(),
             etw_fresh: EtwFresh::Stale,
             perf: None,
@@ -465,6 +470,7 @@ impl Host for Windows {
             .into_iter()
             .find(|c| c.adapter.vendor == gpu::NVIDIA)?;
         Some(Nvidia::Awake(NvidiaGpu {
+            name: card.adapter.name,
             vram_used_bytes: card.dedicated_used,
             vram_total_bytes: card.adapter.dedicated,
             utilization_percent: Some(card.busy_percent.round() as u32),
@@ -491,8 +497,10 @@ impl Host for Windows {
             .filter(|c| c.adapter.other_vendor().is_some())
             .max_by_key(|c| c.adapter.dedicated)?;
         let size = card.adapter.dedicated;
+        let vendor = card.adapter.other_vendor()?;
         Some(Igpu {
-            vendor: card.adapter.other_vendor()?,
+            vendor,
+            name: card.adapter.name,
             usage: IgpuUsage {
                 busy_percent: card.busy_percent,
                 whole_device: true,
@@ -521,6 +529,21 @@ impl Host for Windows {
 
     fn net_id(&self, group: &GroupKey) -> Option<u64> {
         self.etw.net_id(group)
+    }
+
+    fn system_net(&mut self) -> Option<(u64, u64)> {
+        win_net::system_net()
+    }
+
+    fn disks(&mut self) -> Option<Vec<DiskCounter>> {
+        if let Some(disks) = self.disks_this_refresh.take() {
+            return Some(disks);
+        }
+        if self.defer_slow_init {
+            return None;
+        }
+        let read = self.disk.get(cpu::disk_query).and_then(cpu::disk_sample);
+        cpu::disk_sample_or_last(read, &mut self.disk_read).map(|s| s.disks)
     }
 
     fn mounts() -> Vec<Mount> {

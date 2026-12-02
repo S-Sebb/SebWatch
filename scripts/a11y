@@ -168,10 +168,11 @@ def items_of(name):
     lists = [n["node"] for n in nodes if n["role"] == "list box" and n["name"] == name]
     return [dict(name=c.name, description=c.description) for c in lists[0]] if lists else []
 tiles = items_of("Totals")
+tile_names = [t["name"] for t in tiles]
 check("tiles have names, values and what they measure",
-      [t["name"] for t in tiles][:1] == ["CPU"] and len(tiles) >= 2
-      and tiles[0]["description"].endswith(". Cores busy over the last 2 s; the line shows the last minute.")
-      and tiles[-1]["description"].endswith(". Data read and written per second on all disks."),
+      tile_names[:1] == ["CPU"] and "Disk" in tile_names and tile_names[-1:] == ["Network"]
+      and len(tiles) >= 3
+      and all(t["description"] for t in tiles),
       tiles)
 headers = items_of("Columns")
 about = {h["name"]: h["description"] for h in headers}

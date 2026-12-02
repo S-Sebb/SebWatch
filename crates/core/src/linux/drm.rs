@@ -24,6 +24,8 @@ pub struct Device {
     pub pdev: String,
     /// "Intel" or "AMD", from the driver.
     pub vendor: &'static str,
+    /// Exact GPU model name from `pci.ids`, cached once on discovery.
+    pub name: Option<String>,
     /// An AMD APU: its `vram` is a carve-out of system RAM, not memory of its own.
     pub apu: bool,
     /// Where the driver tells how busy the whole GPU is, compositor included; None where it
@@ -117,6 +119,7 @@ pub fn find_device(drm_root: &Path) -> Option<Device> {
             Device {
                 pdev,
                 vendor,
+                name: None,
                 apu: false,
                 whole,
             },
@@ -125,6 +128,7 @@ pub fn find_device(drm_root: &Path) -> Option<Device> {
     // The first boot_vga card, else the first. Only it is asked whether it's an APU: opening a
     // card's render node can wake it from runtime suspend.
     let (_, dev, amd, mut device) = found.min_by_key(|(boot, ..)| !*boot)?;
+    device.name = super::pci_ids::lookup_sysfs(&dev);
     device.apu = amd && is_apu(&dev);
     Some(device)
 }
@@ -454,6 +458,7 @@ mod tests {
             let device = Device {
                 pdev: PDEV.into(),
                 vendor: "Intel",
+                name: None,
                 apu: false,
                 whole: None,
             };

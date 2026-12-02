@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use crate::disk::{Folder, Mount, Progress, Space};
 use crate::model::{
-    AppName, Capabilities, CpuIoSample, GroupKey, Igpu, Labels, MemorySnapshot, Nvidia, ProcessRow,
-    ProcessSample, Totals, Zswap,
+    AppName, Capabilities, CpuIoSample, DiskCounter, GroupKey, Igpu, Labels, MemorySnapshot,
+    Nvidia, ProcessRow, ProcessSample, Totals, Zswap,
 };
 use crate::net;
 
@@ -80,6 +80,14 @@ pub trait Host {
 
     /// The id the network helper's counters know `group` by.
     fn net_id(&self, group: &GroupKey) -> Option<u64>;
+
+    /// System-wide cumulative `(rx_bytes, tx_bytes)` across active hardware network interfaces,
+    /// read without requiring the privileged helper. `None` when unreadable.
+    fn system_net(&mut self) -> Option<(u64, u64)>;
+
+    /// Per-physical-disk cumulative read/write byte counters in stable device order.
+    /// `None` when unavailable or deferred.
+    fn disks(&mut self) -> Option<Vec<DiskCounter>>;
 
     /// The disks worth showing on the Disk page.
     fn mounts() -> Vec<Mount>;

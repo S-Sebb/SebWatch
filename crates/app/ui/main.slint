@@ -144,11 +144,12 @@ export struct Tile {
     // Empty before two readings in a row.
     line: string,
     area: string,
-    // The GPU tile with an Intel or AMD GPU: the NVIDIA GPU's figure, unit and line beside the
-    // first; empty without one.
+    // Second series beside the first (dual GPUs, multi-disk Disk, Network Down/Up); empty for none.
     value2: string,
     unit2: string,
     line2: string,
+    // Smaller figure font for dual-series throughput rates ("12.4 MB/s") so both fit in 180 px.
+    compact: bool,
 }
 
 // A tooltip opened by the keyboard focus, drawn over the window: where, and what it says.
@@ -966,7 +967,7 @@ component BarView {
     vertical-stretch: 0;
     VerticalLayout {
         spacing: 5px;
-        HorizontalLayout {
+        if root.explained: HorizontalLayout {
             spacing: 8px;
             // The title and its ⓘ in Breeze's room, the ⓘ right after the drawn title.
             HorizontalLayout {
@@ -974,14 +975,29 @@ component BarView {
                 padding-right: title.slack;
                 title := SectionTitle {
                     text: root.bar.title;
-                    as-drawn: root.explained;
+                    as-drawn: true;
                 }
-                if root.explained: SwapExplain {
+                SwapExplain {
                     info: root.info;
                 }
             }
             Muted {
                 horizontal-stretch: 1;
+                text: root.bar.total;
+                horizontal-alignment: right;
+                vertical-alignment: bottom;
+            }
+        }
+        if !root.explained: HorizontalLayout {
+            spacing: 8px;
+            SectionTitle {
+                text: root.bar.title;
+                overflow: elide;
+                min-width: 0px;
+                horizontal-stretch: 1;
+            }
+            Muted {
+                horizontal-stretch: 0;
                 text: root.bar.total;
                 horizontal-alignment: right;
                 vertical-alignment: bottom;
@@ -1021,20 +1037,25 @@ component BarView {
 }
 
 // A tile's figure and the unit under it; a coloured dot before the unit keys it to its line in
-// the GPU tile's graph (transparent for none).
+// dual-series tiles (GPU, multi-disk Disk, Network; transparent for none).
 component TileFigure inherits VerticalLayout {
     in property <string> value;
     in property <string> unit;
     in property <color> dot;
+    in property <bool> compact;
     spacing: 2px;
     horizontal-stretch: 1;
+    min-width: 0px;
     // No value while the GPU sleeps (the unit says so), but the same room for it.
     Label {
         text: root.value;
         font-family: Theme.title-font;
-        font-size: Theme.picnic ? 28px : 22px;
+        font-size: root.compact ? (Theme.picnic ? 20px : 14.5px) : (Theme.picnic ? 28px : 22px);
         // Without the font's full leading, leaving the graph more room.
         height: 26px;
+        overflow: elide;
+        min-width: 0px;
+        horizontal-stretch: 1;
     }
     HorizontalLayout {
         spacing: 5px;
@@ -1051,6 +1072,9 @@ component TileFigure inherits VerticalLayout {
         Muted {
             text: root.unit;
             font-size: Theme.small;
+            overflow: elide;
+            min-width: 0px;
+            horizontal-stretch: 1;
         }
     }
 }
@@ -1092,16 +1116,19 @@ component TileView inherits Card {
                     font-weight: Theme.picnic ? 800 : 400;
                 }
                 HorizontalLayout {
+                    spacing: root.tile.unit2 == "" ? 0px : 4px;
                     TileFigure {
                         value: root.tile.value;
                         unit: root.tile.unit;
                         dot: root.tile.unit2 == "" ? transparent : Theme.accent;
+                        compact: root.tile.compact;
                     }
                     if root.tile.unit2 != "": TileFigure {
                         value: root.tile.value2;
                         unit: root.tile.unit2;
                         // None beside "NVIDIA asleep": it has no line.
                         dot: root.tile.value2 == "" ? transparent : root.second;
+                        compact: root.tile.compact;
                     }
                 }
             }
@@ -4868,7 +4895,7 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: start;
                                     PageTabs {
-                                        pages: ["RAM", "GPU", "Disk"];
+                                        pages: ["RAM", "VRAM", "Disk"];
                                         current <=> root.page;
                                         chosen(i) => {
                                             root.page-chosen(i);
@@ -4912,7 +4939,7 @@ export component MainWindow inherits Window {
                                     gpu-page := VerticalLayout {
                                         visible: root.page == 1;
                                         accessible-role: tab-panel;
-                                        accessible-label: "GPU";
+                                        accessible-label: "VRAM";
                                         if root.has-vram: BarView {
                                             bar: root.vram;
                                             bar-height: 34px - max(0, root.gpu-cut - root.gpu-gap) / root.gpu-bars;

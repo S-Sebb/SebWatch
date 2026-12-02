@@ -4,16 +4,64 @@
 //! loaded and initialised only when the GPU is already awake. NVML is shut down after every read,
 //! because an open NVML session keeps the GPU from suspending again.
 
-use std::collections::BTreeMap;
-use std::ffi::{CString, c_char, c_int, c_uint, c_ulonglong, c_void};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libloading::Library;
 
-use crate::model::{GroupKey, Nvidia, NvidiaGpu, NvidiaUsage};
+use crate::model::{GroupKey, Nvidia, NvidiaGpu, NvidiaUsage, clean_gpu_name};
+
+/// Cached GPU model name per PCI bus id: an NVML name takes precedence over `pci.ids` and stays
+/// cached even if the GPU later runtime-suspends.
+#[derive(Clone)]
+struct CachedName {
+    from_nvml: bool,
+    name: Option<String>,
+}
+
+fn name_cache() -> &'static Mutex<HashMap<String, CachedName>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedName>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_or_pci_name(pci_root: &Path, bus_id: &str) -> Option<String> {
+    let mut cache = name_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cache.get(bus_id) {
+        return entry.name.clone();
+    }
+    let name = super::pci_ids::lookup_sysfs(&pci_root.join(bus_id));
+    cache.insert(
+        bus_id.to_string(),
+        CachedName {
+            from_nvml: false,
+            name: name.clone(),
+        },
+    );
+    name
+}
+
+fn store_nvml_name(bus_id: &str, name: String) {
+    let mut cache = name_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(
+        bus_id.to_string(),
+        CachedName {
+            from_nvml: true,
+            name: Some(name),
+        },
+    );
+}
+
+fn cached_nvml_name(bus_id: &str) -> Option<String> {
+    let cache = name_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .get(bus_id)
+        .filter(|e| e.from_nvml)
+        .and_then(|e| e.name.clone())
+}
 
 /// What one process uses, as NVML reports it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -25,16 +73,22 @@ struct ProcUsage {
 /// The NVIDIA GPU's state, or None when there is no NVIDIA GPU or no NVIDIA driver.
 /// SM % is averaged over the last `window` (pass the refresh interval).
 pub fn read(window: Duration) -> Option<Nvidia> {
-    let (bus_id, asleep) = find_gpu(Path::new("/sys/bus/pci/devices"))?;
+    let pci_root = Path::new("/sys/bus/pci/devices");
+    let (bus_id, asleep) = find_gpu(pci_root)?;
     if asleep {
-        return Some(Nvidia::Asleep);
+        return Some(Nvidia::Asleep(cached_or_pci_name(pci_root, &bus_id)));
     }
     // The GPU can suspend between the status check and NVML init; then init wakes it once.
     // That window is a few milliseconds per refresh and can't be closed from user space.
     let lib = Nvml::library()?;
-    let Some((gpu, procs)) = Nvml::open(lib).and_then(|nvml| nvml.read(&bus_id, window)) else {
-        return Some(Nvidia::NotAnswering);
+    let Some((mut gpu, procs)) = Nvml::open(lib).and_then(|nvml| nvml.read(&bus_id, window)) else {
+        return Some(Nvidia::NotAnswering(cached_or_pci_name(pci_root, &bus_id)));
     };
+    if let Some(name) = gpu.name.clone() {
+        store_nvml_name(&bus_id, name);
+    } else {
+        gpu.name = cached_or_pci_name(pci_root, &bus_id);
+    }
     Some(Nvidia::Awake(NvidiaGpu {
         apps: per_app(Path::new(super::PROC_ROOT), &procs),
         ..gpu
@@ -148,11 +202,23 @@ impl Nvml {
         unsafe {
             let by_bus: unsafe extern "C" fn(*const c_char, *mut Device) -> Ret =
                 self.sym(b"nvmlDeviceGetHandleByPciBusId_v2\0")?;
-            let bus_id = CString::new(bus_id).ok()?;
+            let bus_id_c = CString::new(bus_id).ok()?;
             let mut dev: Device = std::ptr::null_mut();
-            if by_bus(bus_id.as_ptr(), &mut dev) != SUCCESS {
+            if by_bus(bus_id_c.as_ptr(), &mut dev) != SUCCESS {
                 return None;
             }
+
+            let name = cached_nvml_name(bus_id).or_else(|| {
+                let get_name: unsafe extern "C" fn(Device, *mut c_char, c_uint) -> Ret =
+                    self.sym(b"nvmlDeviceGetName\0")?;
+                let mut buf = [0 as c_char; 128];
+                if get_name(dev, buf.as_mut_ptr(), buf.len() as c_uint) != SUCCESS {
+                    return None;
+                }
+                buf[buf.len() - 1] = 0;
+                let raw = CStr::from_ptr(buf.as_ptr()).to_string_lossy();
+                clean_gpu_name(&raw)
+            });
 
             let memory_info: unsafe extern "C" fn(Device, *mut Memory) -> Ret =
                 self.sym(b"nvmlDeviceGetMemoryInfo\0")?;
@@ -205,6 +271,7 @@ impl Nvml {
             }
 
             let gpu = NvidiaGpu {
+                name,
                 vram_used_bytes: mem.used,
                 vram_total_bytes: mem.total,
                 utilization_percent,

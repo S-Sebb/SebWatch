@@ -189,7 +189,7 @@ fn ring_across(
 /// bottom, the first bar's from the page's top and the rest from its bottom, as the gap between
 /// gives way to a short SebChat window (#134). Panics should a legend run past the page.
 fn gpu_page(ui: &MainWindow) -> Vec<(String, f32)> {
-    let panel = ElementHandle::find_by_accessible_label(ui, "GPU")
+    let panel = ElementHandle::find_by_accessible_label(ui, "VRAM")
         .find(|e| e.accessible_role() == Some(AccessibleRole::TabPanel))
         .unwrap();
     let (top, height) = (panel.absolute_position().y, panel.size().height);
@@ -1572,7 +1572,7 @@ fn bars_stay_inside_their_cards() {
             let swap = format!("{},", crate::model::LABELS.swap);
             if !(label.starts_with("Memory,")
                 || label.starts_with(&swap)
-                || label.contains(" GPU,"))
+                || label.contains(" VRAM,"))
             {
                 continue;
             }
@@ -1722,7 +1722,7 @@ fn sebchat_lines_up_with_breeze() {
             short
                 .window
                 .set_size(PhysicalSize::new(short.width, short.height));
-            for (page, name) in ["RAM", "GPU", "Disk"].iter().enumerate() {
+            for (page, name) in ["RAM", "VRAM", "Disk"].iter().enumerate() {
                 ui.set_page(page as i32);
                 short.render();
                 // Not found when scrolled out of view: NaN, which no comparison passes.
@@ -1940,7 +1940,7 @@ fn sebchat_lines_up_with_breeze() {
         // The Disk page a second time zoomed into home, with the path beside the picker.
         for (page, name, zoomed) in [
             (0, "RAM", false),
-            (1, "GPU", false),
+            (1, "VRAM", false),
             (2, "Disk", false),
             (2, "Disk", true),
         ] {

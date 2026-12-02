@@ -74,3 +74,109 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 pub fn cgroup_id(dir: &Path) -> Option<u64> {
     fs::metadata(dir).ok().map(|m| m.ino())
 }
+
+/// System-wide cumulative `(rx_bytes, tx_bytes)` read from `/proc/net/dev` without requiring the
+/// privileged helper.
+///
+/// Sums non-loopback hardware NICs (those with `/sys/class/net/<iface>/device`) to avoid
+/// double-counting virtual overlays (bridges, docker, veth, virbr, tun, wireguard). Falls back
+/// to summing all non-`lo` interfaces when none have a `device` entry (e.g. inside a container or
+/// paravirtualized VM).
+pub fn system_net() -> Option<(u64, u64)> {
+    read_system_net(Path::new("/proc/net/dev"), Path::new("/sys/class/net"))
+}
+
+fn read_system_net(proc_net_dev: &Path, sys_class_net: &Path) -> Option<(u64, u64)> {
+    let text = fs::read_to_string(proc_net_dev).ok()?;
+    let ifaces = parse_proc_net_dev(&text);
+    Some(sum_interfaces(&ifaces, |iface| {
+        sys_class_net.join(iface).join("device").exists()
+    }))
+}
+
+/// Parses `/proc/net/dev` into `(interface_name, rx_bytes, tx_bytes)`.
+pub(crate) fn parse_proc_net_dev(text: &str) -> Vec<(String, u64, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let (name, rest) = line.split_once(':')?;
+            let iface = name.trim();
+            if iface.is_empty() {
+                return None;
+            }
+            let mut fields = rest.split_whitespace();
+            let rx: u64 = fields.next()?.parse().ok()?;
+            // Fields 1..=7: rx packets, errs, drop, fifo, frame, compressed, multicast.
+            let tx: u64 = fields.nth(7)?.parse().ok()?;
+            Some((iface.to_string(), rx, tx))
+        })
+        .collect()
+}
+
+/// Sums `(rx, tx)` over non-`lo` interfaces that satisfy `has_device` (physical NICs), falling
+/// back to all non-`lo` interfaces if none satisfy `has_device`.
+fn sum_interfaces(ifaces: &[(String, u64, u64)], has_device: impl Fn(&str) -> bool) -> (u64, u64) {
+    let non_lo: Vec<&(String, u64, u64)> =
+        ifaces.iter().filter(|(name, _, _)| name != "lo").collect();
+    let hw: Vec<&(String, u64, u64)> = non_lo
+        .iter()
+        .copied()
+        .filter(|(name, _, _)| has_device(name))
+        .collect();
+    let chosen = if hw.is_empty() { non_lo } else { hw };
+    chosen
+        .into_iter()
+        .fold((0u64, 0u64), |(rx, tx), (_, r, t)| {
+            (rx.saturating_add(*r), tx.saturating_add(*t))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_NET_DEV: &str = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 170221722451 64479135    0    0    0     0          0         0 170221722451 64479135    0    0    0     0       0          0
+ens6f0np0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+ens6f1np1:12049392552022 9247869218    0 3375    0     0          0    312974 8655387251598 7641631549    0    0    0     0       0          0
+wlp2s0:   500000    1000    0    0    0     0          0         0   200000     500    0    0    0     0       0          0
+docker0:   99999      10    0    0    0     0          0         0    88888      10    0    0    0     0       0          0
+tailscale0: 12345     20    0    0    0     0          0         0    54321      20    0    0    0     0       0          0
+";
+
+    #[test]
+    fn parses_proc_net_dev_including_tight_colon_numbers() {
+        let ifaces = parse_proc_net_dev(SAMPLE_NET_DEV);
+        assert_eq!(ifaces.len(), 6);
+        assert_eq!(ifaces[0], ("lo".into(), 170_221_722_451, 170_221_722_451));
+        assert_eq!(
+            ifaces[2],
+            ("ens6f1np1".into(), 12_049_392_552_022, 8_655_387_251_598)
+        );
+        assert_eq!(ifaces[3], ("wlp2s0".into(), 500_000, 200_000));
+    }
+
+    #[test]
+    fn prefers_hardware_interfaces_and_falls_back_to_non_loopback() {
+        let ifaces = parse_proc_net_dev(SAMPLE_NET_DEV);
+        // Hardware NICs present: excludes lo, docker0, tailscale0.
+        let sum = sum_interfaces(&ifaces, |name| {
+            matches!(name, "ens6f0np0" | "ens6f1np1" | "wlp2s0")
+        });
+        assert_eq!(
+            sum,
+            (12_049_392_552_022 + 500_000, 8_655_387_251_598 + 200_000)
+        );
+
+        // Container/VM with no `/sys/class/net/<iface>/device`: falls back to all non-lo.
+        let fallback = sum_interfaces(&ifaces, |_| false);
+        assert_eq!(
+            fallback,
+            (
+                12_049_392_552_022 + 500_000 + 99_999 + 12_345,
+                8_655_387_251_598 + 200_000 + 88_888 + 54_321
+            )
+        );
+    }
+}

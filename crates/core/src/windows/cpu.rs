@@ -4,12 +4,12 @@
 //! running total, which only grows while the group has processes. The whole system's CPU is
 //! `GetSystemTimes`' busy time and its disk use PDH's `PhysicalDisk(_Total)` byte counts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::time::Duration;
 
 use super::ntprocess::NtProcess;
-use crate::model::{CpuIo, CpuIoSample, GroupKey, Process, ProcessSample};
+use crate::model::{CpuIo, CpuIoSample, DiskCounter, GroupKey, Process, ProcessSample};
 
 /// The groups' running CPU totals.
 #[derive(Default)]
@@ -89,6 +89,86 @@ pub fn processes(
     sample
 }
 
+/// One PDH reading of `\PhysicalDisk(*)`: the `_Total` sum and each physical disk apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSample {
+    pub total: (u64, u64),
+    pub disks: Vec<DiskCounter>,
+}
+
+/// Turns raw `(instance, bytes)` arrays from `\PhysicalDisk(*)\Disk Read/Write Bytes/sec` into
+/// `_Total` and per-physical-disk counters, sorted with `C:` first then by disk number.
+pub fn parse_pdh_disks(reads: &[(String, i64)], writes: &[(String, i64)]) -> Option<DiskSample> {
+    let mut by_instance: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for (name, v) in reads {
+        by_instance.entry(name.clone()).or_default().0 = (*v).max(0) as u64;
+    }
+    for (name, v) in writes {
+        by_instance.entry(name.clone()).or_default().1 = (*v).max(0) as u64;
+    }
+    if by_instance.is_empty() {
+        return None;
+    }
+    let total_entry = by_instance.remove("_Total");
+    let mut disks: Vec<DiskCounter> = by_instance
+        .into_iter()
+        .map(|(id, (read_bytes, write_bytes))| {
+            let label = parse_pdh_disk_label(&id);
+            DiskCounter {
+                id,
+                label,
+                read_bytes,
+                write_bytes,
+            }
+        })
+        .collect();
+    disks.sort_by_key(|d| {
+        let is_c = d.label.eq_ignore_ascii_case("C:");
+        let idx =
+            d.id.split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+        (!is_c, idx, d.id.clone())
+    });
+    let total = total_entry.unwrap_or_else(|| {
+        disks.iter().fold((0u64, 0u64), |(r, w), d| {
+            (
+                r.saturating_add(d.read_bytes),
+                w.saturating_add(d.write_bytes),
+            )
+        })
+    });
+    Some(DiskSample { total, disks })
+}
+
+/// Extracts a clean short label from a PDH `PhysicalDisk` instance name:
+/// `"0 C:"` -> `"C:"`, `"1 D: E:"` -> `"D:"`, `"2"` -> `"Disk 2"`.
+pub fn parse_pdh_disk_label(instance: &str) -> String {
+    let mut parts = instance.split_whitespace();
+    let Some(first) = parts.next() else {
+        return "Disk".into();
+    };
+    let rest: Vec<&str> = parts.collect();
+    if let Some(&c) = rest.iter().find(|p| p.eq_ignore_ascii_case("C:")) {
+        return c.to_ascii_uppercase();
+    }
+    if let Some(&drive) = rest
+        .iter()
+        .find(|p| p.len() == 2 && p.ends_with(':') && p.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return drive.to_ascii_uppercase();
+    }
+    if let Some(&other) = rest.first() {
+        return other.to_string();
+    }
+    if first.bytes().all(|b| b.is_ascii_digit()) {
+        format!("Disk {first}")
+    } else {
+        first.to_string()
+    }
+}
+
 /// The disk counters to use this reading: `read` if it worked, else the last that did, so a
 /// failed reading shows no disk use for one refresh rather than the next one jumping by every
 /// byte since boot. None until one works.
@@ -100,6 +180,17 @@ pub fn disk_or_last(
         *last = Some(read);
     }
     *last
+}
+
+/// Same fallback semantics for per-disk PDH samples.
+pub fn disk_sample_or_last(
+    read: io::Result<DiskSample>,
+    last: &mut Option<DiskSample>,
+) -> Option<DiskSample> {
+    if let Ok(read) = read {
+        *last = Some(read);
+    }
+    last.clone()
 }
 
 /// Seconds since the Unix epoch of a FILETIME (100 ns since 1601).
@@ -137,15 +228,18 @@ mod native {
     /// count's raw value is its running total.
     pub fn disk_query() -> io::Result<Query> {
         Query::new(&[
-            r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
-            r"\PhysicalDisk(_Total)\Disk Write Bytes/sec",
+            r"\PhysicalDisk(*)\Disk Read Bytes/sec",
+            r"\PhysicalDisk(*)\Disk Write Bytes/sec",
         ])
     }
 
-    /// Bytes read and written, now.
-    pub fn disk(query: &mut Query) -> io::Result<(u64, u64)> {
+    /// Bytes read and written, `_Total` and per physical disk, now.
+    pub fn disk_sample(query: &mut Query) -> io::Result<super::DiskSample> {
         query.collect()?;
-        Ok((query.raw(0)?.max(0) as u64, query.raw(1)?.max(0) as u64))
+        let reads = query.raw_values(0)?;
+        let writes = query.raw_values(1)?;
+        super::parse_pdh_disks(&reads, &writes)
+            .ok_or_else(|| io::Error::other("PDH PhysicalDisk(*): no valid instances"))
     }
 }
 
@@ -257,5 +351,55 @@ mod tests {
     fn filetimes_become_unix_seconds() {
         // 2026-11-30 00:00:00 UTC.
         assert_eq!(unix_seconds(134_404_704_000_000_000), 1_795_996_800);
+    }
+
+    #[test]
+    fn parses_pdh_physical_disk_instances_and_labels() {
+        let reads = vec![
+            ("_Total".into(), 900),
+            ("1 D: E:".into(), 200),
+            ("0 C:".into(), 600),
+            ("2".into(), 100),
+        ];
+        let writes = vec![
+            ("_Total".into(), 450),
+            ("1 D: E:".into(), 50),
+            ("0 C:".into(), 300),
+            ("2".into(), 100),
+        ];
+        let sample = parse_pdh_disks(&reads, &writes).unwrap();
+        assert_eq!(sample.total, (900, 450));
+        assert_eq!(
+            sample.disks,
+            [
+                DiskCounter {
+                    id: "0 C:".into(),
+                    label: "C:".into(),
+                    read_bytes: 600,
+                    write_bytes: 300,
+                },
+                DiskCounter {
+                    id: "1 D: E:".into(),
+                    label: "D:".into(),
+                    read_bytes: 200,
+                    write_bytes: 50,
+                },
+                DiskCounter {
+                    id: "2".into(),
+                    label: "Disk 2".into(),
+                    read_bytes: 100,
+                    write_bytes: 100,
+                },
+            ]
+        );
+        // C: sorts first even when it has a higher disk index.
+        let reordered = parse_pdh_disks(
+            &[("0 D:".into(), 10), ("1 C:".into(), 20)],
+            &[("0 D:".into(), 1), ("1 C:".into(), 2)],
+        )
+        .unwrap();
+        assert_eq!(reordered.total, (30, 3));
+        assert_eq!(reordered.disks[0].label, "C:");
+        assert_eq!(reordered.disks[1].label, "D:");
     }
 }
