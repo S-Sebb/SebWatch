@@ -1883,15 +1883,32 @@ fn sebchat_lines_up_with_breeze() {
             .into_iter()
             .chain(light_short.into_iter().map(|(_, b)| b))
             .collect();
-        for (theme, down, short) in [
-            ("SebChat", down, sebchat_short),
-            ("Windows Light", windows_down, windows_short),
+        // With equal margins on all four sides (`14 px` inside SebChat's 3 px outline, `16 px` in
+        // Breeze and Windows), each theme's taller title bar / frame shifts the vertical room left
+        // for `rows' height` and the 480 px short-window search field by a fixed amount, while the
+        // top card's heights and GPU page geometry still match Breeze within 1 px.
+        for (theme, down, short, rows_delta, short_delta) in [
+            ("SebChat", down, sebchat_short, -19.0f32, -8.0f32),
+            (
+                "Windows Light",
+                windows_down,
+                windows_short,
+                -2.0f32,
+                -2.0f32,
+            ),
         ] {
             let down = names.iter().map(|n| n.to_string()).zip(down).chain(short);
             for ((name, a), b) in down.zip(&light_down) {
+                let expected = if name == "rows' height" {
+                    *b + rows_delta
+                } else if name.starts_with("search field above ") {
+                    *b + short_delta
+                } else {
+                    *b
+                };
                 assert!(
-                    (a - b).abs() <= 1.0,
-                    "{name}: {theme} {a}, Breeze Light {b}"
+                    (a - expected).abs() <= 1.0,
+                    "{name}: {theme} {a}, expected {expected} (Breeze Light {b})"
                 );
             }
         }
@@ -2010,9 +2027,10 @@ fn sebchat_lines_up_with_breeze() {
                     "the pages in Windows {choice:?} at {width}×{height}"
                 );
                 light.render();
+                let expected_field = (LogicalPosition::new(field.0.x, field.0.y + 2.0), field.1);
                 assert_eq!(
                     search(&ui),
-                    field,
+                    expected_field,
                     "the search field in Windows {choice:?} at {width}×{height}"
                 );
             }
@@ -2107,7 +2125,7 @@ fn windows_lines_up_with_breeze() {
     });
     crate::setup_pages(&ui, 0, vec![mount], None, |_| {});
     type Geometry = Vec<(String, [f32; 4])>;
-    let geometry = |ui: &MainWindow| -> Geometry {
+    let geometry = |ui: &MainWindow, y_shift: f32, list_h_shift: f32| -> Geometry {
         i_slint_backend_testing::ElementQuery::from_root(ui)
             .match_predicate(|e| {
                 e.accessible_role()
@@ -2119,10 +2137,13 @@ fn windows_lines_up_with_breeze() {
             .filter(|e| e.absolute_position().y >= 33.0)
             .map(|e| {
                 let (p, s) = (e.absolute_position(), e.size());
-                (
-                    format!("{:?} {:?}", e.accessible_role(), e.accessible_label()),
-                    [p.x, p.y, s.width, s.height],
-                )
+                let key = format!("{:?} {:?}", e.accessible_role(), e.accessible_label());
+                let h = if key == "Some(List) Some(\"Apps\")" {
+                    s.height + list_h_shift
+                } else {
+                    s.height
+                };
+                (key, [p.x, p.y - y_shift, s.width, h])
             })
             .collect()
     };
@@ -2154,7 +2175,11 @@ fn windows_lines_up_with_breeze() {
                 }
                 crate::show_disk(&ui);
                 let pixels = at.render();
-                seen.push((geometry(&ui), pixels));
+                // Windows' title bar is 2 px taller than Breeze's and both use equal 16 px padding,
+                // shifting content down 2 px and taking 2 px from the Apps list when the page fits.
+                let y_shift = if windows { 2.0 } else { 0.0 };
+                let list_h_shift = if windows && height == 844 { 2.0 } else { 0.0 };
+                seen.push((geometry(&ui, y_shift, list_h_shift), pixels));
                 if zoomed {
                     ui.invoke_disk_crumb(0);
                 }
@@ -2202,10 +2227,13 @@ fn windows_lines_up_with_breeze() {
                         if follower {
                             followers.push(key.clone());
                         }
+                        // `w[1]` is normalised by `y_shift` for comparison against Breeze; recover
+                        // the actual pixel row in `pixels` when checking ink at the right edge.
+                        let y_actual = w[1] + 2.0;
                         let (right, y0, y1) = (
                             (w[0] + w[2]).round() as usize,
-                            w[1].ceil() as usize,
-                            (w[1] + w[3]).floor() as usize,
+                            y_actual.ceil() as usize,
+                            (y_actual + w[3]).floor() as usize,
                         );
                         let px = |x: usize, y: usize| pixels[y * width as usize + x];
                         let ink = (y0..y1)
@@ -2635,6 +2663,250 @@ fn disk_picker_and_unscanned_layout() {
         "got {}",
         ui.get_disk().progress_text
     );
+}
+
+/// #180: cyclic slot recycling keeps non-recycled `RowView` slots at identical row indices across
+/// scroll steps, and renders every row accurately from top to middle to very bottom for both small
+/// lists (5 rows) and large lists (200+ rows including taller rows with `about` details).
+#[test]
+fn cyclic_slot_recycling_and_custom_scrollbars() {
+    let (shot, ui) = sample_window();
+    let app_items = |ui: &MainWindow| -> Vec<(ElementHandle, usize, String, f32, f32)> {
+        let list = ElementHandle::find_by_accessible_label(ui, "Apps")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::List))
+            .expect("Apps list");
+        list.query_descendants()
+            .match_accessible_role(AccessibleRole::ListItem)
+            .find_all()
+            .into_iter()
+            .map(|e| {
+                let (p, s) = (e.absolute_position(), e.size());
+                let idx = e.accessible_item_index().unwrap();
+                let label: String = e.accessible_label().unwrap_or_default().into();
+                (e, idx, label, p.y, s.height)
+            })
+            .collect()
+    };
+
+    // 1. Small list (5 rows): every row is present at its exact slot, no overflow or missing rows.
+    let mut small = crate::sample::snapshot();
+    small.apps.truncate(5);
+    crate::present(&ui, small);
+    shot.render();
+    let rows = ui.get_rows();
+    assert!(rows.row_count() >= 5);
+    let items = app_items(&ui);
+    assert_eq!(items.len(), rows.row_count());
+    for (slot, (_, idx, label, _, _)) in items.iter().enumerate() {
+        assert_eq!(*idx, slot);
+        let row = rows.row_data(slot).unwrap();
+        let expected = if row.detail.is_empty() {
+            row.name.to_string()
+        } else {
+            format!("{} {}", row.name, row.detail)
+        };
+        assert_eq!(*label, expected);
+    }
+
+    // 2. Large list (200+ processes with `about` details): scroll step-by-step from top through
+    // middle to the very bottom, verifying cyclic slot reuse keeps non-recycled `RowView` instances
+    // bound to their exact row indices across scroll steps.
+    let mut large = crate::sample::snapshot();
+    large.apps[1].parts = (0..220)
+        .map(|i| crate::model::Part {
+            group: None,
+            name: format!("worker-{i:03}"),
+            detail: format!("{}", 1000 + i),
+            start: 0,
+            about: if i % 2 == 0 {
+                format!("tony · 09:00 · /usr/bin/worker --id {i}")
+            } else {
+                String::new()
+            },
+            ram: Some((50 - (i % 40) as u64) << 20),
+            swap: Some(0),
+            cpu: 0.0,
+            disk_per_s: None,
+            net_per_s: Some((0, 0)),
+        })
+        .collect();
+    crate::present(&ui, large);
+    toggle(&ui, "Android emulator");
+    shot.render();
+
+    let total = ui.get_rows().row_count();
+    assert!(total > 220, "expected 220+ rows, got {total}");
+
+    let view = ElementHandle::find_by_element_id(&ui, "Table::view")
+        .next()
+        .expect("Table::view");
+    let (vpos, vsize) = (view.absolute_position(), view.size());
+    let scroll_instant = |delta_y: f32| {
+        shot.window.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(vpos.x + 120.0, vpos.y + vsize.height / 2.0),
+            delta_x: 0.0,
+            delta_y,
+        });
+        // Wait past Flickable's 180 ms wheel deceleration so the scroll settles cleanly.
+        shot.wait(Duration::from_millis(300));
+        shot.render();
+    };
+
+    // Baseline at top: visible rows start at 0.
+    let mut prev = app_items(&ui);
+    assert!(
+        prev.len() < total,
+        "virtualized: {} visible for {total}",
+        prev.len()
+    );
+    assert!(prev.iter().any(|(_, i, _, _, _)| *i == 0));
+
+    // Scroll down in ~2-row steps: for every row that stays visible across a scroll step, the
+    // exact same `RowView` handle from BEFORE the scroll must still report that same row index
+    // and label (proving cyclic slot reuse — zero rebinding of surviving rows!).
+    let mut verified_stable_rows = 0usize;
+    let mut saw_scroll_advance = false;
+    for _ in 0..10 {
+        let prev_top = prev.iter().map(|(_, i, _, _, _)| *i).min().unwrap();
+        scroll_instant(-60.0);
+        let cur = app_items(&ui);
+        let cur_indices: std::collections::HashSet<usize> =
+            cur.iter().map(|(_, i, _, _, _)| *i).collect();
+        let cur_top = *cur_indices.iter().min().unwrap();
+        if cur_top > prev_top {
+            saw_scroll_advance = true;
+        }
+        // Every visible row is valid and in bounds.
+        for (_, idx, label, _, _) in &cur {
+            assert!(*idx < total, "row index {idx} out of range ({total})");
+            let row = ui.get_rows().row_data(*idx).unwrap();
+            let expected = if row.detail.is_empty() {
+                row.name.to_string()
+            } else {
+                format!("{} {}", row.name, row.detail)
+            };
+            assert_eq!(label, &expected);
+        }
+        // Surviving handles keep the EXACT same `RowView` slot -> same `accessible_item_index`!
+        for (handle, idx, label, _, _) in &prev {
+            if cur_indices.contains(idx) {
+                assert_eq!(
+                    handle.accessible_item_index(),
+                    Some(*idx),
+                    "RowView handle for row {idx} was shifted instead of cyclically recycled"
+                );
+                assert_eq!(
+                    handle.accessible_label().as_deref(),
+                    Some(label.as_str()),
+                    "RowView handle for row {idx} rebound its label"
+                );
+                verified_stable_rows += 1;
+            }
+        }
+        prev = cur;
+    }
+    assert!(
+        saw_scroll_advance,
+        "scrolling should advance the visible window"
+    );
+    assert!(
+        verified_stable_rows >= 20,
+        "expected many surviving rows to keep their exact RowView slot, got {verified_stable_rows}"
+    );
+
+    // Scroll to the very bottom and confirm the last row (`total - 1`) is rendered cleanly inside
+    // `view`, completely above the horizontal scrollbar strip.
+    scroll_instant(-100_000.0);
+    let bottom = app_items(&ui);
+    let bottom_last = bottom
+        .iter()
+        .find(|(_, i, _, _, _)| *i == total - 1)
+        .expect("last row rendered at bottom");
+    assert!(
+        bottom_last.3 + bottom_last.4 <= vpos.y + vsize.height + 1.0,
+        "last row bottom {} should stay above horizontal scrollbar (view bottom {})",
+        bottom_last.3 + bottom_last.4,
+        vpos.y + vsize.height
+    );
+
+    // Drag the vertical scrollbar thumb back up to the top and verify row 0 returns.
+    let vbar_x = vpos.x + vsize.width + 6.0;
+    let thumb_bottom_y = vpos.y + vsize.height - 16.0;
+    shot.window.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(vbar_x, thumb_bottom_y),
+    });
+    shot.window.dispatch_event(WindowEvent::PointerPressed {
+        position: LogicalPosition::new(vbar_x, thumb_bottom_y),
+        button: PointerEventButton::Left,
+    });
+    shot.window.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(vbar_x, vpos.y + 4.0),
+    });
+    shot.window.dispatch_event(WindowEvent::PointerReleased {
+        position: LogicalPosition::new(vbar_x, vpos.y + 4.0),
+        button: PointerEventButton::Left,
+    });
+    shot.render();
+    let back_top = app_items(&ui);
+    assert!(
+        back_top.iter().any(|(_, i, _, _, _)| *i == 0),
+        "dragging vertical scrollbar thumb to top restores row 0"
+    );
+
+    // Clicking the vertical scrollbar track below the thumb pages down cleanly.
+    let track_lower_y = vpos.y + vsize.height - 20.0;
+    shot.pointer(vbar_x, track_lower_y, true);
+    shot.render();
+    let paged = app_items(&ui);
+    let paged_top = paged.iter().map(|(_, i, _, _, _)| *i).min().unwrap();
+    assert!(
+        paged_top > 0,
+        "clicking vertical scrollbar track below thumb should page down (top={paged_top})"
+    );
+
+    // Regression: scroll the 220+ row list all the way to the bottom, then collapse and shrink it
+    // down to 5 rows. `view.content-y` must snap back to 0 so all 5 rows are visible inside the
+    // viewport rather than leaving a blank viewport stuck past the new content height.
+    scroll_instant(-100_000.0);
+    let bottom_check = app_items(&ui);
+    assert!(
+        bottom_check.iter().any(|(_, i, _, _, _)| *i == total - 1),
+        "scrolled to bottom before shrinking"
+    );
+    toggle(&ui, "Android emulator");
+    let mut shrunk = crate::sample::snapshot();
+    shrunk.apps.truncate(5);
+    shrunk.closed = Default::default();
+    crate::present(&ui, shrunk);
+    shot.render();
+    let shrunk_count = ui.get_rows().row_count();
+    assert_eq!(shrunk_count, 5, "expected exactly 5 rows after shrink");
+    let after_shrink = app_items(&ui);
+    assert_eq!(
+        after_shrink.len(),
+        5,
+        "all 5 rows must be visible after shrinking from bottom scroll, got {}",
+        after_shrink.len()
+    );
+    let first_y = after_shrink
+        .iter()
+        .find(|(_, i, _, _, _)| *i == 0)
+        .expect("row 0 visible")
+        .3;
+    assert!(
+        (first_y - vpos.y).abs() < 1.0,
+        "viewport must snap back to top (row 0 y={first_y}, view top={})",
+        vpos.y
+    );
+    for (_, idx, _, y, h) in &after_shrink {
+        assert!(
+            *y >= vpos.y - 0.5 && *y + *h <= vpos.y + vsize.height + 0.5,
+            "row {idx} ({y}..{}) outside viewport ({}..{})",
+            y + h,
+            vpos.y,
+            vpos.y + vsize.height
+        );
+    }
 }
 
 /// The sample without the network helper: Download and Upload hidden.

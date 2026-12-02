@@ -1,4 +1,3 @@
-import { ScrollView } from "std-widgets.slint";
 import { Theme, ThemeChoice, Art, SegmentKind, SegmentFill, Swatch, Dashed, Card, Chevron } from "theme.slint";
 import { WindowFrame, TitleBar, WindowBody, WindowEdges } from "frame.slint";
 // For frame.rs, which does what the system's frame would.
@@ -2195,13 +2194,27 @@ component GlyphIcon {
         stroke: Theme.fill-ink;
         stroke-width: 2.4px;
     }
-    if root.glyph == Glyph.pause: Path {
+    if root.glyph == Glyph.pause: Rectangle {
         width: 100%;
         height: 100%;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        commands: "M 4 3 L 6.5 3 L 6.5 13 L 4 13 Z M 9.5 3 L 12 3 L 12 13 L 9.5 13 Z";
-        fill: Theme.fg;
+        property <length> bar-w: Math.round(root.size * 3 / 16 / 1px) * 1px;
+        property <length> bar-h: Math.round(root.size * 10 / 16 / 1px) * 1px;
+        property <length> bar-y: Math.round((root.size - self.bar-h) / 2 / 1px) * 1px;
+        property <length> inset: Math.round(root.size * 3 / 16 / 1px) * 1px;
+        Rectangle {
+            x: parent.inset;
+            y: parent.bar-y;
+            width: parent.bar-w;
+            height: parent.bar-h;
+            background: Theme.fg;
+        }
+        Rectangle {
+            x: parent.width - parent.inset - parent.bar-w;
+            y: parent.bar-y;
+            width: parent.bar-w;
+            height: parent.bar-h;
+            background: Theme.fg;
+        }
     }
     if root.glyph == Glyph.play: Path {
         width: 100%;
@@ -3180,6 +3193,7 @@ component HeaderCell inherits Rectangle {
     in property <int> index;
     // The name column: no divider, left aligned, not sortable.
     in property <bool> name;
+    in property <bool> divider: !self.name;
     in property <bool> sorted;
     in property <bool> ascending;
     in property <bool> focused;
@@ -3208,7 +3222,7 @@ component HeaderCell inherits Rectangle {
             width: 1px;
             y: 1px;
             height: parent.height - 2px;
-            visible: !root.name;
+            visible: root.divider;
             background: Theme.line;
         }
         HorizontalLayout {
@@ -3637,6 +3651,112 @@ component SearchField inherits Rectangle {
     }
 }
 
+// Theme-matched scrollbar for a `Flickable`, always visible while its content overflows.
+// Reserves dedicated room beside or below the viewport rather than floating over rows.
+// Takes a one-way `value` + `scrolled` callback so the `Flickable`'s `content-x`/`content-y`
+// keep no binding on them and Slint's built-in bounds clamping stays active.
+component ScrollBar inherits Rectangle {
+    in property <bool> horizontal;
+    in property <length> maximum;
+    in property <length> page-size;
+    in property <length> value;
+    callback scrolled(length);
+    // Extra space at the far end along the scroll axis when no perpendicular bar meets it, so the
+    // thumb stays clear of the card's outline.
+    in property <length> end-inset: 0px;
+    accessible-role: none;
+    background: Theme.scroll-track;
+    clip: true;
+
+    property <length> pad: 2px;
+    property <length> end-pad: max(self.pad, self.end-inset);
+    property <length> track-len: max(0px, (self.horizontal ? self.width : self.height) - self.pad - self.end-pad);
+    property <length> raw-thumb: self.maximum > 0 && (self.maximum + self.page-size) > 0 ? self.track-len * (self.page-size / (self.maximum + self.page-size)) : self.track-len;
+    property <length> thumb-len: min(self.track-len, max(min(32px, self.track-len), self.raw-thumb));
+    property <length> travel: max(0px, self.track-len - self.thumb-len);
+    property <length> thumb-pos: self.pad + (self.maximum > 0 ? self.travel * clamp(-self.value / self.maximum, 0, 1) : 0px);
+    property <length> pointer-pos: self.horizontal ? touch.mouse-x : touch.mouse-y;
+    property <bool> on-thumb: touch.has-hover && self.pointer-pos >= self.thumb-pos && self.pointer-pos <= self.thumb-pos + self.thumb-len;
+
+    // Divider separating the scrollbar channel from the scrolled content.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.horizontal ? parent.width : 1px;
+        height: root.horizontal ? 1px : parent.height;
+        background: Theme.line;
+    }
+
+    thumb := Rectangle {
+        x: root.horizontal ? root.thumb-pos : 3px;
+        y: root.horizontal ? 3px : root.thumb-pos;
+        width: root.horizontal ? root.thumb-len : 8px;
+        height: root.horizontal ? 8px : root.thumb-len;
+        border-radius: Theme.picnic ? 0 : 4px;
+        background: touch.dragging ? Theme.scroll-thumb-pressed : root.on-thumb ? Theme.scroll-thumb-hover : Theme.scroll-thumb;
+        animate background { duration: 100ms; }
+    }
+
+    touch := TouchArea {
+        property <bool> dragging;
+        property <length> press-pos;
+        property <length> press-value;
+        width: 100%;
+        height: 100%;
+        mouse-cursor: root.on-thumb || self.dragging ? pointer : default;
+
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                self.dragging = false;
+                return;
+            }
+            if event.button != PointerEventButton.left {
+                return;
+            }
+            if event.kind == PointerEventKind.down {
+                let pos = root.horizontal ? self.mouse-x : self.mouse-y;
+                if pos >= root.thumb-pos && pos <= root.thumb-pos + root.thumb-len {
+                    self.dragging = true;
+                    self.press-pos = pos;
+                    self.press-value = -root.value;
+                } else if root.maximum > 0 {
+                    let step = max(28px, root.page-size * 0.9);
+                    let next = pos < root.thumb-pos ? min(0px, root.value + step) : max(-root.maximum, root.value - step);
+                    if next != root.value {
+                        root.scrolled(next);
+                    }
+                }
+            }
+        }
+
+        moved => {
+            if self.pressed && self.dragging && root.travel > 0 && root.maximum > 0 {
+                let delta = (root.horizontal ? self.mouse-x : self.mouse-y) - self.press-pos;
+                let next = -clamp(self.press-value + delta * (root.maximum / root.travel), 0px, root.maximum);
+                if next != root.value {
+                    root.scrolled(next);
+                }
+            }
+        }
+
+        scroll-event(event) => {
+            if root.maximum <= 0 {
+                return reject;
+            }
+            let delta = root.horizontal ? (event.delta-x != 0 ? event.delta-x : event.delta-y) : event.delta-y;
+            if delta == 0 {
+                return reject;
+            }
+            let next = clamp(root.value + delta, -root.maximum, 0px);
+            if next == root.value {
+                return reject;
+            }
+            root.scrolled(next);
+            accept
+        }
+    }
+}
+
 // The name column's right edge while the values scroll sideways: a line, with a shadow over
 // the values once they have scrolled under it.
 component NameEdge {
@@ -3660,12 +3780,14 @@ component NameEdge {
 // a right click, the menu key or Shift+F10 opens its menu.
 component Table {
     in property <[Row]> rows;
+    // Bumped when row count or any row's `taller-before` changes, so `row-at` refreshes without
+    // tracking individual rows on every scroll frame.
+    in property <int> rows-layout-rev;
     // The row at `y` in the list, from the top of its first row, with rows `row-height` high
     // plus `about-extra` with a details line: what the list draws first when scrolled to `y`.
-    // It reads the rows tracked, so a refill asks again.
-    pure callback row-at(y: length, row-height: length, about-extra: length) -> int;
+    pure callback row-at(y: length, row-height: length, about-extra: length, layout-rev: int) -> int;
     // One model resized in place to `0..n` so the repeater keeps existing `RowView` instances and
-    // their screen-reader identities when `rows.length`, `first`, or `visible-height` dirties `shown`.
+    // their screen-reader identities when `rows.length` or `view.height` changes `slot-count`.
     // Backs this single `Table` repeater only.
     pure callback row-slots(int) -> [int];
     // Memory can't be split by app here: a message instead of the rows.
@@ -3730,8 +3852,8 @@ component Table {
         if root.row-y(i) + view.content-y < 0 {
             view.content-y = -root.row-y(i);
         }
-        if root.row-y(i) + root.row-h(i) + view.content-y > view.visible-height {
-            view.content-y = view.visible-height - root.row-y(i) - root.row-h(i);
+        if root.row-y(i) + root.row-h(i) + view.content-y > view.height {
+            view.content-y = view.height - root.row-y(i) - root.row-h(i);
         }
     }
 
@@ -3741,9 +3863,14 @@ component Table {
     }
 
     // Every row is `row-height` high but a process with a details line, `about-extra` more.
-    // The rows made: from one above the first in sight, as many as fill the view and a few more.
-    property <int> first: max(0, root.row-at(-view.content-y, root.row-height, root.about-extra) - 1);
-    property <int> shown: max(0, min(root.rows.length - root.first, ceil(view.visible-height / root.row-height) + 3));
+    // Cyclic slot recycling: `slot-count` depends only on `rows.length` and viewport height (never
+    // on scroll position), and each slot `k` keeps its row index `i` across scroll steps except for
+    // the single slot recycled from the exiting edge to the entering edge.
+    property <length> list-height: root.rows.length == 0 ? 0 : root.row-y(root.rows.length - 1) + root.row-h(root.rows.length - 1);
+    property <bool> uniform-rows: root.rows.length == 0 || root.rows[root.rows.length - 1].taller-before == 0;
+    property <int> top-row: root.rows.length == 0 ? 0 : self.uniform-rows ? min(root.rows.length - 1, max(0, floor(-view.content-y / root.row-height))) : root.row-at(-view.content-y, root.row-height, root.about-extra, root.rows-layout-rev);
+    property <int> slot-count: max(0, min(root.rows.length, ceil(view.height / root.row-height) + 4));
+    property <int> first: max(0, min(root.rows.length - self.slot-count, self.top-row - 1));
     pure function row-y(i: int) -> length {
         i * root.row-height + root.rows[i].taller-before * root.about-extra
     }
@@ -3752,15 +3879,16 @@ component Table {
     }
     // The focused row's tooltip, the one hovering it shows, opened at once while the row is in
     // sight: under the row's name, or above the row where the window ends (MainWindow).
+    property <bool> row-tip-active: root.current >= 0 && scope.has-focus && root.keyboard;
     out property <HoverContent> row-tip: {
-        shown: root.current >= 0 && scope.has-focus && root.keyboard && root.rows[root.current].tip != "" && root.row-y(root.current) + root.row-h(root.current) + view.content-y > 0 && root.row-y(root.current) + view.content-y < view.visible-height,
+        shown: self.row-tip-active && root.rows[root.current].tip != "" && root.row-y(root.current) + root.row-h(root.current) + view.content-y > 0 && root.row-y(root.current) + view.content-y < view.height,
         x: view.absolute-position.x + 8px + 74px,
         y: root.row-current-top + root.row-h(max(0, root.current)),
         area-y: root.row-current-top,
-        text: root.current >= 0 ? root.rows[root.current].tip : "",
+        text: self.row-tip-active ? root.rows[root.current].tip : "",
         width: 260px,
     };
-    property <length> row-current-top: root.row-top(max(0, root.current));
+    property <length> row-current-top: self.row-tip-active ? root.row-top(root.current) : 0;
 
     function press(key: TableKey) {
         root.keyboard = true;
@@ -3799,7 +3927,7 @@ component Table {
     // Scrolls the keyboard's column out from under the name column, or in from the right.
     function reveal-column() {
         if root.column > 0 {
-            view.content-x = max(Columns.tails[root.column - 1] - Columns.total, min(view.content-x, root.width - root.content-width + Columns.tails[root.column]));
+            view.content-x = max(Columns.tails[root.column - 1] - Columns.total, min(view.content-x, root.table-width - root.content-width + Columns.tails[root.column]));
         }
     }
 
@@ -3839,11 +3967,20 @@ component Table {
         field.clear();
     }
 
-    // The name column keeps 220 px; a narrower window scrolls the table sideways.
-    property <length> content-width: max(self.width, 220px + Columns.total + 16px);
+    // Scrollbar chrome: reserved beside/below the rows so bars never overlay row text.
+    // The card's outline overlaps the outer edge (`bar-inset`), leaving a 13 px visible channel.
+    property <length> bar-inset: Theme.picnic ? 3px : 1px;
+    property <length> bar-thickness: 13px + self.bar-inset;
+    // The name column keeps 220 px; a narrower table scrolls sideways.
+    property <length> min-content-width: 220px + Columns.total + 16px;
+    property <bool> v-overflow: self.list-height > scope.height - (self.width < self.min-content-width ? self.bar-thickness : 0);
+    property <length> vbar-w: self.v-overflow ? self.bar-thickness : 0;
+    property <length> table-width: max(0px, self.width - self.vbar-w);
+    property <length> content-width: max(self.table-width, self.min-content-width);
     // The name column, with the rows' left padding. It stays put while the values scroll under it.
     property <length> name-width: self.content-width - Columns.total - 8px;
-    property <bool> overflows: self.width < self.content-width;
+    property <bool> overflows: self.table-width < self.content-width;
+    property <length> hbar-h: self.overflows ? self.bar-thickness : 0;
     property <bool> scrolled: view.content-x < 0;
 
     VerticalLayout {
@@ -4018,7 +4155,7 @@ component Table {
                 // is read first (#82).
                 figures := Rectangle {
                     x: root.name-width;
-                    width: parent.width - self.x;
+                    width: max(0px, root.table-width - self.x);
                     clip: true;
                     // Scrolls sideways with the rows. Its columns end 8 px right of the rows'
                     // cells, so the titles, padded 8 px, end where the figures do.
@@ -4028,13 +4165,15 @@ component Table {
                         for title[i] in Columns.titles: HeaderCell {
                             width: Columns.widths[i];
                             visible: self.width > 0;
+                            // The fixed `NameEdge` below draws the divider left of `RAM in use`.
+                            divider: i > 0;
                             title: title;
                             about: Columns.abouts[i];
                             index: i + 1;
                             hidden-left: max(0, -parent.x - self.x);
                             hidden-right: max(0, parent.x + self.x + self.width - figures.width);
                             // Ends at or past the card's edge: in from its outline.
-                            ring-right: Theme.picnic ? max(0, parent.x + self.x + self.width - figures.width + 3px) : 0;
+                            ring-right: Theme.picnic && !root.v-overflow ? max(0, parent.x + self.x + self.width - figures.width + 3px) : 0;
                             sorted: i == root.sort-column;
                             ascending: root.sort-ascending;
                             focused: header.has-focus && root.column == i + 1;
@@ -4044,10 +4183,28 @@ component Table {
                         }
                     }
                 }
+                // Fixed divider between Name and RAM in use, lined up with `NameEdge` in the rows;
+                // adds the scroll shadow once the values scroll sideways under it.
                 NameEdge {
                     x: root.name-width;
-                    visible: root.overflows;
+                    y: 1px;
+                    height: parent.height - 2px;
                     scrolled: root.scrolled;
+                }
+                // Header cap over the vertical scrollbar channel when vertical scrolling is active.
+                if root.v-overflow: Rectangle {
+                    x: root.table-width;
+                    y: 1px;
+                    width: root.vbar-w;
+                    height: parent.height - 2px;
+                    background: Theme.scroll-track;
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: 1px;
+                        height: parent.height;
+                        background: Theme.line;
+                    }
                 }
             }
         }
@@ -4087,7 +4244,8 @@ component Table {
             accessible-role: list;
             accessible-label: "Apps";
             accessible-item-count: root.rows.length;
-            accessible-delegate-focus: root.current;
+            // Resolves to the child index in the cyclic repeater holding `root.current`.
+            accessible-delegate-focus: root.current >= root.first && root.current < root.first + root.slot-count ? Math.mod(root.current, max(1, root.slot-count)) : -1;
             focus-gained(reason) => {
                 if reason == FocusReason.tab-navigation {
                     root.keyboard = true;
@@ -4142,21 +4300,54 @@ component Table {
             // `row-y`, the same place scrolling to it uses; a list view would place them by its
             // own guess of their heights, which rows of two heights throw off. The scope stays
             // the screen reader's list.
-            view := ScrollView {
+            view := Flickable {
+                x: 0;
+                y: 0;
+                width: root.table-width;
+                height: max(0px, parent.height - root.hbar-h);
+                mouse-drag-pan-enabled: false;
                 accessible-role: none;
                 content-width: root.content-width;
-                content-height: root.rows.length == 0 ? 0 : root.row-y(root.rows.length - 1) + root.row-h(root.rows.length - 1);
-                // Its own bar would run under the name column too; `values-bar` runs under the values only.
-                horizontal-scrollbar-policy: always-off;
-                // An `int` model allocates a fresh `Rc` whenever `shown` is dirtied (e.g. when
-                // `rows.length` changes on a refresh), rebuilding every `RowView` and breaking
-                // screen-reader identities. `row-slots` resizes one `VecModel` in place instead.
-                for k in root.row-slots(root.shown): RowView {
-                    property <int> i: root.first + k;
+                content-height: root.list-height;
+                function clamp-y() {
+                    let lowest = min(0px, self.height - self.content-height);
+                    if self.content-y < lowest {
+                        self.content-y = lowest;
+                    } else if self.content-y > 0px {
+                        self.content-y = 0px;
+                    }
+                }
+                function clamp-x() {
+                    let lowest = min(0px, self.width - self.content-width);
+                    if self.content-x < lowest {
+                        self.content-x = lowest;
+                    } else if self.content-x > 0px {
+                        self.content-x = 0px;
+                    }
+                }
+                changed content-height => {
+                    self.clamp-y();
+                }
+                changed height => {
+                    self.clamp-y();
+                }
+                changed content-width => {
+                    self.clamp-x();
+                }
+                changed width => {
+                    self.clamp-x();
+                }
+                // An `int` model allocates a fresh `Rc` whenever `slot-count` is dirtied (e.g.
+                // when `rows.length` changes on a refresh), rebuilding every `RowView` and breaking
+                // screen-reader identities. `row-slots` resizes one `VecModel` in place instead, and
+                // cyclic slot mapping keeps every non-recycled slot's row index `i` unchanged.
+                for k in root.row-slots(root.slot-count): RowView {
+                    property <int> slot-n: max(1, root.slot-count);
+                    property <int> i: root.first + Math.mod(k - Math.mod(root.first, self.slot-n) + self.slot-n, self.slot-n);
                     y: root.row-y(self.i);
                     width: root.content-width;
                     pin: -view.content-x;
-                    visible-width: view.visible-width;
+                    visible-width: view.width;
                     about-extra: root.about-extra;
                     entry: root.rows[self.i];
                     index: self.i;
@@ -4180,23 +4371,85 @@ component Table {
             }
             NameEdge {
                 x: root.name-width;
-                height: min(parent.height, (root.rows.length == 0 ? 0 : root.row-y(root.rows.length - 1) + root.row-h(root.rows.length - 1)) + view.content-y);
+                y: 0;
+                height: root.overflows ? min(view.height, root.list-height + view.content-y) : 0;
                 visible: root.overflows;
                 scrolled: root.scrolled;
             }
-            // Shares the list's sideways scroll; as wide as the values that scroll, less the
-            // vertical bar's corner.
-            values-bar := ScrollView {
+            // Dedicated vertical scrollbar on the right whenever rows overflow vertically.
+            if root.v-overflow: ScrollBar {
+                x: root.table-width;
+                y: 0;
+                width: root.vbar-w;
+                height: view.height;
+                horizontal: false;
+                end-inset: root.overflows ? 0px : root.bar-inset;
+                maximum: max(0px, view.content-height - view.height);
+                page-size: view.height;
+                value: view.content-y;
+                scrolled(v) => {
+                    view.content-y = v;
+                }
+            }
+            // Dedicated bottom bar strip when values overflow horizontally: matching track under
+            // the pinned Name column, horizontal scrollbar under the scrolling values columns.
+            if root.overflows: Rectangle {
+                x: 0;
+                y: view.height;
+                width: root.name-width;
+                height: root.hbar-h;
+                background: Theme.scroll-track;
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.line;
+                }
+                Rectangle {
+                    x: parent.width - 1px;
+                    y: 0;
+                    width: 1px;
+                    height: parent.height;
+                    background: Theme.line;
+                }
+            }
+            if root.overflows: ScrollBar {
                 x: root.name-width;
-                y: parent.height - self.height;
-                width: parent.width - root.name-width - 14px;
-                height: 14px;
-                min-height: 0;
-                visible: root.overflows;
-                vertical-scrollbar-policy: always-off;
-                content-width: self.width + root.content-width - view.visible-width;
-                content-height: self.height;
-                content-x <=> view.content-x;
+                y: view.height;
+                width: max(0px, root.table-width - root.name-width);
+                height: root.hbar-h;
+                horizontal: true;
+                end-inset: root.v-overflow ? 0px : root.bar-inset;
+                // Thumb proportion and paging reflect the scrolling values columns only.
+                maximum: max(0px, (view.content-width - root.name-width) - max(0px, view.width - root.name-width));
+                page-size: max(0px, view.width - root.name-width);
+                value: view.content-x;
+                scrolled(v) => {
+                    view.content-x = v;
+                }
+            }
+            // Corner square where vertical and horizontal scrollbars meet.
+            if root.v-overflow && root.overflows: Rectangle {
+                x: root.table-width;
+                y: view.height;
+                width: root.vbar-w;
+                height: root.hbar-h;
+                background: Theme.scroll-track;
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.line;
+                }
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: 1px;
+                    height: parent.height;
+                    background: Theme.line;
+                }
             }
         }
     }
@@ -4305,6 +4558,8 @@ export component MainWindow inherits Window {
     callback cancel-scan();
     in property <[Tile]> tiles;
     in property <[Row]> rows;
+    in-out property <[int]> row-taller;
+    in property <int> rows-layout-rev;
     // "Not updating: …" while readings fail, else empty.
     in property <string> warning;
     // Memory can't be split by app on this system.
@@ -4340,7 +4595,7 @@ export component MainWindow inherits Window {
     // fold (#88). Gives the row to scroll to, -1 for none.
     callback bar-picked(string) -> int;
     // See `Table.row-at` and `Table.row-slots`.
-    pure callback row-at(y: length, row-height: length, about-extra: length) -> int;
+    pure callback row-at(y: length, row-height: length, about-extra: length, layout-rev: int) -> int;
     pure callback row-slots(int) -> [int];
     callback deselect();
     // A click on a column's header, 0 for RAM in use.
@@ -4369,11 +4624,11 @@ export component MainWindow inherits Window {
         }
         table.reveal-row(i);
         let top = table.row-top(i) - page.absolute-position.y;
-        let lowest = page.visible-height - page.content-height;
+        let lowest = page.height - page.content-height;
         if top < 0 {
             page.content-y = min(0, page.content-y - top);
-        } else if top + table.row-h(i) > page.visible-height {
-            page.content-y = max(lowest, page.content-y - (top + table.row-h(i) - page.visible-height));
+        } else if top + table.row-h(i) > page.height {
+            page.content-y = max(lowest, page.content-y - (top + table.row-h(i) - page.height));
         }
     }
 
@@ -4422,13 +4677,21 @@ export component MainWindow inherits Window {
     property <length> short-by: Theme.picnic ? body.inner-y + title-bar.height - 40px - (WindowFrame.maximized ? 0 : 1px) : 0;
     property <length> squeeze;
     property <length> gpu-cut;
+    // Set in `fit()` rather than bound to `content.min-height`, so shrinking `page.width` to
+    // reserve dedicated room for the outer scrollbar avoids a layout binding loop.
+    property <bool> page-overflows;
+    property <length> page-bar-w: self.page-overflows ? 13px : 0px;
     property <int> gpu-bars: (root.has-vram ? 1 : 0) + (root.has-igpu ? 1 : 0);
     property <length> gpu-gap: root.has-vram && root.has-igpu ? 18px - root.squeeze : 0;
     function fit() {
-        root.squeeze = page.visible-height < content.min-height + root.squeeze + root.gpu-cut ? root.short-by : 0;
+        root.squeeze = page.height < content.min-height + root.squeeze + root.gpu-cut ? root.short-by : 0;
         root.gpu-cut = 0;
         // What the window still lacks, as far as the GPU page is what makes the card that tall.
-        root.gpu-cut = root.squeeze > 0 ? max(0, min(content.min-height - page.visible-height, gpu-page.min-height - max(ram-page.min-height, 270px - root.squeeze), root.gpu-gap + root.gpu-bars * 6px)) : 0;
+        root.gpu-cut = root.squeeze > 0 ? max(0, min(content.min-height - page.height, gpu-page.min-height - max(ram-page.min-height, 270px - root.squeeze), root.gpu-gap + root.gpu-bars * 6px)) : 0;
+        root.page-overflows = content.min-height > page.height;
+    }
+    init => {
+        root.fit();
     }
     changed short-by => {
         root.fit();
@@ -4502,28 +4765,38 @@ export component MainWindow inherits Window {
             }
             // The rest of the window lies below the title bar, in the body's room. A window too short
             // for the bars and about 8 table rows scrolls as one page.
-            page := ScrollView {
-                width: 100%;
+            page := Flickable {
+                x: 0;
+                y: 0;
+                width: max(0px, parent.width - root.page-bar-w);
                 height: 100%;
-                content-width: self.visible-width;
-                content-height: max(self.visible-height, content.min-height);
-                changed visible-height => {
+                mouse-drag-pan-enabled: false;
+                content-width: self.width;
+                content-height: max(self.height, content.min-height);
+                function clamp-y() {
+                    let lowest = min(0px, self.height - self.content-height);
+                    if self.content-y < lowest {
+                        self.content-y = lowest;
+                    } else if self.content-y > 0px {
+                        self.content-y = 0px;
+                    }
+                }
+                changed height => {
                     root.fit();
+                    self.clamp-y();
+                }
+                changed content-height => {
+                    self.clamp-y();
                 }
                 content := VerticalLayout {
                     changed min-height => {
                         root.fit();
                     }
-                    width: page.visible-width;
+                    width: page.width;
                     height: page.content-height;
-                    // SebChat's 3 px outline and its 44 px title bar take the room from this margin,
-                    // so the cards keep Breeze's size in a window of the same size (#132); Windows
-                    // 11's title bar, 2 px taller than Breeze's with its line, takes it from the top.
-                    padding: 16px;
-                    padding-left: Theme.picnic ? 14px : 16px;
-                    padding-right: self.padding-left;
-                    padding-top: Theme.picnic ? 6px : Theme.fluent ? 14px : 16px;
-                    padding-bottom: Theme.picnic ? 6px : 16px;
+                    // Equal margins on all four sides in every theme (14 px inside SebChat's 3 px
+                    // outline, 16 px inside Breeze/Windows' 1 px frame).
+                    padding: Theme.picnic ? 14px : 16px;
                     spacing: root.gap;
                     // Readings failing: KDE's inline warning (KMessageWidget) above the bars.
                     if root.warning != "": HorizontalLayout {
@@ -4720,8 +4993,9 @@ export component MainWindow inherits Window {
                         vertical-stretch: 1;
                         table := Table {
                             rows: root.rows;
-                            row-at(y, row-height, about-extra) => {
-                                root.row-at(y, row-height, about-extra)
+                            rows-layout-rev: root.rows-layout-rev;
+                            row-at(y, row-height, about-extra, layout-rev) => {
+                                root.row-at(y, row-height, about-extra, layout-rev)
                             }
                             row-slots(count) => {
                                 root.row-slots(count)
@@ -4767,6 +5041,19 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                }
+            }
+            if root.page-overflows: ScrollBar {
+                x: parent.width - self.width;
+                y: 0;
+                width: root.page-bar-w;
+                height: parent.height;
+                horizontal: false;
+                maximum: max(0px, page.content-height - page.height);
+                page-size: page.height;
+                value: page.content-y;
+                scrolled(v) => {
+                    page.content-y = v;
                 }
             }
         }

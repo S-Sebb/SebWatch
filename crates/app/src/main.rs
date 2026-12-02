@@ -181,11 +181,39 @@ fn watch(window: &MainWindow) {
 }
 
 /// The last row whose top is at or above `y`, rows `row_height` high plus `about_extra` with a
-/// details line, as the table lays them out (`Table.row-y`). Reads the rows tracked, so the
-/// binding that asks is evaluated again when a refill moves them.
-fn row_at(rows: &ModelRc<Row>, y: f32, row_height: f32, about_extra: f32) -> i32 {
+/// details line, as the table lays them out (`Table.row-y`). Uses the window's cached
+/// `taller_before` model when present so smooth scrolling neither clones `Row` structs nor
+/// registers per-row model trackers; falls back to tracked reads if the model was populated outside
+/// `show`.
+fn row_at(
+    rows: &ModelRc<Row>,
+    taller: &ModelRc<i32>,
+    y: f32,
+    row_height: f32,
+    about_extra: f32,
+) -> i32 {
     if y <= 0.0 {
         return 0;
+    }
+    let count = rows.row_count();
+    if count == 0 {
+        return 0;
+    }
+    if taller.row_count() == count {
+        if taller.row_data(count - 1) == Some(0) {
+            return ((y / row_height).floor() as usize).min(count - 1) as i32;
+        }
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let mid = (low + high) / 2;
+            let top = mid as f32 * row_height + taller.row_data(mid).unwrap() as f32 * about_extra;
+            if top <= y {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low.saturating_sub(1) as i32;
     }
     let top = |i: usize| {
         let row = rows.row_data_tracked(i).unwrap();
@@ -193,7 +221,7 @@ fn row_at(rows: &ModelRc<Row>, y: f32, row_height: f32, about_extra: f32) -> i32
     };
     rows.model_tracker().track_row_count_changes();
     // The first row whose top is below `y`, by halving: the tops only grow.
-    let (mut low, mut high) = (0, rows.row_count());
+    let (mut low, mut high) = (0, count);
     while low < high {
         let mid = (low + high) / 2;
         if top(mid) <= y {
@@ -242,8 +270,28 @@ fn show(window: &MainWindow, shown: model::Shown) {
     if let Some(new) = refill(&window.get_tiles(), shown.tiles) {
         window.set_tiles(new);
     }
+    let taller: Vec<i32> = shown.rows.iter().map(|r| r.taller_before).collect();
+    let cur_taller = window.get_row_taller();
+    let layout_changed = match cur_taller.as_any().downcast_ref::<VecModel<i32>>() {
+        Some(model)
+            if model.row_count() == taller.len() && model.iter().eq(taller.iter().copied()) =>
+        {
+            false
+        }
+        Some(model) => {
+            model.set_vec(taller);
+            true
+        }
+        None => {
+            window.set_row_taller(ModelRc::from(Rc::new(VecModel::from(taller))));
+            true
+        }
+    };
     if let Some(new) = refill(&window.get_rows(), shown.rows) {
         window.set_rows(new);
+    }
+    if layout_changed {
+        window.set_rows_layout_rev(window.get_rows_layout_rev().wrapping_add(1));
     }
     window.set_sort_column(shown.sort.column as i32);
     window.set_sort_ascending(shown.sort.ascending);
@@ -316,6 +364,7 @@ fn setup(
     art.set_cloth(art::cloth());
     art.set_hatch(art::hatch());
     VIEW.set(model::View::default());
+    window.set_row_taller(ModelRc::from(Rc::new(VecModel::<i32>::default())));
     ENDING.with_borrow_mut(|e| {
         e.system = system;
         e.last = None;
@@ -364,8 +413,15 @@ fn setup(
     });
     window.on_row_at({
         let weak = window.as_weak();
-        move |y, row_height, about_extra| {
-            row_at(&weak.unwrap().get_rows(), y, row_height, about_extra)
+        move |y, row_height, about_extra, _layout_rev| {
+            let window = weak.unwrap();
+            row_at(
+                &window.get_rows(),
+                &window.get_row_taller(),
+                y,
+                row_height,
+                about_extra,
+            )
         }
     });
     let slots = Rc::new(VecModel::<i32>::default());
@@ -945,5 +1001,79 @@ mod tests {
         let e = crate::row_slots(&slots, -3);
         assert_eq!(a, e);
         assert_eq!(e.iter().collect::<Vec<_>>(), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn row_at_handles_uniform_mixed_and_edge_cases() {
+        use std::rc::Rc;
+
+        use slint::{ModelRc, VecModel};
+
+        let make_row = |taller_before: i32| crate::Row {
+            taller_before,
+            ..Default::default()
+        };
+
+        // Empty model.
+        let empty: ModelRc<crate::Row> = ModelRc::default();
+        let empty_taller: ModelRc<i32> = ModelRc::default();
+        assert_eq!(crate::row_at(&empty, &empty_taller, 50.0, 28.0, 16.0), 0);
+
+        // Uniform rows (all taller_before == 0): fast O(1) path.
+        let uniform: Vec<_> = (0..10).map(|_| make_row(0)).collect();
+        let uniform_taller = ModelRc::from(Rc::new(VecModel::from(vec![0; 10])));
+        let uniform_model = ModelRc::from(Rc::new(VecModel::from(uniform)));
+        assert_eq!(
+            crate::row_at(&uniform_model, &uniform_taller, -5.0, 28.0, 16.0),
+            0
+        );
+        assert_eq!(
+            crate::row_at(&uniform_model, &uniform_taller, 0.0, 28.0, 16.0),
+            0
+        );
+        assert_eq!(
+            crate::row_at(&uniform_model, &uniform_taller, 27.9, 28.0, 16.0),
+            0
+        );
+        assert_eq!(
+            crate::row_at(&uniform_model, &uniform_taller, 28.0, 28.0, 16.0),
+            1
+        );
+        assert_eq!(
+            crate::row_at(&uniform_model, &uniform_taller, 9999.0, 28.0, 16.0),
+            9
+        );
+
+        // Mixed rows: rows 1 and 2 have `about` (height 44px), others 28px.
+        // Tops: 0->0, 1->28, 2->72, 3->116, 4->144
+        let mixed_vals = vec![0, 0, 1, 2, 2];
+        let mixed_taller = ModelRc::from(Rc::new(VecModel::from(mixed_vals.clone())));
+        let mixed: Vec<_> = mixed_vals.iter().map(|&t| make_row(t)).collect();
+        let mixed_model = ModelRc::from(Rc::new(VecModel::from(mixed)));
+        for (y, expected) in [
+            (0.0, 0),
+            (27.9, 0),
+            (28.0, 1),
+            (71.9, 1),
+            (72.0, 2),
+            (115.9, 2),
+            (116.0, 3),
+            (143.9, 3),
+            (144.0, 4),
+            (500.0, 4),
+        ] {
+            // Cached path:
+            assert_eq!(
+                crate::row_at(&mixed_model, &mixed_taller, y, 28.0, 16.0),
+                expected,
+                "cached y={y}"
+            );
+            // Fallback path (mismatched cache length):
+            assert_eq!(
+                crate::row_at(&mixed_model, &empty_taller, y, 28.0, 16.0),
+                expected,
+                "fallback y={y}"
+            );
+        }
     }
 }
