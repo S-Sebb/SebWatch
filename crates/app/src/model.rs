@@ -116,6 +116,12 @@ pub struct Igpu {
     /// `Snapshot::vram` is this card's: its memory shows in the VRAM bar, not a bar of its own,
     /// and the apps' VRAM is their part of its own memory.
     pub vram: bool,
+    /// Whole-device memory in use in bytes, when known (includes driver and unreadable
+    /// processes). `None` falls back to the sum of apps' `igpu_memory`.
+    pub memory_used: Option<u64>,
+    /// Total available GPU memory in bytes; `Some(n)` with `n > 0` draws a dashed `Free`
+    /// segment and `<used> used of <total>` to match the dGPU VRAM bar.
+    pub memory_total: Option<u64>,
 }
 
 pub struct App {
@@ -1769,13 +1775,17 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     ))
 }
 
-/// The Intel or AMD GPU's memory by app, from its clients' fdinfo. An integrated GPU has no fixed
-/// total of its own; the bar shows what the apps read hold. None for a card whose memory is the
-/// VRAM bar (`igpu.vram == true`).
+/// The Intel or AMD GPU's memory by app (and driver/other when whole-device usage is known),
+/// scaled against its total available memory ceiling when known (`igpu.memory_total`) with a
+/// dashed `Free` segment to match the dGPU VRAM bar. Falls back to `<used> used` when no total
+/// capacity is known. None for a card whose memory is the VRAM bar (`igpu.vram == true`).
 fn igpu_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     let igpu = s.igpu.as_ref().filter(|g| !g.vram)?;
     let memory = |app: &App| app.igpu_memory.unwrap_or(0);
-    let total: u64 = s.apps.iter().map(memory).sum();
+    let apps: u64 = s.apps.iter().map(memory).sum();
+    let used = igpu.memory_used.unwrap_or(apps);
+    let capacity = igpu.memory_total.filter(|&t| t > 0);
+    let bar_total = capacity.unwrap_or_else(|| used.max(apps));
     let mut segments: Vec<Segment> = named
         .iter()
         .map(|app| {
@@ -1784,14 +1794,41 @@ fn igpu_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
                 .map(|p| format!("GPU {}", percent(p)))
                 .into_iter()
                 .collect();
-            app_segment(app, series[app.key.as_str()], memory(app), total, notes)
+            app_segment(app, series[app.key.as_str()], memory(app), bar_total, notes)
         })
         .collect();
-    segments.extend(others(&s.apps, named, memory, total));
+    segments.extend(others(&s.apps, named, memory, bar_total));
+    let unattributed = used.saturating_sub(apps);
+    if unattributed > 0 {
+        segments.push(segment(
+            SegmentKind::Kernel,
+            if s.unsplit {
+                i18n::pick("Used", "已用")
+            } else {
+                i18n::pick("Driver and other", "驱动程序及其他")
+            },
+            unattributed,
+            bar_total,
+            &[],
+        ));
+    }
+    if let Some(total) = capacity {
+        segments.push(segment(
+            SegmentKind::Free,
+            i18n::pick("Free", "可用"),
+            total.saturating_sub(used.max(apps)),
+            total,
+            &[],
+        ));
+    }
     stack(&mut segments);
+    let total_label = match capacity {
+        Some(total) => i18n::used_of(&bytes(used), &bytes(total)),
+        None => i18n::used_only(&bytes(used)),
+    };
     Some(bar(
-        &gpu_bar_title(igpu.name.as_deref(), &igpu.vendor),
-        i18n::used_only(&bytes(total)),
+        &i18n::igpu_bar_title(igpu.name.as_deref(), &igpu.vendor),
+        total_label,
         segments,
         "",
     ))
@@ -2203,10 +2240,11 @@ mod tests {
         let zen = shown.rows.iter().find(|r| r.name == "Zen Browser").unwrap();
         assert_eq!(zen.igpu_tip, "");
         assert_eq!(cell(&shown, "Discord"), (NONE.into(), NONE.into()));
-        // Its memory bar (#96, #179): exact GPU name + "VRAM" and unified "<used> used" text.
+        // Its memory bar (#96, #179, #189): exact GPU name + "Available Memory", total capacity
+        // and dashed Free segment matching the dGPU VRAM bar.
         let bar = shown.igpu_memory.as_ref().unwrap();
-        assert_eq!(bar.title, "Intel Iris Xe Graphics VRAM");
-        assert_eq!(bar.total, "976 MB used");
+        assert_eq!(bar.title, "Intel Iris Xe Graphics Available Memory");
+        assert_eq!(bar.total, "976 MB used of 7.6 GB");
         assert_eq!(
             names(bar),
             [
@@ -2214,10 +2252,13 @@ mod tests {
                 "Plasma Workspace",
                 "T3 Code",
                 "WeChat",
-                "Steam"
+                "Steam",
+                "Free"
             ]
         );
-        let sum: f32 = slint::Model::iter(&bar.segments).map(|s| s.fraction).sum();
+        let segs: Vec<_> = slint::Model::iter(&bar.segments).collect();
+        assert_eq!(segs.last().unwrap().kind, SegmentKind::Free);
+        let sum: f32 = segs.iter().map(|s| s.fraction).sum();
         assert!((sum - 1.0).abs() < 1e-4);
 
         // Fallback title when exact model name is unavailable.
@@ -2226,7 +2267,10 @@ mod tests {
         fallback.igpu.as_mut().unwrap().name = None;
         let fallback_shown = View::default().update(fallback);
         assert_eq!(fallback_shown.vram.unwrap().title, "NVIDIA GPU VRAM");
-        assert_eq!(fallback_shown.igpu_memory.unwrap().title, "Intel GPU VRAM");
+        assert_eq!(
+            fallback_shown.igpu_memory.unwrap().title,
+            "Intel GPU Available Memory"
+        );
 
         // Sorted by it, the busiest first.
         let mut view = View {
@@ -2277,6 +2321,130 @@ mod tests {
         assert_eq!(bar.total, "2.0 GB used of 8.0 GB");
         let tiles: Vec<_> = shown.tiles.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tiles, ["CPU", "GPU", "Disk", "Network"]);
+    }
+
+    #[test]
+    fn igpu_bar_matches_dgpu_vram_bar_across_capacities_driver_usage_clamping_and_locales() {
+        // Whole-device adapter usage exceeding app sum: adds "Driver and other" + "Free".
+        let mut s = crate::sample::snapshot();
+        let igpu = s.igpu.as_mut().unwrap();
+        igpu.memory_used = Some(2 << 30);
+        igpu.memory_total = Some(8 << 30);
+        let shown = View::default().update(s);
+        let bar = shown.igpu_memory.unwrap();
+        assert_eq!(bar.total, "2.0 GB used of 8.0 GB");
+        assert_eq!(
+            names(&bar),
+            [
+                "Zen Browser",
+                "Plasma Workspace",
+                "T3 Code",
+                "WeChat",
+                "Steam",
+                "Driver and other",
+                "Free",
+            ]
+        );
+        let segs: Vec<_> = slint::Model::iter(&bar.segments).collect();
+        assert_eq!(segs[5].kind, SegmentKind::Kernel);
+        assert_eq!(segs[6].kind, SegmentKind::Free);
+        assert_eq!(segs[6].size, "6.0 GB");
+        let sum: f32 = segs.iter().map(|seg| seg.fraction).sum();
+        assert!((sum - 1.0).abs() < 1e-4);
+
+        // Simplified Chinese labels for iGPU bar, "Driver and other", and "Free".
+        i18n::set(i18n::Language::ZhCn);
+        let mut zh = crate::sample::snapshot();
+        zh.igpu.as_mut().unwrap().memory_used = Some(2 << 30);
+        zh.igpu.as_mut().unwrap().memory_total = Some(8 << 30);
+        let zh_bar = View::default().update(zh).igpu_memory.unwrap();
+        assert_eq!(zh_bar.title, "Intel Iris Xe Graphics 可用内存");
+        assert_eq!(zh_bar.total, "已用 2.0 GB / 共 8.0 GB");
+        assert_eq!(
+            names(&zh_bar),
+            [
+                "Zen Browser",
+                "Plasma Workspace",
+                "T3 Code",
+                "WeChat",
+                "Steam",
+                "驱动程序及其他",
+                "可用",
+            ]
+        );
+        // Chinese fallback when memory_total is unknown.
+        let mut zh_fallback = crate::sample::snapshot();
+        zh_fallback.igpu.as_mut().unwrap().memory_total = None;
+        let zh_fb_bar = View::default().update(zh_fallback).igpu_memory.unwrap();
+        assert_eq!(zh_fb_bar.total, "已用 976 MB");
+        assert!(slint::Model::iter(&zh_fb_bar.segments).all(|seg| seg.kind != SegmentKind::Free));
+        i18n::set(i18n::Language::En);
+
+        // Adapter usage below sum of apps (shared surfaces): no "Driver and other", Free shrinks
+        // cleanly by max(used, apps), fractions still sum to 1.0.
+        let mut s = crate::sample::snapshot();
+        s.igpu.as_mut().unwrap().memory_used = Some(500 << 20);
+        s.igpu.as_mut().unwrap().memory_total = Some(8 << 30);
+        let bar = View::default().update(s).igpu_memory.unwrap();
+        assert_eq!(bar.total, "500 MB used of 8.0 GB");
+        assert!(slint::Model::iter(&bar.segments).all(|seg| seg.kind != SegmentKind::Kernel));
+        let segs: Vec<_> = slint::Model::iter(&bar.segments).collect();
+        assert_eq!(segs.last().unwrap().kind, SegmentKind::Free);
+        let sum: f32 = segs.iter().map(|seg| seg.fraction).sum();
+        assert!((sum - 1.0).abs() < 1e-4);
+
+        // Used exceeds total capacity: Free is omitted and segments scale down to sum to 1.0.
+        let mut s = crate::sample::snapshot();
+        s.igpu.as_mut().unwrap().memory_used = Some(2 << 30);
+        s.igpu.as_mut().unwrap().memory_total = Some(512 << 20);
+        let bar = View::default().update(s).igpu_memory.unwrap();
+        assert_eq!(bar.total, "2.0 GB used of 512 MB");
+        let segs: Vec<_> = slint::Model::iter(&bar.segments).collect();
+        assert!(segs.iter().all(|seg| seg.kind != SegmentKind::Free));
+        let sum: f32 = segs.iter().map(|seg| seg.fraction).sum();
+        assert!((sum - 1.0).abs() < 1e-4);
+
+        // Fallback when memory_total is None or Some(0): "<used> used" with no Free segment.
+        for total in [None, Some(0)] {
+            let mut s = crate::sample::snapshot();
+            s.igpu.as_mut().unwrap().memory_total = total;
+            let bar = View::default().update(s).igpu_memory.unwrap();
+            assert_eq!(bar.total, "976 MB used");
+            assert_eq!(
+                names(&bar),
+                [
+                    "Zen Browser",
+                    "Plasma Workspace",
+                    "T3 Code",
+                    "WeChat",
+                    "Steam"
+                ]
+            );
+            let sum: f32 = slint::Model::iter(&bar.segments).map(|s| s.fraction).sum();
+            assert!((sum - 1.0).abs() < 1e-4);
+        }
+
+        // Zero used with known total capacity: 100% Free segment.
+        let mut s = crate::sample::snapshot();
+        for app in &mut s.apps {
+            app.igpu_memory = None;
+        }
+        s.igpu.as_mut().unwrap().memory_used = Some(0);
+        s.igpu.as_mut().unwrap().memory_total = Some(8 << 30);
+        let bar = View::default().update(s).igpu_memory.unwrap();
+        assert_eq!(bar.total, "0 used of 8.0 GB");
+        assert_eq!(names(&bar), ["Free"]);
+        let free = slint::Model::row_data(&bar.segments, 0).unwrap();
+        assert_eq!(free.kind, SegmentKind::Free);
+        assert!((free.fraction - 1.0).abs() < 1e-4);
+
+        // Unsplit system with whole-device iGPU usage: "Used" + "Free", matching vram_bar.
+        let mut s = crate::sample::unsplit();
+        s.igpu.as_mut().unwrap().memory_used = Some(1 << 30);
+        s.igpu.as_mut().unwrap().memory_total = Some(8 << 30);
+        let bar = View::default().update(s).igpu_memory.unwrap();
+        assert_eq!(bar.total, "1.0 GB used of 8.0 GB");
+        assert_eq!(names(&bar), ["Used", "Free"]);
     }
 
     #[test]
@@ -2566,7 +2734,7 @@ mod tests {
         let igpu = names(&shown.igpu_memory.unwrap());
         assert_eq!(swap[1..], ["Other apps", "Free swap"]);
         assert_eq!(vram[1], "Other apps");
-        assert_eq!(igpu[1..], ["Other apps"]);
+        assert_eq!(igpu[1..], ["Other apps", "Free"]);
         assert!(swap[0] != vram[0] && vram[0] != igpu[0] && swap[0] != igpu[0]);
     }
 

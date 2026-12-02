@@ -386,6 +386,13 @@ pub struct Igpu {
     /// Its own memory in use and its size in bytes, for a card with at least 1 GB of it: the
     /// VRAM bar, where there is no NVIDIA GPU. None on Linux, which doesn't read them.
     pub vram: Option<(u64, u64)>,
+    /// Whole-device memory in use in bytes (dedicated + shared/GTT, including driver and
+    /// unreadable processes), when the platform reports it. `None` where only per-app client
+    /// memory is known (e.g. Linux i915/xe).
+    pub memory_used: Option<u64>,
+    /// Total available GPU memory in bytes (dedicated + shared system memory on Windows;
+    /// sysfs VRAM + GTT or half of system RAM on Linux). `None` when unknown.
+    pub memory_total: Option<u64>,
 }
 
 /// Strips trademark noise (`(R)`, `(TM)`, `®`, `™`) and collapses whitespace from a raw GPU model

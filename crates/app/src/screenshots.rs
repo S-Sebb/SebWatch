@@ -1586,7 +1586,8 @@ fn bars_stay_inside_their_cards() {
             let swap = format!("{},", crate::model::LABELS.swap);
             if !(label.starts_with("Memory,")
                 || label.starts_with(&swap)
-                || label.contains(" VRAM,"))
+                || label.contains(" VRAM,")
+                || label.contains(" Available Memory,"))
             {
                 continue;
             }

@@ -814,6 +814,8 @@ fn igpu_total(r: IgpuReading, vram: bool) -> Igpu {
         percent: r.usage.busy_percent as f32,
         whole_device: r.usage.whole_device,
         vram,
+        memory_used: r.memory_used,
+        memory_total: r.memory_total,
     }
 }
 

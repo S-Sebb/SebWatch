@@ -31,6 +31,13 @@ pub struct Device {
     /// Where the driver tells how busy the whole GPU is, compositor included; None where it
     /// doesn't (the busy % then sums the clients read).
     pub whole: Option<WholeSource>,
+    /// Total available GPU memory in bytes: `mem_info_vram_total` + `mem_info_gtt_total` where
+    /// sysfs exposes them (amdgpu), else half of system RAM (`MemTotal / 2`) as the shared/GTT
+    /// pool ceiling (i915/xe). `None` if neither could be read.
+    pub memory_total: Option<u64>,
+    /// Sysfs files whose values sum to whole-device GPU memory in use (`mem_info_vram_used`,
+    /// `mem_info_gtt_used` on amdgpu); empty where the driver doesn't expose them (i915/xe).
+    pub memory_used_sources: Vec<PathBuf>,
 }
 
 /// A sysfs file with the whole GPU's use.
@@ -85,6 +92,11 @@ impl WholeSource {
 /// The first Intel or AMD GPU under `drm_root` (`/sys/class/drm`), the one the firmware set up
 /// for the display (`boot_vga`) first. None without one.
 pub fn find_device(drm_root: &Path) -> Option<Device> {
+    find_device_in(drm_root, Path::new(super::PROC_ROOT))
+}
+
+/// Like [`find_device`], reading system memory fallback (`/proc/meminfo`) from `proc_root`.
+pub fn find_device_in(drm_root: &Path, proc_root: &Path) -> Option<Device> {
     let mut cards: Vec<_> = fs::read_dir(drm_root)
         .ok()?
         .flatten()
@@ -122,6 +134,8 @@ pub fn find_device(drm_root: &Path) -> Option<Device> {
                 name: None,
                 apu: false,
                 whole,
+                memory_total: None,
+                memory_used_sources: Vec::new(),
             },
         ))
     });
@@ -130,7 +144,65 @@ pub fn find_device(drm_root: &Path) -> Option<Device> {
     let (_, dev, amd, mut device) = found.min_by_key(|(boot, ..)| !*boot)?;
     device.name = super::pci_ids::lookup_sysfs(&dev);
     device.apu = amd && is_apu(&dev);
+    let (memory_total, memory_used_sources) = memory_info(&dev, proc_root);
+    device.memory_total = memory_total;
+    device.memory_used_sources = memory_used_sources;
     Some(device)
+}
+
+fn read_u64(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Reads the card's available GPU memory ceiling and paired whole-device usage sysfs files.
+///
+/// On `amdgpu`, sysfs exposes `mem_info_vram_total` (VRAM or APU carve-out) and
+/// `mem_info_gtt_total` (shared system RAM pool), alongside `mem_info_vram_used` and
+/// `mem_info_gtt_used`. On Intel `i915`/`xe`, integrated GPUs have no sysfs limit file and draw
+/// from shared system RAM up to Linux's default TTM/shmem pool ceiling (`MemTotal / 2`).
+fn memory_info(dev: &Path, proc_root: &Path) -> (Option<u64>, Vec<PathBuf>) {
+    let vram = read_u64(&dev.join("mem_info_vram_total"));
+    let gtt = read_u64(&dev.join("mem_info_gtt_total"));
+    if vram.is_some() || gtt.is_some() {
+        let sum = vram.unwrap_or(0).saturating_add(gtt.unwrap_or(0));
+        if sum > 0 {
+            let mut needed = Vec::new();
+            if vram.is_some() {
+                needed.push(dev.join("mem_info_vram_used"));
+            }
+            if gtt.is_some() {
+                needed.push(dev.join("mem_info_gtt_used"));
+            }
+            let used_sources = if needed.iter().all(|p| read_u64(p).is_some()) {
+                needed
+            } else {
+                Vec::new()
+            };
+            return (Some(sum), used_sources);
+        }
+    }
+    (half_system_ram(proc_root), Vec::new())
+}
+
+fn half_system_ram(proc_root: &Path) -> Option<u64> {
+    let meminfo = fs::read_to_string(proc_root.join("meminfo")).ok()?;
+    let total = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        .map(|kb| kb.saturating_mul(1024))?;
+    (total > 0).then_some(total / 2)
+}
+
+fn read_memory_used(sources: &[PathBuf]) -> Option<u64> {
+    if sources.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    for path in sources {
+        total = total.saturating_add(read_u64(path)?);
+    }
+    Some(total)
 }
 
 /// Whether the amdgpu card whose PCI device folder is `dev` (`/sys/class/drm/card1/device`) is
@@ -205,6 +277,8 @@ pub struct Sample {
     /// privileges is closed even to its own user (KWin, which has `CAP_SYS_NICE`).
     pub unreadable: BTreeSet<GroupKey>,
     whole: Option<Whole>,
+    /// Whole-device GPU memory in use in bytes, when sysfs exposes it (`amdgpu`).
+    pub memory_used: Option<u64>,
 }
 
 /// What one client said in its fdinfo, if it is a client of `pdev`.
@@ -300,6 +374,7 @@ impl Scanner {
         pids.sort_unstable();
         let mut sample = Sample {
             whole: device.whole.as_ref().and_then(WholeSource::read),
+            memory_used: read_memory_used(&device.memory_used_sources),
             ..Sample::default()
         };
         let mut seen = HashMap::new();
@@ -461,6 +536,8 @@ mod tests {
                 name: None,
                 apu: false,
                 whole: None,
+                memory_total: None,
+                memory_used_sources: Vec::new(),
             };
             Scanner::default().read(&self.0, uid, &device)
         }
@@ -612,5 +689,51 @@ mod tests {
         assert_eq!(source.read(), Some(Whole::IdleMs(9_198_586)));
         // No such file: the busy % falls back to the clients.
         assert_eq!(WholeSource::find(&card, "xe"), None);
+    }
+
+    #[test]
+    fn reads_amd_sysfs_memory_totals_and_usage_and_falls_back_to_half_ram_on_intel() {
+        let fx = Fixture::new("mem-total");
+        let proc = fx.0.join("proc");
+        fs::create_dir_all(&proc).unwrap();
+        // 16 GiB RAM -> half is 8 GiB.
+        fs::write(proc.join("meminfo"), "MemTotal:       16777216 kB\n").unwrap();
+
+        // AMD APU: 512 MiB carve-out + 7.5 GiB GTT = 8 GiB total, with matching *_used counters.
+        let amd_dev = fx.0.join("amd/device");
+        fs::create_dir_all(&amd_dev).unwrap();
+        let (vram_total, gtt_total) = (512u64 << 20, (7u64 << 30) + (512u64 << 20));
+        let (vram_used, gtt_used) = (128u64 << 20, 400u64 << 20);
+        fs::write(
+            amd_dev.join("mem_info_vram_total"),
+            format!("{vram_total}\n"),
+        )
+        .unwrap();
+        fs::write(amd_dev.join("mem_info_gtt_total"), format!("{gtt_total}\n")).unwrap();
+        fs::write(amd_dev.join("mem_info_vram_used"), format!("{vram_used}\n")).unwrap();
+        fs::write(amd_dev.join("mem_info_gtt_used"), format!("{gtt_used}\n")).unwrap();
+        let (total, used_sources) = memory_info(&amd_dev, &proc);
+        assert_eq!(total, Some(8 << 30));
+        assert_eq!(used_sources.len(), 2);
+        assert_eq!(read_memory_used(&used_sources), Some(528 << 20));
+
+        // Partial *_used (missing gtt_used): total is still read, whole-device used stays None.
+        fs::remove_file(amd_dev.join("mem_info_gtt_used")).unwrap();
+        let (total, used_sources) = memory_info(&amd_dev, &proc);
+        assert_eq!(total, Some(8 << 30));
+        assert!(used_sources.is_empty());
+        assert_eq!(read_memory_used(&used_sources), None);
+
+        // Intel i915/xe: no sysfs mem_info_* files -> half of system RAM (8 GiB), no used sources.
+        let intel_dev = fx.0.join("intel/device");
+        fs::create_dir_all(&intel_dev).unwrap();
+        let (total, used_sources) = memory_info(&intel_dev, &proc);
+        assert_eq!(total, Some(8 << 30));
+        assert!(used_sources.is_empty());
+
+        // Missing /proc/meminfo: gracefully returns None.
+        let (total, used_sources) = memory_info(&intel_dev, &fx.0.join("missing-proc"));
+        assert_eq!(total, None);
+        assert!(used_sources.is_empty());
     }
 }
