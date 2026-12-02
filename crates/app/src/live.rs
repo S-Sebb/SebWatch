@@ -320,6 +320,20 @@ impl Reader {
         parts.join(" · ")
     }
 
+    /// First startup reading: defers slow optional counter/device initializations (Windows PDH
+    /// disk and DXGI/PDH GPU queries, whose rates need two samples anyway) so the first frame can
+    /// render immediately; subsequent [`read`](Self::read) calls initialize them in the background.
+    pub fn read_initial(
+        &mut self,
+        interval: Duration,
+        expanded: &HashSet<String>,
+    ) -> io::Result<Snapshot> {
+        self.host.set_defer_slow_init(true);
+        let result = self.read(interval, expanded);
+        self.host.set_defer_slow_init(false);
+        result
+    }
+
     /// `expanded` holds the keys of the apps whose processes are shown.
     pub fn read(&mut self, interval: Duration, expanded: &HashSet<String>) -> io::Result<Snapshot> {
         if !self.host.capabilities().splits_by_app {

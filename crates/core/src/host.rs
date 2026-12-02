@@ -21,6 +21,11 @@ pub trait Host {
 
     fn capabilities(&self) -> Capabilities;
 
+    /// Opt-in startup fast path: while `defer` is true, skip expensive optional counter/device
+    /// initializations whose rates require two samples anyway (such as Windows PDH disk and
+    /// DXGI/PDH GPU queries) so the initial reading finishes quickly.
+    fn set_defer_slow_init(&mut self, _defer: bool) {}
+
     /// Memory split by app; see [`MemorySnapshot`].
     fn memory(&mut self) -> io::Result<MemorySnapshot>;
 
