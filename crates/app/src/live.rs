@@ -15,7 +15,8 @@ use sebwatch_core::net;
 use crate::model::{App, Closed, DiskRate, Exited, Igpu, Part, Snapshot, Unreadable};
 
 type AppDiskSnapshot = (Instant, BTreeMap<GroupKey, (u64, u64)>);
-type PhysicalDiskSnapshot = (Instant, HashMap<String, (u64, u64)>);
+type PhysicalDiskSnapshot = (Instant, Vec<DiskCounter>);
+type SysNetSnapshot = (Instant, BTreeMap<String, (u64, u64)>);
 
 pub struct Reader {
     host: Native,
@@ -25,10 +26,10 @@ pub struct Reader {
     /// tolerated transient helper outage (`Counters::cached`) doesn't advance the baseline
     /// timestamp and cause a rate spike on recovery.
     last_app_disk: Option<AppDiskSnapshot>,
-    /// The last per-physical-disk counters, for the multi-disk Disk tile.
+    /// The last fresh per-physical-disk counters and timestamp, for the multi-disk Disk tile.
     last_disks: Option<PhysicalDiskSnapshot>,
-    /// The last system-wide network counters `(rx_bytes, tx_bytes)`, for the Network tile.
-    last_sys_net: Option<(Instant, (u64, u64))>,
+    /// The last fresh per-interface network counters `(rx_bytes, tx_bytes)`, for the Network tile.
+    last_sys_net: Option<SysNetSnapshot>,
     /// The last process sample of each expanded app, for its processes' CPU.
     drills: HashMap<String, (Instant, ProcessSample)>,
     cores: u32,
@@ -221,66 +222,90 @@ fn apply_app_disk_rates(
     *last_app_disk = Some((now, cur));
 }
 
-/// Computes system-wide `(down_bytes_per_s, up_bytes_per_s)` from cumulative interface counters.
-/// Returns `None` on the very first reading (establishing the baseline) or on a read failure.
+/// Computes system-wide `(down_bytes_per_s, up_bytes_per_s)` from per-interface cumulative
+/// counters. Returns `Some((0, 0))` on the very first valid reading (establishing the baseline
+/// without flashing "Network unavailable"), baselines newly appearing interfaces at zero so
+/// reconnects or fallback changes never spike by lifetime counters, and preserves the baseline
+/// timestamp on transient read failures (`None`) so recovery divides by the full elapsed interval.
 fn sys_net_step(
-    last: &mut Option<(Instant, (u64, u64))>,
-    sample: Option<(u64, u64)>,
+    last: &mut Option<SysNetSnapshot>,
+    sample: Option<BTreeMap<String, (u64, u64)>>,
     now: Instant,
 ) -> Option<(u64, u64)> {
-    let Some((rx, tx)) = sample else {
-        *last = None;
-        return None;
+    let cur = sample?;
+    let rate = match last.as_ref() {
+        Some((then, prev)) => {
+            let secs = now.saturating_duration_since(*then).as_secs_f64();
+            if secs > 0.0 {
+                let (mut rx_delta, mut tx_delta) = (0u64, 0u64);
+                for (iface, &(rx, tx)) in &cur {
+                    if let Some(&(prev_rx, prev_tx)) = prev.get(iface) {
+                        rx_delta = rx_delta.saturating_add(rx.saturating_sub(prev_rx));
+                        tx_delta = tx_delta.saturating_add(tx.saturating_sub(prev_tx));
+                    }
+                }
+                (
+                    (rx_delta as f64 / secs) as u64,
+                    (tx_delta as f64 / secs) as u64,
+                )
+            } else {
+                (0, 0)
+            }
+        }
+        None => (0, 0),
     };
-    let rate = last.and_then(|(then, (prev_rx, prev_tx))| {
-        let secs = now.saturating_duration_since(then).as_secs_f64();
-        (secs > 0.0).then(|| {
-            (
-                (rx.saturating_sub(prev_rx) as f64 / secs) as u64,
-                (tx.saturating_sub(prev_tx) as f64 / secs) as u64,
-            )
-        })
-    });
-    *last = Some((now, (rx, tx)));
-    rate
+    *last = Some((now, cur));
+    Some(rate)
 }
 
 /// Computes per-physical-disk `(read + write)` bytes/s from cumulative disk counters. The first
-/// reading of a disk reports `0` bytes/s while preserving its label; a read failure clears state.
+/// reading of a disk reports `0` bytes/s while preserving its label. On a transient read failure
+/// (`None`), keeps `last`'s baseline timestamp and counters untouched and emits `0` bytes/s for
+/// the previously known disks so recovery divides accumulated bytes by the full elapsed interval.
 fn disk_rates_step(
     last: &mut Option<PhysicalDiskSnapshot>,
     sample: Option<Vec<DiskCounter>>,
     now: Instant,
 ) -> Vec<DiskRate> {
     let Some(counters) = sample else {
-        *last = None;
-        return Vec::new();
+        return last
+            .as_ref()
+            .map(|(_, prev)| {
+                prev.iter()
+                    .map(|c| DiskRate {
+                        id: c.id.clone(),
+                        label: c.label.clone(),
+                        bytes_per_s: 0,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     };
     let prev = last.as_ref();
-    let mut cur_map = HashMap::with_capacity(counters.len());
-    let mut rates = Vec::with_capacity(counters.len());
-    for c in counters {
-        let bytes_per_s = prev
-            .and_then(|(then, map)| {
-                let secs = now.saturating_duration_since(*then).as_secs_f64();
-                let &(prev_r, prev_w) = map.get(&c.id)?;
-                (secs > 0.0).then(|| {
-                    let delta = c
-                        .read_bytes
-                        .saturating_sub(prev_r)
-                        .saturating_add(c.write_bytes.saturating_sub(prev_w));
-                    (delta as f64 / secs) as u64
+    let rates = counters
+        .iter()
+        .map(|c| {
+            let bytes_per_s = prev
+                .and_then(|(then, prev_list)| {
+                    let secs = now.saturating_duration_since(*then).as_secs_f64();
+                    let p = prev_list.iter().find(|p| p.id == c.id)?;
+                    (secs > 0.0).then(|| {
+                        let delta = c
+                            .read_bytes
+                            .saturating_sub(p.read_bytes)
+                            .saturating_add(c.write_bytes.saturating_sub(p.write_bytes));
+                        (delta as f64 / secs) as u64
+                    })
                 })
-            })
-            .unwrap_or(0);
-        cur_map.insert(c.id.clone(), (c.read_bytes, c.write_bytes));
-        rates.push(DiskRate {
-            id: c.id,
-            label: c.label,
-            bytes_per_s,
-        });
-    }
-    *last = Some((now, cur_map));
+                .unwrap_or(0);
+            DiskRate {
+                id: c.id.clone(),
+                label: c.label.clone(),
+                bytes_per_s,
+            }
+        })
+        .collect();
+    *last = Some((now, counters));
     rates
 }
 
@@ -446,8 +471,10 @@ impl Reader {
         } = self.read_gpu(interval);
         let igpu = self.host.igpu();
         let igpu_vram = vram_of_igpu(gpu.is_some() || asleep || unavailable, igpu.as_ref());
-        let disks = disk_rates_step(&mut self.last_disks, self.host.disks(), now);
-        let sys_net_per_s = sys_net_step(&mut self.last_sys_net, self.host.system_net(), now);
+        let disks_now = if cfg!(windows) { now } else { Instant::now() };
+        let disks = disk_rates_step(&mut self.last_disks, self.host.disks(), disks_now);
+        let net_now = Instant::now();
+        let sys_net_per_s = sys_net_step(&mut self.last_sys_net, self.host.system_net(), net_now);
         // Read after `net` and `cpu_io`: on Windows, `app_disk` follows whether the ETW helper
         // answered this refresh.
         let capabilities = self.host.capabilities();
@@ -662,8 +689,10 @@ impl Reader {
         } = self.read_gpu(interval);
         let igpu = self.host.igpu();
         let igpu_vram = vram_of_igpu(gpu.is_some() || asleep || unavailable, igpu.as_ref());
-        let disks = disk_rates_step(&mut self.last_disks, self.host.disks(), taken);
-        let sys_net_per_s = sys_net_step(&mut self.last_sys_net, self.host.system_net(), taken);
+        let disks_now = if cfg!(windows) { taken } else { Instant::now() };
+        let disks = disk_rates_step(&mut self.last_disks, self.host.disks(), disks_now);
+        let net_now = Instant::now();
+        let sys_net_per_s = sys_net_step(&mut self.last_sys_net, self.host.system_net(), net_now);
         Ok(Snapshot {
             taken,
             ram_total: totals.total,
@@ -985,37 +1014,76 @@ mod tests {
     }
 
     #[test]
-    fn sys_net_step_handles_first_read_rates_wrap_and_failure() {
+    fn sys_net_step_handles_first_read_reconnects_wrap_and_transient_failure() {
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(2);
         let t2 = t0 + Duration::from_secs(4);
         let t3 = t0 + Duration::from_secs(6);
+        let t4 = t0 + Duration::from_secs(8);
+        let t5 = t0 + Duration::from_secs(10);
         let mut last = None;
+        let sample = |entries: &[(&str, (u64, u64))]| -> BTreeMap<String, (u64, u64)> {
+            entries.iter().map(|&(k, v)| (k.into(), v)).collect()
+        };
 
-        // First reading establishes baseline -> None.
-        assert_eq!(sys_net_step(&mut last, Some((10_000, 2_000)), t0), None);
-        // Normal delta over 2 s -> (4000 B/s down, 500 B/s up).
+        // First valid reading establishes baseline and reports Some((0, 0)), not None.
         assert_eq!(
-            sys_net_step(&mut last, Some((18_000, 3_000)), t1),
-            Some((4_000, 500))
-        );
-        // Counter wrap / interface reset -> saturating_sub yields 0 instead of underflow.
-        assert_eq!(
-            sys_net_step(&mut last, Some((1_000, 100)), t2),
+            sys_net_step(&mut last, Some(sample(&[("eth0", (10_000, 2_000))])), t0),
             Some((0, 0))
         );
-        // Read failure clears baseline -> None, and the next reading re-baselines at None.
-        assert_eq!(sys_net_step(&mut last, None, t3), None);
+        // Normal delta over 2 s -> (4000 B/s down, 500 B/s up).
         assert_eq!(
-            sys_net_step(&mut last, Some((5_000, 500)), t3 + Duration::from_secs(2)),
-            None
+            sys_net_step(&mut last, Some(sample(&[("eth0", (18_000, 3_000))])), t1),
+            Some((4_000, 500))
+        );
+        // A reconnecting or newly appearing interface with 40 GB lifetime counters must not spike:
+        // only interfaces present in the previous sample contribute to the delta.
+        assert_eq!(
+            sys_net_step(
+                &mut last,
+                Some(sample(&[
+                    ("eth0", (20_000, 4_000)),
+                    ("wlan0", (40_000_000_000, 10_000_000_000)),
+                ])),
+                t2
+            ),
+            Some((1_000, 500))
+        );
+        // On the next tick, wlan0 is now baselined and contributes its normal delta; eth0 reset
+        // saturates cleanly at 0 instead of underflowing.
+        assert_eq!(
+            sys_net_step(
+                &mut last,
+                Some(sample(&[
+                    ("eth0", (1_000, 100)),
+                    ("wlan0", (40_000_006_000, 10_000_002_000)),
+                ])),
+                t3
+            ),
+            Some((3_000, 1_000))
+        );
+        // Transient read failure returns None while preserving the t3 baseline timestamp so
+        // recovery at t5 (4 s later) divides accumulated bytes by 4 s rather than 2 s.
+        assert_eq!(sys_net_step(&mut last, None, t4), None);
+        assert_eq!(
+            sys_net_step(
+                &mut last,
+                Some(sample(&[
+                    ("eth0", (5_000, 900)),
+                    ("wlan0", (40_000_010_000, 10_000_002_000)),
+                ])),
+                t5
+            ),
+            Some((2_000, 200))
         );
     }
 
     #[test]
-    fn disk_rates_step_computes_per_disk_rates_and_handles_resets() {
+    fn disk_rates_step_computes_per_disk_rates_and_preserves_baseline_across_transient_failure() {
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(2);
+        let t2 = t0 + Duration::from_secs(4);
+        let t3 = t0 + Duration::from_secs(6);
         let mut last = None;
         let d = |id: &str, label: &str, r, w| DiskCounter {
             id: id.into(),
@@ -1023,6 +1091,9 @@ mod tests {
             read_bytes: r,
             write_bytes: w,
         };
+        // Transient None before any baseline exists -> empty.
+        assert!(disk_rates_step(&mut last, None, t0).is_empty());
+
         let first = disk_rates_step(
             &mut last,
             Some(vec![
@@ -1048,6 +1119,29 @@ mod tests {
         );
         assert_eq!(second[0].bytes_per_s, 3000);
         assert_eq!(second[1].bytes_per_s, 1000);
+
+        // Failed PDH collect at t2 emits 0 B/s for the previously known disks while keeping t1's
+        // baseline intact; recovery at t3 (4 s after t1) divides the full 4 s delta by 4 s.
+        let missed = disk_rates_step(&mut last, None, t2);
+        assert_eq!(
+            missed
+                .iter()
+                .map(|r| (r.label.as_str(), r.bytes_per_s))
+                .collect::<Vec<_>>(),
+            [("/", 0), ("Storage", 0)]
+        );
+        let recovered = disk_rates_step(
+            &mut last,
+            Some(vec![
+                d("nvme0n1", "/", 13_000, 6_500),
+                d("nvme1n1", "Storage", 6_000, 0),
+            ]),
+            t3,
+        );
+        // nvme0n1: (8000 read + 4000 write) / 4 s = 3000 B/s (not 6000 B/s).
+        assert_eq!(recovered[0].bytes_per_s, 3000);
+        // nvme1n1: 4000 read / 4 s = 1000 B/s (not 2000 B/s).
+        assert_eq!(recovered[1].bytes_per_s, 1000);
     }
 
     #[test]

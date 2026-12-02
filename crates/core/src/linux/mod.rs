@@ -12,7 +12,7 @@ pub mod nvidia;
 pub mod pci_ids;
 pub mod processes;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -189,7 +189,7 @@ impl Host for Linux {
         net::cgroup_id(&cgroup_root().join(group.as_os_str()))
     }
 
-    fn system_net(&mut self) -> Option<(u64, u64)> {
+    fn system_net(&mut self) -> Option<BTreeMap<String, (u64, u64)>> {
         net::system_net()
     }
 

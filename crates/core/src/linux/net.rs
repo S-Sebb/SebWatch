@@ -1,6 +1,7 @@
 //! The Linux side of the network helper (`crates/net`): its socket, and the cgroup ids its
 //! counters are keyed by.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::FromRawFd;
@@ -75,21 +76,25 @@ pub fn cgroup_id(dir: &Path) -> Option<u64> {
     fs::metadata(dir).ok().map(|m| m.ino())
 }
 
-/// System-wide cumulative `(rx_bytes, tx_bytes)` read from `/proc/net/dev` without requiring the
-/// privileged helper.
+/// Per-interface cumulative `(rx_bytes, tx_bytes)` read from `/proc/net/dev` without requiring
+/// the privileged helper.
 ///
-/// Sums non-loopback hardware NICs (those with `/sys/class/net/<iface>/device`) to avoid
+/// Keeps non-loopback hardware NICs (those with `/sys/class/net/<iface>/device`) to avoid
 /// double-counting virtual overlays (bridges, docker, veth, virbr, tun, wireguard). Falls back
-/// to summing all non-`lo` interfaces when none have a `device` entry (e.g. inside a container or
-/// paravirtualized VM).
-pub fn system_net() -> Option<(u64, u64)> {
+/// to all non-`lo` interfaces when none have a `device` entry (e.g. inside a container or
+/// paravirtualized VM). Returning per-interface counters lets callers subtract per interface so
+/// hot-unplugging a NIC or falling back never injects a lifetime-counter spike.
+pub fn system_net() -> Option<BTreeMap<String, (u64, u64)>> {
     read_system_net(Path::new("/proc/net/dev"), Path::new("/sys/class/net"))
 }
 
-fn read_system_net(proc_net_dev: &Path, sys_class_net: &Path) -> Option<(u64, u64)> {
+fn read_system_net(
+    proc_net_dev: &Path,
+    sys_class_net: &Path,
+) -> Option<BTreeMap<String, (u64, u64)>> {
     let text = fs::read_to_string(proc_net_dev).ok()?;
     let ifaces = parse_proc_net_dev(&text);
-    Some(sum_interfaces(&ifaces, |iface| {
+    Some(select_interfaces(&ifaces, |iface| {
         sys_class_net.join(iface).join("device").exists()
     }))
 }
@@ -112,9 +117,12 @@ pub(crate) fn parse_proc_net_dev(text: &str) -> Vec<(String, u64, u64)> {
         .collect()
 }
 
-/// Sums `(rx, tx)` over non-`lo` interfaces that satisfy `has_device` (physical NICs), falling
-/// back to all non-`lo` interfaces if none satisfy `has_device`.
-fn sum_interfaces(ifaces: &[(String, u64, u64)], has_device: impl Fn(&str) -> bool) -> (u64, u64) {
+/// Selects non-`lo` interfaces that satisfy `has_device` (physical NICs), falling back to all
+/// non-`lo` interfaces if none satisfy `has_device`.
+fn select_interfaces(
+    ifaces: &[(String, u64, u64)],
+    has_device: impl Fn(&str) -> bool,
+) -> BTreeMap<String, (u64, u64)> {
     let non_lo: Vec<&(String, u64, u64)> =
         ifaces.iter().filter(|(name, _, _)| name != "lo").collect();
     let hw: Vec<&(String, u64, u64)> = non_lo
@@ -125,9 +133,8 @@ fn sum_interfaces(ifaces: &[(String, u64, u64)], has_device: impl Fn(&str) -> bo
     let chosen = if hw.is_empty() { non_lo } else { hw };
     chosen
         .into_iter()
-        .fold((0u64, 0u64), |(rx, tx), (_, r, t)| {
-            (rx.saturating_add(*r), tx.saturating_add(*t))
-        })
+        .map(|(name, rx, tx)| (name.clone(), (*rx, *tx)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -161,22 +168,23 @@ tailscale0: 12345     20    0    0    0     0          0         0    54321     
     fn prefers_hardware_interfaces_and_falls_back_to_non_loopback() {
         let ifaces = parse_proc_net_dev(SAMPLE_NET_DEV);
         // Hardware NICs present: excludes lo, docker0, tailscale0.
-        let sum = sum_interfaces(&ifaces, |name| {
+        let selected = select_interfaces(&ifaces, |name| {
             matches!(name, "ens6f0np0" | "ens6f1np1" | "wlp2s0")
         });
         assert_eq!(
-            sum,
-            (12_049_392_552_022 + 500_000, 8_655_387_251_598 + 200_000)
+            selected,
+            BTreeMap::from([
+                ("ens6f0np0".into(), (0, 0)),
+                ("ens6f1np1".into(), (12_049_392_552_022, 8_655_387_251_598)),
+                ("wlp2s0".into(), (500_000, 200_000)),
+            ])
         );
 
         // Container/VM with no `/sys/class/net/<iface>/device`: falls back to all non-lo.
-        let fallback = sum_interfaces(&ifaces, |_| false);
-        assert_eq!(
-            fallback,
-            (
-                12_049_392_552_022 + 500_000 + 99_999 + 12_345,
-                8_655_387_251_598 + 200_000 + 88_888 + 54_321
-            )
-        );
+        let fallback = select_interfaces(&ifaces, |_| false);
+        assert_eq!(fallback.len(), 5);
+        assert!(!fallback.contains_key("lo"));
+        assert_eq!(fallback["docker0"], (99_999, 88_888));
+        assert_eq!(fallback["tailscale0"], (12_345, 54_321));
     }
 }

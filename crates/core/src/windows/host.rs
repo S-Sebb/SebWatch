@@ -1,7 +1,7 @@
 //! The Windows [`Host`]: it keeps the last process table and its grouping, and what doesn't change
 //! while a process runs (its image path and package) by PID and start.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use crate::model::{
 use crate::net;
 
 use super::apps::{self, Extra, Service};
-use super::cpu::{self, Cpu, DiskSample};
+use super::cpu::{self, Cpu};
 use super::gpu::{self, Adapter, Card, GpuQuery};
 use super::memory::{self, Counters, Performance};
 use super::naming;
@@ -40,15 +40,16 @@ pub struct Windows {
     cpu: Cpu,
     /// The disks' byte counts: without them the Disk tile is unavailable.
     disk: Lazy<Query>,
-    /// The last disk counters read (`_Total` and per physical disk).
-    disk_read: Option<DiskSample>,
+    /// The last `_Total` disk counters read, for `whole_cpu_io` fallback.
+    disk_read: Option<(u64, u64)>,
     /// While true (initial startup reading only), skip slow PDH disk and DXGI/PDH GPU init.
     defer_slow_init: bool,
     /// Whole-system CPU (`GetSystemTimes`) and PDH disk captured alongside `refresh()` so a
     /// subsequent ETW named-pipe wait cannot skew their timestamp relative to `cpu_now`.
     whole_cpu_io: Option<CpuIo>,
-    /// Per-disk snapshot captured alongside `whole_cpu_io` in the same PDH collect.
-    disks_this_refresh: Option<Vec<DiskCounter>>,
+    /// Fresh per-disk snapshot captured alongside `whole_cpu_io` in the same PDH collect:
+    /// outer `Some` = already attempted this refresh, inner `None` = deferred or PDH failed.
+    disks_this_refresh: Option<Option<Vec<DiskCounter>>>,
     /// Per-app and per-process disk and network counters from the `SebWatchHelper` ETW service.
     etw: EtwTracker,
     /// Tracks whether `etw` was already read in this refresh by `cpu_io` or `net` so whichever
@@ -176,14 +177,21 @@ impl Windows {
     }
 
     fn sample_whole_cpu_io(&mut self) -> Option<CpuIo> {
-        let sample = if self.defer_slow_init {
+        let disk = if self.defer_slow_init {
+            self.disks_this_refresh = Some(None);
             None
         } else {
-            let read = self.disk.get(cpu::disk_query).and_then(cpu::disk_sample);
-            cpu::disk_sample_or_last(read, &mut self.disk_read)
+            match self.disk.get(cpu::disk_query).and_then(cpu::disk_sample) {
+                Ok(sample) => {
+                    self.disks_this_refresh = Some(Some(sample.disks));
+                    cpu::disk_or_last(Ok(sample.total), &mut self.disk_read)
+                }
+                Err(e) => {
+                    self.disks_this_refresh = Some(None);
+                    cpu::disk_or_last(Err(e), &mut self.disk_read)
+                }
+            }
         };
-        self.disks_this_refresh = sample.as_ref().map(|s| s.disks.clone());
-        let disk = sample.map(|s| s.total);
         cpu::busy().ok().map(|busy| cpu::cpu_io(busy, disk))
     }
 
@@ -531,19 +539,22 @@ impl Host for Windows {
         self.etw.net_id(group)
     }
 
-    fn system_net(&mut self) -> Option<(u64, u64)> {
+    fn system_net(&mut self) -> Option<BTreeMap<String, (u64, u64)>> {
         win_net::system_net()
     }
 
     fn disks(&mut self) -> Option<Vec<DiskCounter>> {
-        if let Some(disks) = self.disks_this_refresh.take() {
-            return Some(disks);
+        if let Some(sampled) = self.disks_this_refresh.take() {
+            return sampled;
         }
         if self.defer_slow_init {
             return None;
         }
-        let read = self.disk.get(cpu::disk_query).and_then(cpu::disk_sample);
-        cpu::disk_sample_or_last(read, &mut self.disk_read).map(|s| s.disks)
+        self.disk
+            .get(cpu::disk_query)
+            .and_then(cpu::disk_sample)
+            .ok()
+            .map(|s| s.disks)
     }
 
     fn mounts() -> Vec<Mount> {

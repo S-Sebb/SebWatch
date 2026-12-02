@@ -98,30 +98,36 @@ pub struct DiskSample {
 
 /// Turns raw `(instance, bytes)` arrays from `\PhysicalDisk(*)\Disk Read/Write Bytes/sec` into
 /// `_Total` and per-physical-disk counters, sorted with `C:` first then by disk number.
+///
+/// Only instances whose read AND write channels were both validly read are kept, so a partial
+/// PDH collect never defaults one side to `0` and distorts the delta.
 pub fn parse_pdh_disks(reads: &[(String, i64)], writes: &[(String, i64)]) -> Option<DiskSample> {
-    let mut by_instance: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut by_instance: BTreeMap<String, (Option<u64>, Option<u64>)> = BTreeMap::new();
     for (name, v) in reads {
-        by_instance.entry(name.clone()).or_default().0 = (*v).max(0) as u64;
+        by_instance.entry(name.clone()).or_default().0 = Some((*v).max(0) as u64);
     }
     for (name, v) in writes {
-        by_instance.entry(name.clone()).or_default().1 = (*v).max(0) as u64;
+        by_instance.entry(name.clone()).or_default().1 = Some((*v).max(0) as u64);
     }
-    if by_instance.is_empty() {
-        return None;
-    }
-    let total_entry = by_instance.remove("_Total");
+    let total_entry = by_instance
+        .remove("_Total")
+        .and_then(|(r, w)| Some((r?, w?)));
     let mut disks: Vec<DiskCounter> = by_instance
         .into_iter()
-        .map(|(id, (read_bytes, write_bytes))| {
+        .filter_map(|(id, (r, w))| {
+            let (read_bytes, write_bytes) = (r?, w?);
             let label = parse_pdh_disk_label(&id);
-            DiskCounter {
+            Some(DiskCounter {
                 id,
                 label,
                 read_bytes,
                 write_bytes,
-            }
+            })
         })
         .collect();
+    if total_entry.is_none() && disks.is_empty() {
+        return None;
+    }
     disks.sort_by_key(|d| {
         let is_c = d.label.eq_ignore_ascii_case("C:");
         let idx =
@@ -180,17 +186,6 @@ pub fn disk_or_last(
         *last = Some(read);
     }
     *last
-}
-
-/// Same fallback semantics for per-disk PDH samples.
-pub fn disk_sample_or_last(
-    read: io::Result<DiskSample>,
-    last: &mut Option<DiskSample>,
-) -> Option<DiskSample> {
-    if let Ok(read) = read {
-        *last = Some(read);
-    }
-    last.clone()
 }
 
 /// Seconds since the Unix epoch of a FILETIME (100 ns since 1601).
@@ -401,5 +396,15 @@ mod tests {
         assert_eq!(reordered.total, (30, 3));
         assert_eq!(reordered.disks[0].label, "C:");
         assert_eq!(reordered.disks[1].label, "D:");
+
+        // Partial instance missing either read or write channel is omitted so deltas aren't skewed.
+        let partial = parse_pdh_disks(
+            &[("0 C:".into(), 100), ("1 D:".into(), 50)],
+            &[("0 C:".into(), 200), ("2 E:".into(), 75)],
+        )
+        .unwrap();
+        assert_eq!(partial.disks.len(), 1);
+        assert_eq!(partial.disks[0].label, "C:");
+        assert_eq!(partial.total, (100, 200));
     }
 }

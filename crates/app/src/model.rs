@@ -77,7 +77,7 @@ pub struct Snapshot {
     /// Per-physical-disk throughput in stable device/mount order, for the multi-disk Disk tile.
     pub disks: Vec<DiskRate>,
     /// System-wide network `(down_bytes_per_s, up_bytes_per_s)` read without requiring the
-    /// privileged helper; `None` on the very first reading or on read failure.
+    /// privileged helper; `Some((0, 0))` on the first valid reading, `None` only on read failure.
     pub sys_net_per_s: Option<(u64, u64)>,
     /// The version of the network helper that answered (`sebwatch-net`), empty when it didn't
     /// say; None when none did. With one, the Download and Upload columns show.
@@ -1819,9 +1819,10 @@ fn disk_tile(s: &Snapshot, history: &History) -> Tile {
     }
 }
 
-/// Picks the two physical disks to display when a machine has two or more: for 3+ disks, the two
-/// most active over the last 60 s (by peak bytes/s), breaking ties by device/mount order so `/`
-/// or `C:` stays first when all are idle.
+/// Picks the two physical disks to display when a machine has two or more: for 3+ disks, selects
+/// the two most active over the last 60 s (by peak bytes/s, breaking ties by device/mount order),
+/// then returns the chosen pair in their original device/mount order so labels and series colors
+/// do not swap back and forth when relative speeds cross.
 fn pick_two_disks<'a>(disks: &'a [DiskRate], history: &History) -> (&'a DiskRate, &'a DiskRate) {
     if disks.len() == 2 {
         return (&disks[0], &disks[1]);
@@ -1832,7 +1833,9 @@ fn pick_two_disks<'a>(disks: &'a [DiskRate], history: &History) -> (&'a DiskRate
         .map(|(i, d)| (i, d, history.disk_peak(&d.id).max(d.bytes_per_s as f32)))
         .collect();
     ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    (ranked[0].1, ranked[1].1)
+    let mut top = [ranked[0], ranked[1]];
+    top.sort_by_key(|(i, _, _)| *i);
+    (top[0].1, top[1].1)
 }
 
 fn network_tile(s: &Snapshot, history: &History) -> Tile {
@@ -2218,7 +2221,8 @@ mod tests {
         );
 
         // 3+ physical disks: all idle -> ties break by device/mount order (`/` and `ssd1` first);
-        // once `ssd2` bursts, `ssd2` and `/` are shown.
+        // once `ssd2` bursts, `/` and `ssd2` are chosen and stay in stable device/mount order even
+        // when their relative speeds cross (no label/color thrashing).
         let start = Instant::now();
         let mut view = View::default();
         let make3 = |offset_secs, r0, r1, r2| {
@@ -2249,13 +2253,22 @@ mod tests {
             ("/", "ssd1")
         );
 
-        let active = view.update(make3(2, 5 << 20, 0, 20 << 20));
+        let ssd2_faster = view.update(make3(2, 5 << 20, 0, 20 << 20));
         assert_eq!(
             (
-                active.tiles[2].unit.as_str(),
-                active.tiles[2].unit2.as_str()
+                ssd2_faster.tiles[2].unit.as_str(),
+                ssd2_faster.tiles[2].unit2.as_str()
             ),
-            ("ssd2", "/")
+            ("/", "ssd2")
+        );
+
+        let root_faster = view.update(make3(4, 30 << 20, 0, 10 << 20));
+        assert_eq!(
+            (
+                root_faster.tiles[2].unit.as_str(),
+                root_faster.tiles[2].unit2.as_str()
+            ),
+            ("/", "ssd2")
         );
     }
 
