@@ -17,6 +17,7 @@ use crate::net;
 
 use super::apps::{self, Extra, Service};
 use super::cpu::{self, Cpu};
+use super::disk;
 use super::gpu::{self, Adapter, Card, GpuQuery};
 use super::memory::{self, Counters, Performance};
 use super::naming;
@@ -562,11 +563,11 @@ impl Host for Windows {
     }
 
     fn mounts() -> Vec<Mount> {
-        Vec::new()
+        disk::mounts()
     }
 
-    fn scan(_root: &Path, _progress: &Progress) -> Option<(Folder, Space)> {
-        None
+    fn scan(root: &Path, progress: &Progress) -> Option<(Folder, Space)> {
+        disk::scan(root, progress)
     }
 }
 
