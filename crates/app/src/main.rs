@@ -8,6 +8,7 @@ mod disk;
 mod ending;
 mod frame;
 mod history;
+mod i18n;
 mod icons;
 mod live;
 mod model;
@@ -52,6 +53,7 @@ thread_local! {
     static ENDING: RefCell<Ending> = RefCell::new(Ending {
         system: ending::System::new(),
         last: None,
+        strip: None,
         watch: slint::Timer::default(),
     });
 }
@@ -60,7 +62,26 @@ thread_local! {
 struct Ending {
     system: ending::System,
     last: Option<Ended>,
+    strip: Option<StripState>,
     watch: slint::Timer,
+}
+
+enum StripState {
+    StillRunning,
+    Failed {
+        kill: bool,
+        name: String,
+        why: ending::EndError,
+    },
+}
+
+impl StripState {
+    fn text(&self) -> String {
+        match self {
+            StripState::StillRunning => i18n::still_running_after_end(END_GRACE.as_secs()),
+            StripState::Failed { kill, name, why } => i18n::end_failed(*kill, name, &why.message()),
+        }
+    }
 }
 
 struct Ended {
@@ -85,12 +106,13 @@ fn offer(window: &MainWindow, selected: Option<model::Selected>) {
         _ => "".into(),
     });
     window.set_nothing(match plan {
-        Some(Err(why)) => why.into(),
+        Some(Err(why)) => why.message().into(),
         _ => "".into(),
     });
     // The news is about one row: it goes when the selection moves on.
     if window.get_strip_key() != key.as_str() {
         window.set_strip("".into());
+        ENDING.with_borrow_mut(|e| e.strip = None);
     }
 }
 
@@ -111,6 +133,7 @@ fn end(window: &MainWindow, kill: bool) {
     match done {
         Ok(plan) => {
             window.set_strip("".into());
+            ENDING.with_borrow_mut(|e| e.strip = None);
             VIEW.with_borrow_mut(|view| {
                 view.note(&selected.key, model::Note::Ending);
                 show(window, view.render());
@@ -135,16 +158,14 @@ fn end(window: &MainWindow, kill: bool) {
             });
         }
         Err(why) => {
-            let verb = if kill { "kill" } else { "end" };
-            window.set_strip(
-                format!(
-                    "Could not {verb} {}: {}.",
-                    selected.name,
-                    why.trim_end_matches('.')
-                )
-                .into(),
-            );
+            let strip = StripState::Failed {
+                kill,
+                name: selected.name,
+                why,
+            };
+            window.set_strip(strip.text().into());
             window.set_strip_error(true);
+            ENDING.with_borrow_mut(|e| e.strip = Some(strip));
         }
     }
 }
@@ -171,11 +192,15 @@ fn watch(window: &MainWindow) {
         VIEW.with_borrow_mut(|view| view.note(&key, note));
     }
     if window.get_strip_key() == key.text().as_str() {
-        window.set_strip(match gone {
-            true => "".into(),
-            false => format!("Still running {} s after End.", END_GRACE.as_secs()).into(),
-        });
+        let strip = (!gone).then_some(StripState::StillRunning);
+        window.set_strip(
+            strip
+                .as_ref()
+                .map_or(String::new(), StripState::text)
+                .into(),
+        );
         window.set_strip_error(false);
+        ENDING.with_borrow_mut(|e| e.strip = strip);
     }
     VIEW.with_borrow_mut(|view| show(window, view.render()));
 }
@@ -368,6 +393,7 @@ fn setup(
     ENDING.with_borrow_mut(|e| {
         e.system = system;
         e.last = None;
+        e.strip = None;
         e.watch.stop();
     });
     VIEW.with_borrow_mut(|view| view.sort = sort);
@@ -532,7 +558,7 @@ fn launch(window: &MainWindow, job: disk::Job) {
             window,
             path_of_failed,
             id,
-            disk::Ended::Failed(format!("Can't start the scan: {error}.")),
+            disk::Ended::Failed(disk::ScanError::StartScan(error.to_string())),
         ),
     }
 }
@@ -718,6 +744,27 @@ fn main() {
     }
 }
 
+/// Applies a newly selected language across the entire live UI immediately without restarting.
+fn apply_language(window: &MainWindow, choice: LanguageChoice) {
+    i18n::apply(window, choice);
+    ENDING.with_borrow(|e| {
+        if let Some(strip) = &e.strip
+            && !window.get_strip().is_empty()
+        {
+            window.set_strip(strip.text().into());
+        }
+    });
+    VIEW.with_borrow_mut(|view| {
+        if view.has_snapshot() {
+            show(window, view.render());
+        }
+    });
+    show_disk(window);
+    version::refresh_language(window);
+    net_helper::refresh_language(window);
+    platform::shell::refresh_language(window);
+}
+
 fn run() -> Result<(), slint::PlatformError> {
     // The root half of Scan as admin, under pkexec.
     if std::env::args().nth(1).as_deref() == Some(disk::SERVE) {
@@ -752,6 +799,9 @@ fn run() -> Result<(), slint::PlatformError> {
     });
     let window = MainWindow::new()?;
     frame::decorate(&window);
+    // Apply the saved language before setting up theme, shortcut, version, and readings so all
+    // initial strings render in the chosen locale.
+    i18n::apply(&window, settings::language());
     // The theme first: SebChat's shadow adds to the window's size.
     let theme = window.global::<Theme>();
     theme.set_choice(settings::theme());
@@ -792,6 +842,13 @@ fn run() -> Result<(), slint::PlatformError> {
             .upgrade_in_event_loop(move |window| window.global::<Theme>().set_desktop_dark(dark));
     });
     window.on_theme_chosen(settings::save_theme);
+    let weak = window.as_weak();
+    window.on_language_chosen(move |choice| {
+        settings::save_language(choice);
+        if let Some(window) = weak.upgrade() {
+            apply_language(&window, choice);
+        }
+    });
     platform::shell::serve(&window);
     version::setup(
         &window,

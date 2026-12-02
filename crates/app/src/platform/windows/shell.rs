@@ -31,6 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::shortcut::{self, Keys, Watch};
+use crate::i18n;
 use crate::{MainWindow, Shortcut, settings};
 
 /// The mutex, per session as the D-Bus name is on Linux, and the listening window's class.
@@ -58,6 +59,19 @@ thread_local! {
     /// The poll of the keys held while recording, and what it saw, on the UI thread.
     static POLLING: Timer = Timer::default();
     static WATCH: RefCell<Watch> = RefCell::default();
+    /// Last Shortcut error, re-translated on live language switch.
+    static LAST_ERROR: RefCell<Option<(Keys, RegisterError)>> = const { RefCell::new(None) };
+}
+
+/// Re-renders Shortcut section strings after a live language change.
+pub fn refresh_language(window: &MainWindow) {
+    LAST_ERROR.with_borrow(|err| {
+        if let Some((keys, kind)) = err {
+            window
+                .global::<Shortcut>()
+                .set_error(register_error_message(*keys, *kind).into());
+        }
+    });
 }
 
 /// Whether this is the only SebWatch running. If another one runs, its window is raised and this
@@ -287,6 +301,7 @@ fn poll_keys(window: &MainWindow, on: bool) {
                 take(&window, chord);
             } else {
                 stop_recording(&global);
+                LAST_ERROR.set(Some((chord, RegisterError::Taken)));
                 global.set_error(taken(chord).into());
             }
         });
@@ -323,9 +338,7 @@ enum RegisterError {
 fn register_error_message(keys: Keys, error: RegisterError) -> String {
     match error {
         RegisterError::Taken => taken(keys),
-        RegisterError::UnsupportedOnLayout => {
-            format!("{} isn't available on this keyboard layout.", keys.name())
-        }
+        RegisterError::UnsupportedOnLayout => i18n::shortcut_unavailable_layout(&keys.name()),
     }
 }
 
@@ -342,7 +355,7 @@ fn register(keys: Option<Keys>) -> Result<(), RegisterError> {
 }
 
 fn taken(keys: Keys) -> String {
-    format!("{} is taken by another app.", keys.name())
+    i18n::shortcut_taken_windows(&keys.name())
 }
 
 /// Ends recording, as Escape, closing the menu and losing the front do.
@@ -367,6 +380,7 @@ fn turn_on(global: &Shortcut) {
         }
     });
     global.set_keys(keys.name().into());
+    LAST_ERROR.set((!registered).then_some((keys, last_error)));
     global.set_error(
         if registered {
             String::new()
@@ -393,9 +407,11 @@ fn take(window: &MainWindow, new: Keys) {
         if error == RegisterError::Taken {
             let _ = register(old);
         }
+        LAST_ERROR.set(Some((new, error)));
         global.set_error(register_error_message(new, error).into());
         return;
     }
+    LAST_ERROR.set(None);
     global.set_error("".into());
     global.set_keys(new.name().into());
     settings::save_shortcut(&new.name());
@@ -436,6 +452,7 @@ fn setup_shortcut(window: &MainWindow) {
             turn_on(&global);
         } else {
             let _ = register(None);
+            LAST_ERROR.set(None);
             global.set_error("".into());
         }
         settings::save_shortcut_on(on);

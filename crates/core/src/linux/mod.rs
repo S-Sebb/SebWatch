@@ -71,7 +71,7 @@ impl Host for Linux {
     const LABELS: Labels = Labels {
         swap: "Swap",
         compressed: "Zswap pool",
-        file_cache: "File cache",
+        file_cache: "File cache/available",
         kernel: "Kernel, drivers and unattributed",
         closed_apps: CLOSED_APPS,
     };
