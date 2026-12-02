@@ -3750,7 +3750,7 @@ dependencies = [
 
 [[package]]
 name = "sebwatch"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "i-slint-backend-testing",
  "libc",
@@ -3768,7 +3768,7 @@ dependencies = [
 
 [[package]]
 name = "sebwatch-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "libloading",
@@ -3778,7 +3778,7 @@ dependencies = [
 
 [[package]]
 name = "sebwatch-net"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "sebwatch-core",
