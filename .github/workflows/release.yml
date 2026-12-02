@@ -3,56 +3,73 @@ name: Release packages
 # A pushed vX.Y.Z tag builds the Linux `.sh` installer and Windows Setup `.exe`, tests both, and
 # attaches them (with SHA256SUMS) to that tag's release. The release itself, with its patch notes,
 # is made by hand (docs/release.md); if it doesn't exist yet, the job makes a draft, so nothing is
-# ever published from here. Run by hand (workflow_dispatch) or on a PR, it builds and tests both
-# installers and keeps them as the run's artifacts only.
+# ever published from here. Pushes to `main` touching packaging/deps warm the release build caches
+# for future PRs and tags (GitHub ignores `paths` for `tags`, so every `v*` tag always runs).
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+    paths: &paths
+      - ".github/workflows/release.yml"
+      - "packaging/**"
+      - "scripts/package"
+      - "scripts/test-packages"
+      - "scripts/test-windows-packages.ps1"
+      - "crates/net/**"
+      - "crates/app/src/setup.rs"
+      - "crates/app/src/update.rs"
+      - "crates/app/ui/setup.slint"
+      - "crates/app/fonts/**"
+      - "art/sebwatch.ico"
+      - "art/icons/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
   workflow_dispatch:
   # A PR that changes how the installers build or run builds and tests them the same way.
   pull_request:
-    paths:
-      [
-        ".github/workflows/release.yml",
-        "packaging/**",
-        "scripts/package",
-        "scripts/test-packages",
-        "scripts/test-windows-packages.ps1",
-        "crates/net/**",
-        "crates/app/src/setup.rs",
-        "crates/app/src/update.rs",
-        "crates/app/ui/setup.slint",
-        "crates/app/fonts/**",
-        "art/sebwatch.ico",
-        "art/icons/**",
-        "Cargo.toml",
-        "Cargo.lock",
-      ]
+    paths: *paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
 
 jobs:
   linux-setup:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     container: fedora:44
     steps:
       - name: Install build tools
-        run: dnf -y install git cargo rust gcc rpm-build cpio fontconfig-devel freetype-devel libxkbcommon-devel
+        run: dnf -y install --setopt=install_weak_deps=False git cargo rust gcc rpm-build cpio fontconfig-devel freetype-devel libxkbcommon-devel
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux
+          cache-on-failure: true
       - name: Build Linux installer
         run: scripts/package linux
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
         with:
           name: linux-setup
           path: target/packages/SebWatch-setup-*-linux-x86_64.sh
           if-no-files-found: error
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
   windows-setup:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows
+          cache-on-failure: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -74,14 +91,18 @@ jobs:
           ISCC: ${{ runner.temp }}/inno/ISCC.exe
         run: scripts/package windows
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
         with:
           name: windows-setup
           path: target/packages/SebWatch-setup-*.exe
           if-no-files-found: error
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
   test-linux:
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     needs: [linux-setup]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -95,8 +116,10 @@ jobs:
         run: tail -n 100 target/logs/packages-*.log
 
   test-windows:
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     needs: [windows-setup]
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
@@ -125,9 +148,10 @@ jobs:
           if-no-files-found: ignore
 
   attach:
-    if: github.event_name == 'push'
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [test-linux, test-windows]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     env:
