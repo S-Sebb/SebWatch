@@ -1,7 +1,7 @@
 //! The Windows [`Host`]: it keeps the last process table and its grouping, and what doesn't change
 //! while a process runs (its image path and package) by PID and start.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use crate::disk::{Folder, Mount, Progress, Space};
 use crate::host::Host;
 use crate::model::{
-    AppName, CLOSED_APPS, Capabilities, CpuIo, CpuIoSample, GroupKey, Igpu, IgpuAppUsage,
-    IgpuUsage, Labels, MemorySnapshot, Nvidia, NvidiaGpu, NvidiaUsage, ProcessRow, ProcessSample,
-    SERVICE_ICON, Totals, Zswap,
+    AppName, CLOSED_APPS, Capabilities, CpuIo, CpuIoSample, DiskCounter, GroupKey, Igpu,
+    IgpuAppUsage, IgpuUsage, Labels, MemorySnapshot, Nvidia, NvidiaGpu, NvidiaUsage, ProcessRow,
+    ProcessSample, SERVICE_ICON, Totals, Zswap,
 };
 use crate::net;
 
@@ -40,13 +40,16 @@ pub struct Windows {
     cpu: Cpu,
     /// The disks' byte counts: without them the Disk tile is unavailable.
     disk: Lazy<Query>,
-    /// The last disk counters read.
+    /// The last `_Total` disk counters read, for `whole_cpu_io` fallback.
     disk_read: Option<(u64, u64)>,
     /// While true (initial startup reading only), skip slow PDH disk and DXGI/PDH GPU init.
     defer_slow_init: bool,
     /// Whole-system CPU (`GetSystemTimes`) and PDH disk captured alongside `refresh()` so a
     /// subsequent ETW named-pipe wait cannot skew their timestamp relative to `cpu_now`.
     whole_cpu_io: Option<CpuIo>,
+    /// Fresh per-disk snapshot captured alongside `whole_cpu_io` in the same PDH collect:
+    /// outer `Some` = already attempted this refresh, inner `None` = deferred or PDH failed.
+    disks_this_refresh: Option<Option<Vec<DiskCounter>>>,
     /// Per-app and per-process disk and network counters from the `SebWatchHelper` ETW service.
     etw: EtwTracker,
     /// Tracks whether `etw` was already read in this refresh by `cpu_io` or `net` so whichever
@@ -175,10 +178,23 @@ impl Windows {
 
     fn sample_whole_cpu_io(&mut self) -> Option<CpuIo> {
         let disk = if self.defer_slow_init {
+            self.disks_this_refresh = Some(None);
             None
         } else {
-            let read = self.disk.get(cpu::disk_query).and_then(cpu::disk);
-            cpu::disk_or_last(read, &mut self.disk_read)
+            match self.disk.get(cpu::disk_query).and_then(cpu::disk_sample) {
+                Ok(sample) => {
+                    self.disks_this_refresh =
+                        Some((!sample.disks.is_empty()).then_some(sample.disks));
+                    let total = sample
+                        .total
+                        .ok_or_else(|| io::Error::other("PDH _Total disk counter incomplete"));
+                    cpu::disk_or_last(total, &mut self.disk_read)
+                }
+                Err(e) => {
+                    self.disks_this_refresh = Some(None);
+                    cpu::disk_or_last(Err(e), &mut self.disk_read)
+                }
+            }
         };
         cpu::busy().ok().map(|busy| cpu::cpu_io(busy, disk))
     }
@@ -333,6 +349,7 @@ impl Host for Windows {
             disk_read: None,
             defer_slow_init: false,
             whole_cpu_io: None,
+            disks_this_refresh: None,
             etw: EtwTracker::default(),
             etw_fresh: EtwFresh::Stale,
             perf: None,
@@ -465,6 +482,7 @@ impl Host for Windows {
             .into_iter()
             .find(|c| c.adapter.vendor == gpu::NVIDIA)?;
         Some(Nvidia::Awake(NvidiaGpu {
+            name: card.adapter.name,
             vram_used_bytes: card.dedicated_used,
             vram_total_bytes: card.adapter.dedicated,
             utilization_percent: Some(card.busy_percent.round() as u32),
@@ -491,8 +509,10 @@ impl Host for Windows {
             .filter(|c| c.adapter.other_vendor().is_some())
             .max_by_key(|c| c.adapter.dedicated)?;
         let size = card.adapter.dedicated;
+        let vendor = card.adapter.other_vendor()?;
         Some(Igpu {
-            vendor: card.adapter.other_vendor()?,
+            vendor,
+            name: card.adapter.name,
             usage: IgpuUsage {
                 busy_percent: card.busy_percent,
                 whole_device: true,
@@ -521,6 +541,24 @@ impl Host for Windows {
 
     fn net_id(&self, group: &GroupKey) -> Option<u64> {
         self.etw.net_id(group)
+    }
+
+    fn system_net(&mut self) -> Option<BTreeMap<String, (u64, u64)>> {
+        win_net::system_net()
+    }
+
+    fn disks(&mut self) -> Option<Vec<DiskCounter>> {
+        if let Some(sampled) = self.disks_this_refresh.take() {
+            return sampled;
+        }
+        if self.defer_slow_init {
+            return None;
+        }
+        self.disk
+            .get(cpu::disk_query)
+            .and_then(cpu::disk_sample)
+            .ok()
+            .and_then(|s| (!s.disks.is_empty()).then_some(s.disks))
     }
 
     fn mounts() -> Vec<Mount> {

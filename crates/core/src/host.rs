@@ -2,14 +2,15 @@
 //! through [`Host`], and [`Native`] is this build's platform. There is one platform per build,
 //! so the app names [`Native`] and no `dyn` is involved.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
 use crate::disk::{Folder, Mount, Progress, Space};
 use crate::model::{
-    AppName, Capabilities, CpuIoSample, GroupKey, Igpu, Labels, MemorySnapshot, Nvidia, ProcessRow,
-    ProcessSample, Totals, Zswap,
+    AppName, Capabilities, CpuIoSample, DiskCounter, GroupKey, Igpu, Labels, MemorySnapshot,
+    Nvidia, ProcessRow, ProcessSample, Totals, Zswap,
 };
 use crate::net;
 
@@ -80,6 +81,15 @@ pub trait Host {
 
     /// The id the network helper's counters know `group` by.
     fn net_id(&self, group: &GroupKey) -> Option<u64>;
+
+    /// Per-interface cumulative `(rx_bytes, tx_bytes)` across active hardware network interfaces,
+    /// keyed by stable interface id (interface name on Linux, `InterfaceLuid` on Windows), read
+    /// without requiring the privileged helper. `None` when unreadable.
+    fn system_net(&mut self) -> Option<BTreeMap<String, (u64, u64)>>;
+
+    /// Fresh per-physical-disk cumulative read/write byte counters in stable device order.
+    /// `None` when unavailable, deferred, or when the current collect failed.
+    fn disks(&mut self) -> Option<Vec<DiskCounter>>;
 
     /// The disks worth showing on the Disk page.
     fn mounts() -> Vec<Mount>;

@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::model::GroupKey;
+use crate::model::{GroupKey, clean_gpu_name};
 
 /// The dedicated memory from which a card gets the VRAM bar.
 pub const VRAM_BAR_MIN: u64 = 1 << 30;
@@ -19,11 +19,13 @@ pub const VRAM_BAR_MIN: u64 = 1 << 30;
 pub const NVIDIA: u32 = 0x10de;
 
 /// A GPU as DXGI lists it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Adapter {
     /// High and low parts as one number.
     pub luid: u64,
     pub vendor: u32,
+    /// Cleaned adapter model name from `DXGI_ADAPTER_DESC1::Description`.
+    pub name: Option<String>,
     /// Its own memory, in bytes; a carve-out of RAM on an integrated GPU.
     pub dedicated: u64,
 }
@@ -171,7 +173,7 @@ pub fn cards(
     }
     adapters
         .iter()
-        .map(|&adapter| {
+        .map(|adapter| {
             let mut card_apps: BTreeMap<GroupKey, AppUse> = BTreeMap::new();
             for (&(luid, group), &(dedicated, shared)) in &memory {
                 if luid == adapter.luid {
@@ -186,13 +188,20 @@ pub fn cards(
                 }
             }
             Card {
-                adapter,
+                adapter: adapter.clone(),
                 busy_percent: busiest(device.get(&adapter.luid)),
                 dedicated_used: used.get(&adapter.luid).copied().unwrap_or(0),
                 apps: card_apps,
             }
         })
         .collect()
+}
+
+/// Decodes a NUL-terminated UTF-16 `DXGI_ADAPTER_DESC1::Description` and strips `(R)`/`(TM)` noise.
+pub fn adapter_name_from_wide(buf: &[u16]) -> Option<String> {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let raw = String::from_utf16_lossy(&buf[..len]);
+    clean_gpu_name(&raw)
 }
 
 #[cfg(windows)]
@@ -326,6 +335,7 @@ mod native {
             found.push(Adapter {
                 luid: u64::from(d.luid.HighPart as u32) << 32 | u64::from(d.luid.LowPart),
                 vendor: d.vendor_id,
+                name: super::adapter_name_from_wide(&d.description),
                 dedicated: d.dedicated_video_memory as u64,
             });
         }
@@ -369,11 +379,13 @@ mod tests {
             Adapter {
                 luid: nvidia,
                 vendor: NVIDIA,
+                name: Some("NVIDIA GeForce RTX 4060 Laptop GPU".into()),
                 dedicated: 6 << 30,
             },
             Adapter {
                 luid: intel,
                 vendor: 0x8086,
+                name: Some("Intel Iris Xe Graphics".into()),
                 dedicated: 128 << 20,
             },
         ];
@@ -442,5 +454,23 @@ mod tests {
                 shared: 90,
             }
         );
+    }
+
+    #[test]
+    fn cleans_dxgi_adapter_descriptions() {
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0, 0]).collect() };
+        assert_eq!(
+            adapter_name_from_wide(&wide("NVIDIA GeForce RTX 4060 Laptop GPU")).as_deref(),
+            Some("NVIDIA GeForce RTX 4060 Laptop GPU")
+        );
+        assert_eq!(
+            adapter_name_from_wide(&wide("Intel(R) Iris(R) Xe Graphics")).as_deref(),
+            Some("Intel Iris Xe Graphics")
+        );
+        assert_eq!(
+            adapter_name_from_wide(&wide("AMD Radeon(TM) RX 7800 XT")).as_deref(),
+            Some("AMD Radeon RX 7800 XT")
+        );
+        assert_eq!(adapter_name_from_wide(&wide("   ")), None);
     }
 }

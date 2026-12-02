@@ -60,6 +60,8 @@ pub struct Snapshot {
     /// None when no group's CPU could be read.
     pub cpu_used: Option<f32>,
     pub cpu_cores: u32,
+    /// Exact NVIDIA GPU model name (e.g. `"NVIDIA GeForce RTX 4060 Laptop GPU"`), when known.
+    pub nvidia_name: Option<String>,
     pub nvidia_percent: Option<f32>,
     /// The Intel or AMD GPU, when there is one (`linux/drm.rs`).
     pub igpu: Option<Igpu>,
@@ -72,6 +74,11 @@ pub struct Snapshot {
     pub nvidia_unavailable: bool,
     /// None when no group has `io.stat` (the io controller is off).
     pub disk_per_s: Option<u64>,
+    /// Per-physical-disk throughput in stable device/mount order, for the multi-disk Disk tile.
+    pub disks: Vec<DiskRate>,
+    /// System-wide network `(down_bytes_per_s, up_bytes_per_s)` read without requiring the
+    /// privileged helper; `Some((0, 0))` on the first valid reading, `None` only on read failure.
+    pub sys_net_per_s: Option<(u64, u64)>,
     /// The version of the network helper that answered (`sebwatch-net`), empty when it didn't
     /// say; None when none did. With one, the Download and Upload columns show.
     pub net: Option<String>,
@@ -85,16 +92,26 @@ pub struct Snapshot {
     pub unsplit: bool,
 }
 
+/// One physical disk's throughput this refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskRate {
+    /// Stable identifier across refreshes (e.g. `"nvme0n1"`, `"0 C:"`).
+    pub id: String,
+    /// Short display label for the Disk tile (e.g. `"/"`, `"Storage"`, `"C:"`, `"D:"`).
+    pub label: String,
+    /// Combined read + write bytes/s.
+    pub bytes_per_s: u64,
+}
+
 pub struct Igpu {
     /// "Intel" or "AMD": the table's column and the GPU tile name it so.
     pub vendor: String,
+    /// Exact GPU model name (e.g. `"Intel Iris Xe Graphics"`), when known.
+    pub name: Option<String>,
     /// The whole GPU's busy % (`IgpuUsage::busy_percent`).
     pub percent: f32,
     /// `percent` covers every process, the unreadable ones too.
     pub whole_device: bool,
-    /// The apps' memory in the card's own memory. On Linux none on an integrated GPU, which
-    /// keeps it all in RAM; on Windows an integrated one's carve-out of RAM counts.
-    pub dedicated: u64,
     /// `Snapshot::vram` is this card's: its memory shows in the VRAM bar, not a bar of its own,
     /// and the apps' VRAM is their part of its own memory.
     pub vram: bool,
@@ -703,7 +720,13 @@ impl View {
 
     /// Shows a new reading.
     pub fn update(&mut self, snapshot: Snapshot) -> Shown {
-        self.history.push(snapshot.taken, readings(&snapshot));
+        let disk_readings: Vec<(&str, f32)> = snapshot
+            .disks
+            .iter()
+            .map(|d| (d.id.as_str(), d.bytes_per_s as f32))
+            .collect();
+        self.history
+            .push(snapshot.taken, readings(&snapshot), &disk_readings);
         self.failures = 0;
         self.shown_at = crate::clock::now();
         self.last = Some(snapshot);
@@ -1574,17 +1597,26 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
     }
 }
 
+/// Bar title on the VRAM tab: `"<Exact GPU Name> VRAM"`, falling back to `"<Vendor> GPU VRAM"`.
+fn gpu_bar_title(name: Option<&str>, vendor: &str) -> String {
+    match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => format!("{name} VRAM"),
+        None => format!("{vendor} GPU VRAM"),
+    }
+}
+
 /// VRAM by app from NVML's per-process figures (on Windows, the GPU counters'), the rest of the
 /// used VRAM as "Driver and other". Empty while the GPU sleeps or its driver doesn't answer.
 fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
+    let nvidia_title = || gpu_bar_title(s.nvidia_name.as_deref(), "NVIDIA");
     let Some((used, total)) = s.vram else {
         if s.nvidia_unavailable {
             let note = "The NVIDIA driver is not answering";
-            return Some(bar("NVIDIA GPU", "unavailable".into(), Vec::new(), note));
+            return Some(bar(&nvidia_title(), "unavailable".into(), Vec::new(), note));
         }
         return s
             .gpu_asleep
-            .then(|| bar("NVIDIA GPU", "GPU asleep".into(), Vec::new(), ""));
+            .then(|| bar(&nvidia_title(), "GPU asleep".into(), Vec::new(), ""));
     };
     let igpu = s.igpu.as_ref().filter(|g| g.vram);
     let vram = |app: &App| app.vram.unwrap_or(0);
@@ -1627,18 +1659,21 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
         &[],
     ));
     stack(&mut segments);
+    let title = match igpu {
+        Some(g) => gpu_bar_title(g.name.as_deref(), &g.vendor),
+        None => nvidia_title(),
+    };
     Some(bar(
-        &igpu.map_or("NVIDIA GPU".into(), |g| format!("{} GPU", g.vendor)),
-        format!("{} used of {} dedicated memory", bytes(used), bytes(total)),
+        &title,
+        format!("{} used of {}", bytes(used), bytes(total)),
         segments,
         "",
     ))
 }
 
-/// The Intel or AMD GPU's memory by app, from its clients' fdinfo. An integrated GPU keeps it in
-/// RAM, a discrete one partly in its own memory; the bar has no free part: it shows what the apps
-/// read hold, and the total says how much of it is the card's own. None for a card whose memory
-/// is the VRAM bar.
+/// The Intel or AMD GPU's memory by app, from its clients' fdinfo. An integrated GPU has no fixed
+/// total of its own; the bar shows what the apps read hold. None for a card whose memory is the
+/// VRAM bar (`igpu.vram == true`).
 fn igpu_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     let igpu = s.igpu.as_ref().filter(|g| !g.vram)?;
     let memory = |app: &App| app.igpu_memory.unwrap_or(0);
@@ -1657,32 +1692,25 @@ fn igpu_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     segments.extend(others(&s.apps, named, memory, total));
     stack(&mut segments);
     Some(bar(
-        &format!("{} GPU", igpu.vendor),
-        match igpu.dedicated.min(total) {
-            0 => format!("{} of RAM in use", bytes(total)),
-            own => format!(
-                "{} in use: {} dedicated, {} shared from RAM",
-                bytes(total),
-                bytes(own),
-                bytes(total - own)
-            ),
-        },
+        &gpu_bar_title(igpu.name.as_deref(), &igpu.vendor),
+        format!("{} used", bytes(total)),
         segments,
         "",
     ))
 }
 
-/// The graphed figures of a reading, in `Measure` order: CPU, GPU and VRAM as a share of the
-/// whole, Disk in bytes/s. A sleeping GPU has none.
+/// The fixed graphed figures of a reading, in `Measure` order: CPU and GPU as shares of the
+/// whole, Disk and Network (down, up) in bytes/s. A sleeping GPU has none.
 fn readings(s: &Snapshot) -> [Option<f32>; crate::history::MEASURES] {
     [
         s.cpu_used.map(|cpu| cpu / s.cpu_cores.max(1) as f32),
         s.nvidia_percent
             .filter(|_| !s.gpu_asleep)
             .map(|p| p / 100.0),
-        s.vram.map(|(used, total)| share(used, total)),
-        s.disk_per_s.map(|d| d as f32),
         s.igpu.as_ref().map(|g| g.percent / 100.0),
+        s.disk_per_s.map(|d| d as f32),
+        s.sys_net_per_s.map(|(down, _)| down as f32),
+        s.sys_net_per_s.map(|(_, up)| up as f32),
     ]
 }
 
@@ -1718,8 +1746,8 @@ fn tiles(s: &Snapshot, history: &History) -> Vec<Tile> {
         ),
         None => unavailable("CPU"),
     }];
-    // A sleeping or silent GPU keeps its tiles, saying so in place of the figures and graphs not
-    // read (no value: the words need the tile's width).
+    // A sleeping or silent GPU keeps its tile, saying so in place of the figures and graphs not
+    // read (no value: the words need the tile's width). VRAM lives in the VRAM tab.
     if s.nvidia_unavailable {
         tiles.push(match &s.igpu {
             Some(igpu) => igpu_tile(
@@ -1729,44 +1757,113 @@ fn tiles(s: &Snapshot, history: &History) -> Vec<Tile> {
             ),
             None => unavailable("GPU"),
         });
-        tiles.push(unavailable("VRAM"));
-    } else {
-        if let Some(nvidia) = s.nvidia_percent {
-            let (value, unit) = if s.gpu_asleep {
-                (String::new(), "NVIDIA asleep")
-            } else {
-                (percent(nvidia), "NVIDIA")
-            };
-            let graph = (!s.gpu_asleep).then_some((history, Measure::Gpu));
-            let gpu = match &s.igpu {
-                Some(igpu) => igpu_tile(igpu, history, tile("GPU", value, unit.into(), graph)),
-                None => tile("GPU", value, unit.into(), graph),
-            };
-            tiles.push(gpu);
-        } else if let Some(igpu) = &s.igpu {
-            tiles.push(igpu_tile(igpu, history, Tile::default()));
+    } else if let Some(nvidia) = s.nvidia_percent {
+        let (value, unit) = if s.gpu_asleep {
+            (String::new(), "NVIDIA asleep")
+        } else {
+            (percent(nvidia), "NVIDIA")
+        };
+        let graph = (!s.gpu_asleep).then_some((history, Measure::Gpu));
+        let gpu = match &s.igpu {
+            Some(igpu) => igpu_tile(igpu, history, tile("GPU", value, unit.into(), graph)),
+            None => tile("GPU", value, unit.into(), graph),
+        };
+        tiles.push(gpu);
+    } else if let Some(igpu) = &s.igpu {
+        tiles.push(igpu_tile(igpu, history, Tile::default()));
+    }
+    tiles.push(disk_tile(s, history));
+    tiles.push(network_tile(s, history));
+    tiles
+}
+
+fn disk_tile(s: &Snapshot, history: &History) -> Tile {
+    match s.disks.as_slice() {
+        [] => match s.disk_per_s {
+            Some(disk) => tile(
+                "Disk",
+                format!("{:.1}", disk as f64 / MB),
+                "MB/s read + write".into(),
+                Some((history, Measure::Disk)),
+            ),
+            None => unavailable("Disk"),
+        },
+        [only] => {
+            let (line, area) = history.graph_disk(&only.id);
+            Tile {
+                name: "Disk".into(),
+                value: format!("{:.1}", only.bytes_per_s as f64 / MB).into(),
+                unit: "MB/s read + write".into(),
+                graphed: true,
+                line: line.into(),
+                area: area.into(),
+                ..Tile::default()
+            }
         }
-        if let Some((used, total)) = s.vram {
-            tiles.push(tile(
-                "VRAM",
-                format!("{:.1}", used as f64 / GB),
-                format!("of {:.1} GB", total as f64 / GB),
-                Some((history, Measure::Vram)),
-            ));
-        } else if s.gpu_asleep {
-            tiles.push(tile("VRAM", String::new(), "GPU asleep".into(), None));
+        many => {
+            let (first, second) = pick_two_disks(many, history);
+            let (line, area, line2) = history.graph_disk_pair(&first.id, &second.id);
+            Tile {
+                name: "Disk".into(),
+                value: tile_rate(first.bytes_per_s).into(),
+                unit: first.label.as_str().into(),
+                graphed: true,
+                line: line.into(),
+                area: area.into(),
+                value2: tile_rate(second.bytes_per_s).into(),
+                unit2: second.label.as_str().into(),
+                line2: line2.into(),
+                compact: true,
+            }
         }
     }
-    tiles.push(match s.disk_per_s {
-        Some(disk) => tile(
-            "Disk",
-            format!("{:.1}", disk as f64 / MB),
-            "MB/s read + write".into(),
-            Some((history, Measure::Disk)),
-        ),
-        None => unavailable("Disk"),
-    });
-    tiles
+}
+
+/// Picks the two physical disks to display when a machine has two or more: for 3+ disks, selects
+/// the two most active over the last 60 s (by peak bytes/s, breaking ties by device/mount order),
+/// then returns the chosen pair in their original device/mount order so labels and series colors
+/// do not swap back and forth when relative speeds cross.
+fn pick_two_disks<'a>(disks: &'a [DiskRate], history: &History) -> (&'a DiskRate, &'a DiskRate) {
+    if disks.len() == 2 {
+        return (&disks[0], &disks[1]);
+    }
+    let mut ranked: Vec<(usize, &DiskRate, f32)> = disks
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (i, d, history.disk_peak(&d.id).max(d.bytes_per_s as f32)))
+        .collect();
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let mut top = [ranked[0], ranked[1]];
+    top.sort_by_key(|(i, _, _)| *i);
+    (top[0].1, top[1].1)
+}
+
+fn network_tile(s: &Snapshot, history: &History) -> Tile {
+    let Some((down, up)) = s.sys_net_per_s else {
+        return unavailable("Network");
+    };
+    let (line, area, line2) = history.graph_network();
+    Tile {
+        name: "Network".into(),
+        value: tile_rate(down).into(),
+        unit: "Down".into(),
+        graphed: true,
+        line: line.into(),
+        area: area.into(),
+        value2: tile_rate(up).into(),
+        unit2: "Up".into(),
+        line2: line2.into(),
+        compact: true,
+    }
+}
+
+/// Compact throughput string for dual-series tiles (Network and multi-disk Disk): always carries
+/// its unit (`"0 B/s"`, `"420 KB/s"`, `"12.4 MB/s"`) so the label below can stay short.
+fn tile_rate(n: u64) -> String {
+    match n {
+        0 => "0 B/s".into(),
+        n => bytes(n) + "/s",
+    }
 }
 
 /// The GPU tile with the Intel or AMD GPU first and the NVIDIA one, `nvidia`, beside it (a
@@ -1931,7 +2028,10 @@ mod tests {
         let s = crate::sample::snapshot();
         let shown = View::default().update(s);
         let ram: Vec<_> = slint::Model::iter(&shown.memory.segments).collect();
-        let vram: Vec<_> = slint::Model::iter(&shown.vram.unwrap().segments).collect();
+        let vram_bar = shown.vram.unwrap();
+        assert_eq!(vram_bar.title, "NVIDIA GeForce RTX 4060 Laptop GPU VRAM");
+        assert_eq!(vram_bar.total, "307 MB used of 8.0 GB");
+        let vram: Vec<_> = slint::Model::iter(&vram_bar.segments).collect();
         let names: Vec<&str> = vram.iter().map(|seg| seg.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1945,9 +2045,12 @@ mod tests {
 
         let asleep = View::default().update(crate::sample::asleep());
         let bar = asleep.vram.unwrap();
+        assert_eq!(bar.title, "NVIDIA GeForce RTX 4060 Laptop GPU VRAM");
         assert_eq!(bar.total, "GPU asleep");
         assert_eq!(slint::Model::row_count(&bar.segments), 0);
-        // Both GPU tiles stay, saying so; the table shows no NVIDIA figures.
+        // The left rail has CPU, GPU, Disk, Network (no VRAM tile); GPU shows NVIDIA asleep.
+        let tile_names: Vec<_> = asleep.tiles.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(tile_names, ["CPU", "GPU", "Disk", "Network"]);
         let tiles: Vec<_> = asleep
             .tiles
             .iter()
@@ -1955,16 +2058,9 @@ mod tests {
             .collect();
         assert!(tiles.contains(&("GPU", "", "NVIDIA asleep")));
         assert_eq!(asleep.tiles[1].line2, "");
-        assert_eq!(
-            (
-                asleep.tiles[2].value.as_str(),
-                asleep.tiles[2].unit.as_str()
-            ),
-            ("", "GPU asleep")
-        );
-        // Its graphs go (the Intel GPU's stays); CPU and Disk keep theirs.
+        // All 4 tiles stay graphed (the Intel GPU keeps its graph while NVIDIA sleeps).
         let graphed: Vec<_> = asleep.tiles.iter().map(|t| t.graphed).collect();
-        assert_eq!(graphed, [true, true, false, true]);
+        assert_eq!(graphed, [true, true, true, true]);
         assert!(
             asleep
                 .rows
@@ -1974,6 +2070,7 @@ mod tests {
         let none = Snapshot {
             vram: None,
             nvidia_percent: None,
+            nvidia_name: None,
             ..crate::sample::snapshot()
         };
         assert!(View::default().update(none).vram.is_none());
@@ -1986,6 +2083,7 @@ mod tests {
         let shown = minute.into_iter().map(|s| view.update(s)).last().unwrap();
         assert_eq!(shown.igpu, "Intel");
         let gpu = &shown.tiles[1];
+        // Left-rail GPU tile keeps short vendor legends, never the long model name.
         let texts = [&gpu.value, &gpu.unit, &gpu.value2, &gpu.unit2].map(|t| t.to_string());
         assert_eq!(texts, ["14%", "Intel", "0%", "NVIDIA"]);
         // A line each: Intel's (filled), NVIDIA's beside it.
@@ -2002,11 +2100,10 @@ mod tests {
         let zen = shown.rows.iter().find(|r| r.name == "Zen Browser").unwrap();
         assert_eq!(zen.igpu_tip, "");
         assert_eq!(cell(&shown, "Discord"), (NONE.into(), NONE.into()));
-        // Its memory bar (#96): the apps' clients, biggest first, adding up to its total, each
-        // in the colour it has in the other bars.
+        // Its memory bar (#96, #179): exact GPU name + "VRAM" and unified "<used> used" text.
         let bar = shown.igpu_memory.as_ref().unwrap();
-        assert_eq!(bar.title, "Intel GPU");
-        assert_eq!(bar.total, "976 MB of RAM in use");
+        assert_eq!(bar.title, "Intel Iris Xe Graphics VRAM");
+        assert_eq!(bar.total, "976 MB used");
         assert_eq!(
             names(bar),
             [
@@ -2019,6 +2116,14 @@ mod tests {
         );
         let sum: f32 = slint::Model::iter(&bar.segments).map(|s| s.fraction).sum();
         assert!((sum - 1.0).abs() < 1e-4);
+
+        // Fallback title when exact model name is unavailable.
+        let mut fallback = crate::sample::snapshot();
+        fallback.nvidia_name = None;
+        fallback.igpu.as_mut().unwrap().name = None;
+        let fallback_shown = View::default().update(fallback);
+        assert_eq!(fallback_shown.vram.unwrap().title, "NVIDIA GPU VRAM");
+        assert_eq!(fallback_shown.igpu_memory.unwrap().title, "Intel GPU VRAM");
 
         // Sorted by it, the busiest first.
         let mut view = View {
@@ -2059,14 +2164,112 @@ mod tests {
         amd.nvidia_percent = None;
         amd.vram = Some((2 << 30, 8 << 30));
         let igpu = amd.igpu.as_mut().unwrap();
-        (igpu.vendor, igpu.vram) = ("AMD".into(), true);
+        igpu.vendor = "AMD".into();
+        igpu.name = Some("AMD Radeon RX 7800 XT".into());
+        igpu.vram = true;
         let shown = View::default().update(amd);
         assert!(shown.igpu_memory.is_none());
         let bar = shown.vram.unwrap();
-        assert_eq!(bar.title, "AMD GPU");
-        assert_eq!(bar.total, "2.0 GB used of 8.0 GB dedicated memory");
+        assert_eq!(bar.title, "AMD Radeon RX 7800 XT VRAM");
+        assert_eq!(bar.total, "2.0 GB used of 8.0 GB");
         let tiles: Vec<_> = shown.tiles.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(tiles, ["CPU", "GPU", "VRAM", "Disk"]);
+        assert_eq!(tiles, ["CPU", "GPU", "Disk", "Network"]);
+    }
+
+    #[test]
+    fn disk_tile_handles_one_two_and_three_plus_disks_and_network_tile_shows_down_up() {
+        // 2 disks + Network Down/Up over a minute.
+        let mut view = View::default();
+        let minute = crate::sample::minute(crate::sample::snapshot, Instant::now());
+        let shown = minute.into_iter().map(|s| view.update(s)).last().unwrap();
+        let disk = &shown.tiles[2];
+        assert_eq!(disk.name, "Disk");
+        assert_eq!(
+            [&disk.value, &disk.unit, &disk.value2, &disk.unit2].map(|t| t.as_str()),
+            ["7.6 MB/s", "/", "1.4 MB/s", "Storage"]
+        );
+        assert!(
+            disk.compact
+                && !disk.line.is_empty()
+                && !disk.area.is_empty()
+                && !disk.line2.is_empty()
+        );
+
+        let net = &shown.tiles[3];
+        assert_eq!(net.name, "Network");
+        assert_eq!(
+            [&net.value, &net.unit, &net.value2, &net.unit2].map(|t| t.as_str()),
+            ["12 MB/s", "Down", "1.8 MB/s", "Up"]
+        );
+        assert!(
+            net.compact && !net.line.is_empty() && !net.area.is_empty() && !net.line2.is_empty()
+        );
+
+        // Single physical disk -> clean single-series Disk tile.
+        let mut single = crate::sample::snapshot();
+        single.disks.truncate(1);
+        let shown_single = View::default().update(single);
+        let disk = &shown_single.tiles[2];
+        assert_eq!(
+            (
+                disk.value.as_str(),
+                disk.unit.as_str(),
+                disk.unit2.as_str(),
+                disk.compact
+            ),
+            ("7.6", "MB/s read + write", "", false)
+        );
+
+        // 3+ physical disks: all idle -> ties break by device/mount order (`/` and `ssd1` first);
+        // once `ssd2` bursts, `/` and `ssd2` are chosen and stay in stable device/mount order even
+        // when their relative speeds cross (no label/color thrashing).
+        let start = Instant::now();
+        let mut view = View::default();
+        let make3 = |offset_secs, r0, r1, r2| {
+            let mut s = crate::sample::snapshot();
+            s.taken = start + std::time::Duration::from_secs(offset_secs);
+            s.disks = vec![
+                DiskRate {
+                    id: "nvme0n1".into(),
+                    label: "/".into(),
+                    bytes_per_s: r0,
+                },
+                DiskRate {
+                    id: "nvme1n1".into(),
+                    label: "ssd1".into(),
+                    bytes_per_s: r1,
+                },
+                DiskRate {
+                    id: "nvme2n1".into(),
+                    label: "ssd2".into(),
+                    bytes_per_s: r2,
+                },
+            ];
+            s
+        };
+        let idle = view.update(make3(0, 0, 0, 0));
+        assert_eq!(
+            (idle.tiles[2].unit.as_str(), idle.tiles[2].unit2.as_str()),
+            ("/", "ssd1")
+        );
+
+        let ssd2_faster = view.update(make3(2, 5 << 20, 0, 20 << 20));
+        assert_eq!(
+            (
+                ssd2_faster.tiles[2].unit.as_str(),
+                ssd2_faster.tiles[2].unit2.as_str()
+            ),
+            ("/", "ssd2")
+        );
+
+        let root_faster = view.update(make3(4, 30 << 20, 0, 10 << 20));
+        assert_eq!(
+            (
+                root_faster.tiles[2].unit.as_str(),
+                root_faster.tiles[2].unit2.as_str()
+            ),
+            ("/", "ssd2")
+        );
     }
 
     fn names(bar: &Bar) -> Vec<String> {
@@ -2872,8 +3075,8 @@ mod tests {
             [
                 t("CPU", "unavailable"),
                 t("GPU", "unavailable"),
-                t("VRAM", "unavailable"),
                 t("Disk", "unavailable"),
+                t("Network", "unavailable"),
             ]
         );
         assert!(shown.tiles.iter().all(|t| t.value.is_empty()));

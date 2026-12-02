@@ -7,14 +7,31 @@ use std::time::{Duration, Instant};
 use sebwatch_core::accounting;
 use sebwatch_core::host::{Host, Native};
 use sebwatch_core::model::{
-    AppMemory, CLOSED_APPS, CpuIoSample, GroupKey, Igpu as IgpuReading, Nvidia, NvidiaGpu,
-    ProcessRow, ProcessSample, Rates,
+    AppMemory, CLOSED_APPS, CpuIoSample, DiskCounter, GroupKey, Igpu as IgpuReading, Nvidia,
+    NvidiaGpu, ProcessRow, ProcessSample, Rates,
 };
 use sebwatch_core::net;
 
-use crate::model::{App, Closed, Exited, Igpu, Part, Snapshot, Unreadable};
+use crate::model::{App, Closed, DiskRate, Exited, Igpu, Part, Snapshot, Unreadable};
 
 type AppDiskSnapshot = (Instant, BTreeMap<GroupKey, (u64, u64)>);
+type SysNetSnapshot = (Instant, BTreeMap<String, (u64, u64)>);
+
+struct DiskBaseline {
+    at: Instant,
+    read_bytes: u64,
+    write_bytes: u64,
+    missed: u8,
+}
+
+#[derive(Default)]
+struct DiskTracker {
+    /// Per-disk baseline timestamp and counters, updated individually so a single disk missing
+    /// one PDH channel keeps its previous baseline and timestamp across that tick.
+    baselines: BTreeMap<String, DiskBaseline>,
+    /// Last fresh display order `(id, label)` for emitting `0 B/s` on a failed collect (`None`).
+    order: Vec<(String, String)>,
+}
 
 pub struct Reader {
     host: Native,
@@ -24,6 +41,10 @@ pub struct Reader {
     /// tolerated transient helper outage (`Counters::cached`) doesn't advance the baseline
     /// timestamp and cause a rate spike on recovery.
     last_app_disk: Option<AppDiskSnapshot>,
+    /// Per-physical-disk baselines and timestamps, for the multi-disk Disk tile.
+    last_disks: DiskTracker,
+    /// The last fresh per-interface network counters `(rx_bytes, tx_bytes)`, for the Network tile.
+    last_sys_net: Option<SysNetSnapshot>,
     /// The last process sample of each expanded app, for its processes' CPU.
     drills: HashMap<String, (Instant, ProcessSample)>,
     cores: u32,
@@ -94,6 +115,7 @@ fn add((a, b): (u64, u64), (c, d): (u64, u64)) -> (u64, u64) {
 
 /// The NVIDIA GPU as read this refresh.
 struct GpuReading {
+    name: Option<String>,
     gpu: Option<NvidiaGpu>,
     asleep: bool,
     /// Awake, but the driver didn't answer.
@@ -119,13 +141,14 @@ fn nvml_due(last: &Nvidia, since: Duration) -> bool {
 }
 
 fn gpu_reading(nvidia: Option<Nvidia>) -> GpuReading {
-    let (gpu, asleep, unavailable) = match nvidia {
-        Some(Nvidia::Awake(gpu)) => (Some(gpu), false, false),
-        Some(Nvidia::Asleep) => (None, true, false),
-        Some(Nvidia::NotAnswering) => (None, false, true),
-        None => (None, false, false),
+    let (name, gpu, asleep, unavailable) = match nvidia {
+        Some(Nvidia::Awake(gpu)) => (gpu.name.clone(), Some(gpu), false, false),
+        Some(Nvidia::Asleep(name)) => (name, None, true, false),
+        Some(Nvidia::NotAnswering(name)) => (name, None, false, true),
+        None => (None, None, false, false),
     };
     GpuReading {
+        name,
         gpu,
         asleep,
         unavailable,
@@ -214,12 +237,121 @@ fn apply_app_disk_rates(
     *last_app_disk = Some((now, cur));
 }
 
+/// Computes system-wide `(down_bytes_per_s, up_bytes_per_s)` from per-interface cumulative
+/// counters. Returns `Some((0, 0))` on the very first valid reading (establishing the baseline
+/// without flashing "Network unavailable"), baselines newly appearing interfaces at zero so
+/// reconnects or fallback changes never spike by lifetime counters, and preserves the baseline
+/// timestamp on transient read failures (`None`) so recovery divides by the full elapsed interval.
+fn sys_net_step(
+    last: &mut Option<SysNetSnapshot>,
+    sample: Option<BTreeMap<String, (u64, u64)>>,
+    now: Instant,
+) -> Option<(u64, u64)> {
+    let cur = sample?;
+    let rate = match last.as_ref() {
+        Some((then, prev)) => {
+            let secs = now.saturating_duration_since(*then).as_secs_f64();
+            if secs > 0.0 {
+                let (mut rx_delta, mut tx_delta) = (0u64, 0u64);
+                for (iface, &(rx, tx)) in &cur {
+                    if let Some(&(prev_rx, prev_tx)) = prev.get(iface) {
+                        rx_delta = rx_delta.saturating_add(rx.saturating_sub(prev_rx));
+                        tx_delta = tx_delta.saturating_add(tx.saturating_sub(prev_tx));
+                    }
+                }
+                (
+                    (rx_delta as f64 / secs) as u64,
+                    (tx_delta as f64 / secs) as u64,
+                )
+            } else {
+                (0, 0)
+            }
+        }
+        None => (0, 0),
+    };
+    *last = Some((now, cur));
+    Some(rate)
+}
+
+/// Computes per-physical-disk `(read + write)` bytes/s from cumulative disk counters. The first
+/// reading of a disk reports `0` bytes/s while preserving its label. Each disk keeps its own
+/// baseline timestamp and counters so:
+/// - On a failed collect (`None`), all baselines stay untouched and the previously known disks
+///   report `0` bytes/s so recovery divides by the full elapsed interval.
+/// - When a single disk is transiently absent for one fresh read (e.g. missing one PDH channel),
+///   its baseline and timestamp stay intact for its next reading; disks absent for more than one
+///   consecutive fresh read are pruned.
+fn disk_rates_step(
+    tracker: &mut DiskTracker,
+    sample: Option<Vec<DiskCounter>>,
+    now: Instant,
+) -> Vec<DiskRate> {
+    let Some(counters) = sample else {
+        return tracker
+            .order
+            .iter()
+            .map(|(id, label)| DiskRate {
+                id: id.clone(),
+                label: label.clone(),
+                bytes_per_s: 0,
+            })
+            .collect();
+    };
+    let mut seen = HashSet::with_capacity(counters.len());
+    let mut rates = Vec::with_capacity(counters.len());
+    let mut order = Vec::with_capacity(counters.len());
+    for c in counters {
+        let bytes_per_s = tracker
+            .baselines
+            .get(&c.id)
+            .and_then(|prev| {
+                let secs = now.saturating_duration_since(prev.at).as_secs_f64();
+                (secs > 0.0).then(|| {
+                    let delta = c
+                        .read_bytes
+                        .saturating_sub(prev.read_bytes)
+                        .saturating_add(c.write_bytes.saturating_sub(prev.write_bytes));
+                    (delta as f64 / secs) as u64
+                })
+            })
+            .unwrap_or(0);
+        seen.insert(c.id.clone());
+        tracker.baselines.insert(
+            c.id.clone(),
+            DiskBaseline {
+                at: now,
+                read_bytes: c.read_bytes,
+                write_bytes: c.write_bytes,
+                missed: 0,
+            },
+        );
+        order.push((c.id.clone(), c.label.clone()));
+        rates.push(DiskRate {
+            id: c.id,
+            label: c.label,
+            bytes_per_s,
+        });
+    }
+    tracker.baselines.retain(|id, entry| {
+        if seen.contains(id) {
+            true
+        } else {
+            entry.missed = entry.missed.saturating_add(1);
+            entry.missed <= 1
+        }
+    });
+    tracker.order = order;
+    rates
+}
+
 impl Reader {
     pub fn new() -> Self {
         Self {
             host: Native::new(),
             last: None,
             last_app_disk: None,
+            last_disks: DiskTracker::default(),
+            last_sys_net: None,
             drills: HashMap::new(),
             cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
             gpu: None,
@@ -367,12 +499,17 @@ impl Reader {
         };
         // A sleeping NVIDIA GPU is idle: 0%, and no VRAM figure without waking it.
         let GpuReading {
+            name: nvidia_name,
             gpu,
             asleep,
             unavailable,
         } = self.read_gpu(interval);
         let igpu = self.host.igpu();
         let igpu_vram = vram_of_igpu(gpu.is_some() || asleep || unavailable, igpu.as_ref());
+        let disks_now = if cfg!(windows) { now } else { Instant::now() };
+        let disks = disk_rates_step(&mut self.last_disks, self.host.disks(), disks_now);
+        let net_now = Instant::now();
+        let sys_net_per_s = sys_net_step(&mut self.last_sys_net, self.host.system_net(), net_now);
         // Read after `net` and `cpu_io`: on Windows, `app_disk` follows whether the ETW helper
         // answered this refresh.
         let capabilities = self.host.capabilities();
@@ -381,8 +518,6 @@ impl Reader {
         // Processes are read only for expanded apps; one that folds up forgets its last sample.
         self.drills.retain(|key, _| expanded.contains(key));
         let mut apps = Vec::new();
-        // The apps' memory in the Intel or AMD card's own, over the same apps as the bar's total.
-        let mut igpu_dedicated = 0;
         let mut closed = Closed::default();
         for app in &mem.apps {
             if app.name == CLOSED_APPS {
@@ -423,7 +558,6 @@ impl Reader {
                 igpu_memory = (!used.is_empty()).then(|| used.iter().map(|u| u.memory_bytes).sum());
                 let own: u64 = used.iter().map(|u| u.dedicated_bytes).sum();
                 igpu_own = (!used.is_empty()).then_some(own);
-                igpu_dedicated += own;
                 let unreadable = app.groups.iter().any(|g| r.unreadable.contains(g));
                 match (used.is_empty(), unreadable && busy == 0.0) {
                     (_, true) => igpu_unreadable = true,
@@ -553,11 +687,12 @@ impl Reader {
             closed,
             cpu_used,
             cpu_cores: self.cores,
+            nvidia_name,
             nvidia_percent: match &gpu {
                 Some(g) => Some(g.utilization_percent.unwrap_or(0) as f32),
                 None => asleep.then_some(0.0),
             },
-            igpu: igpu.map(|r| igpu_total(r, igpu_dedicated, igpu_vram.is_some())),
+            igpu: igpu.map(|r| igpu_total(r, igpu_vram.is_some())),
             vram: gpu
                 .as_ref()
                 .map(|g| (g.vram_used_bytes, g.vram_total_bytes))
@@ -565,6 +700,8 @@ impl Reader {
             gpu_asleep: asleep,
             nvidia_unavailable: unavailable,
             disk_per_s,
+            disks,
+            sys_net_per_s,
             net: traffic.as_ref().map(|t| t.version.clone()),
             pressure: self.pressure(),
             zswap: self.host.zswap(),
@@ -580,12 +717,17 @@ impl Reader {
         // The empty key: the whole system's counters.
         let (_, cpu_used, disk_per_s) = self.rates(&[GroupKey::default()], taken, taken, false);
         let GpuReading {
+            name: nvidia_name,
             gpu,
             asleep,
             unavailable,
         } = self.read_gpu(interval);
         let igpu = self.host.igpu();
         let igpu_vram = vram_of_igpu(gpu.is_some() || asleep || unavailable, igpu.as_ref());
+        let disks_now = if cfg!(windows) { taken } else { Instant::now() };
+        let disks = disk_rates_step(&mut self.last_disks, self.host.disks(), disks_now);
+        let net_now = Instant::now();
+        let sys_net_per_s = sys_net_step(&mut self.last_sys_net, self.host.system_net(), net_now);
         Ok(Snapshot {
             taken,
             ram_total: totals.total,
@@ -604,11 +746,12 @@ impl Reader {
             closed: Closed::default(),
             cpu_used,
             cpu_cores: self.cores,
+            nvidia_name,
             nvidia_percent: match &gpu {
                 Some(g) => Some(g.utilization_percent.unwrap_or(0) as f32),
                 None => asleep.then_some(0.0),
             },
-            igpu: igpu.map(|r| igpu_total(r, 0, igpu_vram.is_some())),
+            igpu: igpu.map(|r| igpu_total(r, igpu_vram.is_some())),
             vram: gpu
                 .as_ref()
                 .map(|g| (g.vram_used_bytes, g.vram_total_bytes))
@@ -616,6 +759,8 @@ impl Reader {
             gpu_asleep: asleep,
             nvidia_unavailable: unavailable,
             disk_per_s,
+            disks,
+            sys_net_per_s,
             net: None,
             pressure: self.pressure(),
             zswap: self.host.zswap(),
@@ -663,12 +808,12 @@ impl Reader {
     }
 }
 
-fn igpu_total(r: IgpuReading, dedicated: u64, vram: bool) -> Igpu {
+fn igpu_total(r: IgpuReading, vram: bool) -> Igpu {
     Igpu {
         vendor: r.vendor.into(),
+        name: r.name,
         percent: r.usage.busy_percent as f32,
         whole_device: r.usage.whole_device,
-        dedicated,
         vram,
     }
 }
@@ -717,12 +862,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use sebwatch_core::model::{
-        CpuIo, CpuIoSample, GroupKey, Nvidia, NvidiaGpu, NvidiaUsage, Rates,
+        CpuIo, CpuIoSample, DiskCounter, GroupKey, Nvidia, NvidiaGpu, NvidiaUsage, Rates,
     };
     use sebwatch_core::net::Counters;
 
     use super::{
-        NetRates, apply_app_disk_rates, home_as_tilde, net_rates_step, nvml_due, sum_known,
+        DiskTracker, NetRates, apply_app_disk_rates, disk_rates_step, home_as_tilde,
+        net_rates_step, nvml_due, sum_known, sys_net_step,
     };
 
     #[test]
@@ -880,6 +1026,7 @@ mod tests {
     fn an_idle_gpu_is_read_every_10_s_and_a_used_or_asleep_one_every_refresh() {
         let gpu = |percent, vram_bytes| {
             Nvidia::Awake(NvidiaGpu {
+                name: None,
                 vram_used_bytes: 0,
                 vram_total_bytes: 8 << 30,
                 utilization_percent: Some(percent),
@@ -897,8 +1044,190 @@ mod tests {
         assert!(nvml_due(&gpu(0, 0), later));
         assert!(nvml_due(&gpu(3, 0), soon));
         assert!(nvml_due(&gpu(0, 1 << 20), soon));
-        assert!(nvml_due(&Nvidia::Asleep, soon));
-        assert!(nvml_due(&Nvidia::NotAnswering, soon));
+        assert!(nvml_due(&Nvidia::Asleep(None), soon));
+        assert!(nvml_due(&Nvidia::NotAnswering(None), soon));
+    }
+
+    #[test]
+    fn sys_net_step_handles_first_read_reconnects_wrap_and_transient_failure() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let t2 = t0 + Duration::from_secs(4);
+        let t3 = t0 + Duration::from_secs(6);
+        let t4 = t0 + Duration::from_secs(8);
+        let t5 = t0 + Duration::from_secs(10);
+        let mut last = None;
+        let sample = |entries: &[(&str, (u64, u64))]| -> BTreeMap<String, (u64, u64)> {
+            entries.iter().map(|&(k, v)| (k.into(), v)).collect()
+        };
+
+        // First valid reading establishes baseline and reports Some((0, 0)), not None.
+        assert_eq!(
+            sys_net_step(&mut last, Some(sample(&[("eth0", (10_000, 2_000))])), t0),
+            Some((0, 0))
+        );
+        // Normal delta over 2 s -> (4000 B/s down, 500 B/s up).
+        assert_eq!(
+            sys_net_step(&mut last, Some(sample(&[("eth0", (18_000, 3_000))])), t1),
+            Some((4_000, 500))
+        );
+        // A reconnecting or newly appearing interface with 40 GB lifetime counters must not spike:
+        // only interfaces present in the previous sample contribute to the delta.
+        assert_eq!(
+            sys_net_step(
+                &mut last,
+                Some(sample(&[
+                    ("eth0", (20_000, 4_000)),
+                    ("wlan0", (40_000_000_000, 10_000_000_000)),
+                ])),
+                t2
+            ),
+            Some((1_000, 500))
+        );
+        // On the next tick, wlan0 is now baselined and contributes its normal delta; eth0 reset
+        // saturates cleanly at 0 instead of underflowing.
+        assert_eq!(
+            sys_net_step(
+                &mut last,
+                Some(sample(&[
+                    ("eth0", (1_000, 100)),
+                    ("wlan0", (40_000_006_000, 10_000_002_000)),
+                ])),
+                t3
+            ),
+            Some((3_000, 1_000))
+        );
+        // Transient read failure returns None while preserving the t3 baseline timestamp so
+        // recovery at t5 (4 s later) divides accumulated bytes by 4 s rather than 2 s.
+        assert_eq!(sys_net_step(&mut last, None, t4), None);
+        assert_eq!(
+            sys_net_step(
+                &mut last,
+                Some(sample(&[
+                    ("eth0", (5_000, 900)),
+                    ("wlan0", (40_000_010_000, 10_000_002_000)),
+                ])),
+                t5
+            ),
+            Some((2_000, 200))
+        );
+    }
+
+    #[test]
+    fn disk_rates_step_computes_per_disk_rates_and_preserves_baseline_across_transient_failure() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let t2 = t0 + Duration::from_secs(4);
+        let t3 = t0 + Duration::from_secs(6);
+        let t4 = t0 + Duration::from_secs(8);
+        let t5 = t0 + Duration::from_secs(10);
+        let t6 = t0 + Duration::from_secs(12);
+        let t7 = t0 + Duration::from_secs(14);
+        let t8 = t0 + Duration::from_secs(16);
+        let mut tracker = DiskTracker::default();
+        let d = |id: &str, label: &str, r, w| DiskCounter {
+            id: id.into(),
+            label: label.into(),
+            read_bytes: r,
+            write_bytes: w,
+        };
+        // Transient None before any baseline exists -> empty.
+        assert!(disk_rates_step(&mut tracker, None, t0).is_empty());
+
+        let first = disk_rates_step(
+            &mut tracker,
+            Some(vec![
+                d("nvme0n1", "/", 1000, 500),
+                d("nvme1n1", "Storage", 0, 0),
+            ]),
+            t0,
+        );
+        assert_eq!(first.len(), 2);
+        assert_eq!((first[0].label.as_str(), first[0].bytes_per_s), ("/", 0));
+        assert_eq!(
+            (first[1].label.as_str(), first[1].bytes_per_s),
+            ("Storage", 0)
+        );
+
+        let second = disk_rates_step(
+            &mut tracker,
+            Some(vec![
+                d("nvme0n1", "/", 5000, 2500),
+                d("nvme1n1", "Storage", 2000, 0),
+            ]),
+            t1,
+        );
+        assert_eq!(second[0].bytes_per_s, 3000);
+        assert_eq!(second[1].bytes_per_s, 1000);
+
+        // Failed PDH collect at t2 emits 0 B/s for the previously known disks while keeping t1's
+        // baseline intact; recovery at t3 (4 s after t1) divides the full 4 s delta by 4 s.
+        let missed = disk_rates_step(&mut tracker, None, t2);
+        assert_eq!(
+            missed
+                .iter()
+                .map(|r| (r.label.as_str(), r.bytes_per_s))
+                .collect::<Vec<_>>(),
+            [("/", 0), ("Storage", 0)]
+        );
+        let recovered = disk_rates_step(
+            &mut tracker,
+            Some(vec![
+                d("nvme0n1", "/", 13_000, 6_500),
+                d("nvme1n1", "Storage", 6_000, 0),
+            ]),
+            t3,
+        );
+        // nvme0n1: (8000 read + 4000 write) / 4 s = 3000 B/s (not 6000 B/s).
+        assert_eq!(recovered[0].bytes_per_s, 3000);
+        // nvme1n1: 4000 read / 4 s = 1000 B/s (not 2000 B/s).
+        assert_eq!(recovered[1].bytes_per_s, 1000);
+
+        // Single disk transiently missing for one fresh read (e.g. partial PDH channel at t4):
+        // nvme0n1 advances normally over 2 s, while nvme1n1 keeps its t3 baseline and divides
+        // over 4 s when it returns at t5.
+        let partial = disk_rates_step(
+            &mut tracker,
+            Some(vec![d("nvme0n1", "/", 17_000, 8_500)]),
+            t4,
+        );
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].bytes_per_s, 3000);
+
+        let single_recovered = disk_rates_step(
+            &mut tracker,
+            Some(vec![
+                d("nvme0n1", "/", 21_000, 10_500),
+                d("nvme1n1", "Storage", 14_000, 0),
+            ]),
+            t5,
+        );
+        // nvme0n1: 6000 / 2 s = 3000 B/s; nvme1n1: 8000 / 4 s = 2000 B/s (not 4000 B/s).
+        assert_eq!(single_recovered[0].bytes_per_s, 3000);
+        assert_eq!(single_recovered[1].bytes_per_s, 2000);
+
+        // A disk absent for >1 consecutive fresh read (t6 and t7) is pruned so re-appearing at t8
+        // establishes a clean 0 B/s baseline instead of diffing against stale counters.
+        let _ = disk_rates_step(
+            &mut tracker,
+            Some(vec![d("nvme0n1", "/", 25_000, 12_500)]),
+            t6,
+        );
+        let _ = disk_rates_step(
+            &mut tracker,
+            Some(vec![d("nvme0n1", "/", 29_000, 14_500)]),
+            t7,
+        );
+        let reattached = disk_rates_step(
+            &mut tracker,
+            Some(vec![
+                d("nvme0n1", "/", 33_000, 16_500),
+                d("nvme1n1", "Storage", 999_999, 0),
+            ]),
+            t8,
+        );
+        assert_eq!(reattached[0].bytes_per_s, 3000);
+        assert_eq!(reattached[1].bytes_per_s, 0);
     }
 
     #[test]

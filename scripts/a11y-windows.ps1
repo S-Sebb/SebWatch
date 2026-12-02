@@ -582,14 +582,39 @@ try {
     $menuDescOk = $menuBtn -and ($menuBtn.Description -like '*Theme*') -and ($menuBtn.Description -like '*shortcut*') -and ($menuBtn.Description -like '*version*')
     Check 'menu button describes Theme, shortcut and version' ([bool]$menuDescOk) "description='$($menuBtn.Description)'"
 
-    # 2. Tiles (Totals list): CPU first, Disk last, with values in descriptions.
+    # 2. Tiles (Totals list): CPU first, Disk present, Network last, with values in descriptions.
     $tiles = Get-ListItems 'Totals'
     $tileNames = @($tiles | ForEach-Object { $_.Name })
-    $tilesOk = $tiles.Count -ge 2 -and $tileNames[0] -eq 'CPU' -and $tileNames[-1] -eq 'Disk' `
+    $diskTile = $tiles | Where-Object { $_.Name -eq 'Disk' } | Select-Object -First 1
+    $tilesOk = $tiles.Count -ge 3 -and $tileNames[0] -eq 'CPU' -and ($null -ne $diskTile) -and $tileNames[-1] -eq 'Network' `
         -and ($tiles[0].Description -match 'cores|unavailable') `
-        -and ($tiles[-1].Description -match 'MB/s read \+ write|unavailable')
+        -and ($diskTile.Description -match 'MB/s|KB/s|GB/s|B/s|unavailable') `
+        -and ($tiles[-1].Description -match 'Down|unavailable')
     $tileSummary = ($tiles | ForEach-Object { "$($_.Name)='$($_.Description)'" }) -join '; '
-    Check 'tiles have CPU, Disk and readable descriptions' $tilesOk $tileSummary
+    Check 'tiles have CPU, Disk, Network and readable descriptions' $tilesOk $tileSummary
+
+    # 2b. Page tabs: RAM, VRAM, Disk; selecting VRAM exposes the VRAM tab panel.
+    $tabList = $script:nodes | Where-Object { $_.ControlType -eq 'Tab' } | Select-Object -First 1
+    $tabs = if ($tabList) { @((Get-Descendants $tabList) | Where-Object { $_.ControlType -eq 'TabItem' }) } else { @() }
+    $tabNames = @($tabs | ForEach-Object { $_.Name })
+    Check 'page tabs are RAM, VRAM and Disk' (($tabNames -join '|') -eq 'RAM|VRAM|Disk') "tabs=$($tabNames -join ', ')"
+    $vramTab = $tabs | Where-Object { $_.Name -eq 'VRAM' } | Select-Object -First 1
+    if ($vramTab) {
+        $selectedVram = [SebWatchUia]::Select($vramTab) -or [SebWatchUia]::Invoke($vramTab)
+        Start-Sleep -Milliseconds 500
+        Dump-Tree $hwnd
+        $vramPanel = $script:nodes | Where-Object { $_.ControlType -eq 'Pane' -and $_.Name -eq 'VRAM' } | Select-Object -First 1
+        Check 'VRAM tab exposes VRAM tab panel' ($selectedVram -and ($null -ne $vramPanel)) "selected=$selectedVram, panel=$($null -ne $vramPanel)"
+        $ramTab = $script:nodes | Where-Object { $_.ControlType -eq 'TabItem' -and $_.Name -eq 'RAM' } | Select-Object -First 1
+        if ($ramTab) {
+            [void]([SebWatchUia]::Select($ramTab) -or [SebWatchUia]::Invoke($ramTab))
+            Start-Sleep -Milliseconds 500
+            Dump-Tree $hwnd
+            $rows = Get-AppRows
+        }
+    } else {
+        Check 'VRAM tab exposes VRAM tab panel' $false 'VRAM tab missing'
+    }
 
     # 3. Column headers: Name first, RAM in use, CPU (cores); Windows-hidden columns absent.
     $headers = Get-ListItems 'Columns'

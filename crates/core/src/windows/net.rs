@@ -4,7 +4,7 @@
 //! identity-aware monotonic accumulators across process exits, PID reuse, transient pipe errors
 //! and helper restarts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 use super::ntprocess::NtProcess;
@@ -358,11 +358,33 @@ fn raw_pid_gen(raw: &Counters, pid: u32) -> u64 {
     raw.pid_gen.get(&pid).copied().unwrap_or(0)
 }
 
+/// Summary of one `MIB_IF_ROW2` entry for cross-platform filtering and unit tests.
+#[derive(Debug, Clone, Copy)]
+pub struct IfRowSummary {
+    pub luid: u64,
+    pub hardware: bool,
+    pub filter: bool,
+    pub oper_up: bool,
+    pub loopback: bool,
+    pub in_octets: u64,
+    pub out_octets: u64,
+}
+
+/// Collects per-interface `(in_octets, out_octets)` keyed by `InterfaceLuid` over active,
+/// non-loopback, non-filter hardware interfaces, matching Windows Task Manager's Network totals.
+pub fn collect_hardware_interfaces(rows: &[IfRowSummary]) -> BTreeMap<String, (u64, u64)> {
+    rows.iter()
+        .filter(|r| r.hardware && !r.filter && r.oper_up && !r.loopback)
+        .map(|r| (format!("{:#x}", r.luid), (r.in_octets, r.out_octets)))
+        .collect()
+}
+
 #[cfg(windows)]
-pub use native::read;
+pub use native::{read, system_net};
 
 #[cfg(windows)]
 mod native {
+    use std::collections::BTreeMap;
     use std::io;
     use std::ptr;
     use std::time::{Duration, Instant};
@@ -372,6 +394,10 @@ mod native {
         ERROR_SUCCESS, GENERIC_READ, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
         WAIT_OBJECT_0,
     };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_ROW2, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
     use windows_sys::Win32::Security::{
         CreateWellKnownSid, EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
@@ -385,7 +411,50 @@ mod native {
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
     use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
+    use super::{IfRowSummary, collect_hardware_interfaces};
     use crate::net::Counters;
+
+    /// Per-interface cumulative `(rx_bytes, tx_bytes)` across active non-filter hardware
+    /// interfaces via `GetIfTable2`, without requiring the privileged helper.
+    pub fn system_net() -> Option<BTreeMap<String, (u64, u64)>> {
+        let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+        // SAFETY: `GetIfTable2` allocates `table` on success; freed with `FreeMibTable` below.
+        let status = unsafe { GetIfTable2(&mut table) };
+        if status != ERROR_SUCCESS || table.is_null() {
+            return None;
+        }
+        // SAFETY: `table` is non-null and initialized by `GetIfTable2`.
+        let count = unsafe { (*table).NumEntries as usize };
+        if count == 0 {
+            // SAFETY: `table` was allocated by `GetIfTable2`.
+            unsafe { FreeMibTable(table.cast()) };
+            return Some(BTreeMap::new());
+        }
+        // SAFETY: derive the element pointer via `addr_of!` rather than borrowing the `[_; 1]`
+        // flexible-array field so provenance covers all `count` contiguous `MIB_IF_ROW2` entries.
+        let rows = unsafe {
+            let base = ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>();
+            std::slice::from_raw_parts(base, count)
+        };
+        let summaries: Vec<IfRowSummary> = rows
+            .iter()
+            .map(|r| IfRowSummary {
+                // SAFETY: `NET_LUID_LH` is a plain 64-bit union whose `Value` field is always valid.
+                luid: unsafe { r.InterfaceLuid.Value },
+                // Bit 0 of `InterfaceAndOperStatusFlags` is `HardwareInterface`;
+                // bit 1 is `FilterInterface` (NDIS filter modules mirror adapter counters).
+                hardware: r.InterfaceAndOperStatusFlags._bitfield & 0x01 != 0,
+                filter: r.InterfaceAndOperStatusFlags._bitfield & 0x02 != 0,
+                oper_up: r.OperStatus == IfOperStatusUp,
+                loopback: r.Type == IF_TYPE_SOFTWARE_LOOPBACK,
+                in_octets: r.InOctets,
+                out_octets: r.OutOctets,
+            })
+            .collect();
+        // SAFETY: `table` was allocated by `GetIfTable2`.
+        unsafe { FreeMibTable(table.cast()) };
+        Some(collect_hardware_interfaces(&summaries))
+    }
 
     /// Total time allowed to connect and read one snapshot from the helper.
     const TIMEOUT: Duration = Duration::from_secs(1);
@@ -1154,6 +1223,79 @@ mod tests {
         assert_eq!(
             accounting::rates(&d2, &d3, Duration::from_secs(1))[&app_b].io,
             Some((3000.0, 1000.0))
+        );
+    }
+
+    #[test]
+    fn collects_only_active_non_filter_non_loopback_hardware_interfaces() {
+        let rows = [
+            // Active Wi-Fi hardware NIC -> included.
+            IfRowSummary {
+                luid: 0x101,
+                hardware: true,
+                filter: false,
+                oper_up: true,
+                loopback: false,
+                in_octets: 1_000,
+                out_octets: 400,
+            },
+            // NDIS filter module stacked on the Wi-Fi NIC (mirrors counters) -> excluded!
+            IfRowSummary {
+                luid: 0x102,
+                hardware: true,
+                filter: true,
+                oper_up: true,
+                loopback: false,
+                in_octets: 1_000,
+                out_octets: 400,
+            },
+            // Active Ethernet hardware NIC -> included.
+            IfRowSummary {
+                luid: 0x201,
+                hardware: true,
+                filter: false,
+                oper_up: true,
+                loopback: false,
+                in_octets: 2_500,
+                out_octets: 600,
+            },
+            // Disconnected hardware NIC -> excluded.
+            IfRowSummary {
+                luid: 0x301,
+                hardware: true,
+                filter: false,
+                oper_up: false,
+                loopback: false,
+                in_octets: 9_999,
+                out_octets: 9_999,
+            },
+            // Virtual/VPN adapter (not hardware) -> excluded.
+            IfRowSummary {
+                luid: 0x401,
+                hardware: false,
+                filter: false,
+                oper_up: true,
+                loopback: false,
+                in_octets: 5_000,
+                out_octets: 5_000,
+            },
+            // Loopback -> excluded.
+            IfRowSummary {
+                luid: 0x501,
+                hardware: true,
+                filter: false,
+                oper_up: true,
+                loopback: true,
+                in_octets: 8_888,
+                out_octets: 8_888,
+            },
+        ];
+        assert_eq!(
+            collect_hardware_interfaces(&rows),
+            BTreeMap::from([
+                ("0x101".into(), (1_000, 400)),
+                ("0x201".into(), (2_500, 600)),
+            ])
         );
     }
 }

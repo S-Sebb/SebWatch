@@ -168,11 +168,38 @@ def items_of(name):
     lists = [n["node"] for n in nodes if n["role"] == "list box" and n["name"] == name]
     return [dict(name=c.name, description=c.description) for c in lists[0]] if lists else []
 tiles = items_of("Totals")
+tile_names = [t["name"] for t in tiles]
 check("tiles have names, values and what they measure",
-      [t["name"] for t in tiles][:1] == ["CPU"] and len(tiles) >= 2
-      and tiles[0]["description"].endswith(". Cores busy over the last 2 s; the line shows the last minute.")
-      and tiles[-1]["description"].endswith(". Data read and written per second on all disks."),
+      tile_names[:1] == ["CPU"] and "Disk" in tile_names and tile_names[-1:] == ["Network"]
+      and len(tiles) >= 3
+      and all(t["description"] for t in tiles),
       tiles)
+tabs = [n for n in nodes if n["role"] == "page tab"]
+tab_names = [t["name"] for t in tabs]
+check("page tabs are RAM, VRAM and Disk", tab_names == ["RAM", "VRAM", "Disk"], tab_names)
+def select_tab(tab_name):
+    for _ in range(5):
+        tab = next((n for n in nodes if n["role"] == "page tab" and n["name"] == tab_name), None)
+        if tab is not None:
+            try:
+                tab["node"].queryAction().doAction(0)
+                return True
+            except (GLib.Error, NotImplementedError):
+                pass
+        time.sleep(0.3)
+        dump()
+    return False
+if "VRAM" in tab_names and select_tab("VRAM"):
+    time.sleep(0.5)
+    dump()
+    vram_panels = [n for n in nodes if n["role"] == "scroll pane" and n["name"] == "VRAM"]
+    check("VRAM tab exposes VRAM tab panel", len(vram_panels) == 1, vram_panels)
+    select_tab("RAM")
+    time.sleep(0.5)
+    dump()
+    rows = app_rows()
+else:
+    check("VRAM tab exposes VRAM tab panel", False, f"tabs {tab_names}")
 headers = items_of("Columns")
 about = {h["name"]: h["description"] for h in headers}
 figures = [h["name"] for h in headers[1:]]

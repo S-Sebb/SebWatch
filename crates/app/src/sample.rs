@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use crate::model::{App, Closed, Exited, Igpu, Part, Snapshot, Unreadable};
+use crate::model::{App, Closed, DiskRate, Exited, Igpu, Part, Snapshot, Unreadable};
 use sebwatch_core::model::Capabilities;
 
 const K: f64 = 1024.0;
@@ -408,18 +408,32 @@ pub fn snapshot() -> Snapshot {
         closed,
         cpu_used: Some(2.6),
         cpu_cores: 16,
+        nvidia_name: Some("NVIDIA GeForce RTX 4060 Laptop GPU".into()),
         nvidia_percent: Some(0.0),
         igpu: Some(Igpu {
             vendor: "Intel".into(),
+            name: Some("Intel Iris Xe Graphics".into()),
             percent: 14.0,
             whole_device: true,
-            dedicated: 0,
             vram: false,
         }),
         vram: Some((b(0.3, G), b(8.0, G))),
         gpu_asleep: false,
         nvidia_unavailable: false,
         disk_per_s: Some(b(9.0, M)),
+        disks: vec![
+            DiskRate {
+                id: "nvme0n1".into(),
+                label: "/".into(),
+                bytes_per_s: b(7.6, M),
+            },
+            DiskRate {
+                id: "nvme1n1".into(),
+                label: "Storage".into(),
+                bytes_per_s: b(1.4, M),
+            },
+        ],
+        sys_net_per_s: Some((b(12.4, M), b(1.8, M))),
         net: Some("0.3.0".into()),
         pressure: Some(0.0),
         zswap: Some(sebwatch_core::model::Zswap {
@@ -478,6 +492,8 @@ pub fn unavailable() -> Snapshot {
     s.vram = None;
     s.nvidia_unavailable = true;
     s.disk_per_s = None;
+    s.disks.clear();
+    s.sys_net_per_s = None;
     for app in &mut s.apps {
         app.gpu_percent = None;
         app.vram = None;
@@ -542,14 +558,26 @@ pub fn windows() -> Snapshot {
             ..s.capabilities
         },
         commit: Some((b(18.2, G), b(25.2, G))),
+        disks: vec![
+            DiskRate {
+                id: "0 C:".into(),
+                label: "C:".into(),
+                bytes_per_s: b(7.6, M),
+            },
+            DiskRate {
+                id: "1 D:".into(),
+                label: "D:".into(),
+                bytes_per_s: b(1.4, M),
+            },
+        ],
         pressure: None,
         zswap: None,
         ..s
     }
 }
 
-/// A minute of readings at 2 s ending in `last`: CPU with a short burst, the GPU near idle, VRAM
-/// steady, disk with two spikes (the tiles' graphs, mockup T3).
+/// A minute of readings at 2 s ending in `last`: CPU with a short burst, the GPU near idle,
+/// multi-disk throughput with spikes, and network download/upload waves.
 pub fn minute(last: fn() -> Snapshot, start: Instant) -> Vec<Snapshot> {
     let wave = |base: f32, swing: f32, seed: f32, i: usize| {
         let t = i as f32 + seed;
@@ -572,11 +600,30 @@ pub fn minute(last: fn() -> Snapshot, start: Instant) -> Vec<Snapshot> {
                 if !s.gpu_asleep {
                     s.nvidia_percent = s.nvidia_percent.map(|_| wave(2.0, 2.0, 3.0, i));
                 }
-                let disk = match i {
+                let disk0 = match i {
                     8 => 12.0,
-                    _ => wave(2.0, 2.0, 1.0, i),
+                    _ => wave(3.0, 2.5, 1.0, i),
                 };
-                s.disk_per_s = Some(b(disk as f64, M));
+                let disk1 = match i {
+                    16 => 6.0,
+                    _ => wave(1.0, 1.0, 4.0, i),
+                };
+                s.disk_per_s = Some(b((disk0 + disk1) as f64, M));
+                if let Some(d0) = s.disks.get_mut(0) {
+                    d0.bytes_per_s = b(disk0 as f64, M);
+                }
+                if let Some(d1) = s.disks.get_mut(1) {
+                    d1.bytes_per_s = b(disk1 as f64, M);
+                }
+                if s.sys_net_per_s.is_some() {
+                    let down = match i {
+                        12 => 24.0,
+                        13 => 19.0,
+                        _ => wave(9.0, 5.0, 2.0, i),
+                    };
+                    let up = wave(1.8, 1.2, 7.0, i);
+                    s.sys_net_per_s = Some((b(down as f64, M), b(up as f64, M)));
+                }
             }
             s
         })

@@ -9,9 +9,10 @@ pub mod memory;
 pub mod naming;
 pub mod net;
 pub mod nvidia;
+pub mod pci_ids;
 pub mod processes;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -23,8 +24,8 @@ use std::time::{Duration, Instant};
 use crate::disk::{Folder, Mount, Progress, Space};
 use crate::host::Host;
 use crate::model::{
-    AppName, CLOSED_APPS, Capabilities, CpuIoSample, GroupKey, Igpu, Labels, MemorySnapshot,
-    Nvidia, ProcessRow, ProcessSample, Totals, Zswap,
+    AppName, CLOSED_APPS, Capabilities, CpuIoSample, DiskCounter, GroupKey, Igpu, Labels,
+    MemorySnapshot, Nvidia, ProcessRow, ProcessSample, Totals, Zswap,
 };
 use naming::Naming;
 
@@ -188,6 +189,14 @@ impl Host for Linux {
         net::cgroup_id(&cgroup_root().join(group.as_os_str()))
     }
 
+    fn system_net(&mut self) -> Option<BTreeMap<String, (u64, u64)>> {
+        net::system_net()
+    }
+
+    fn disks(&mut self) -> Option<Vec<DiskCounter>> {
+        disk::read_disks()
+    }
+
     fn mounts() -> Vec<Mount> {
         disk::mounts()
     }
@@ -227,6 +236,7 @@ impl IgpuReader {
         self.last = Some((now, sample));
         Igpu {
             vendor: self.device.vendor,
+            name: self.device.name.clone(),
             usage,
             unreadable,
             vram: None,

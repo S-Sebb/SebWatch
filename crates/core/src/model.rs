@@ -304,17 +304,40 @@ pub struct AppName {
     pub detail: Option<String>,
 }
 
+/// One physical disk's cumulative read and write bytes since boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskCounter {
+    /// Stable identifier across refreshes (e.g. `"nvme0n1"` on Linux, `"0 C:"` on Windows).
+    pub id: String,
+    /// Short display label for the Disk tile (e.g. `"/"`, `"Storage"`, `"C:"`, `"D:"`).
+    pub label: String,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Nvidia {
-    /// Asleep; it was left so.
-    Asleep,
+    /// Asleep; it was left so. Holds the cached/PCI model name if known.
+    Asleep(Option<String>),
     Awake(NvidiaGpu),
     /// Awake, its driver installed, but the driver failed to start or to read it.
-    NotAnswering,
+    NotAnswering(Option<String>),
+}
+
+impl Nvidia {
+    /// The GPU's exact model name if known (even while asleep or not answering).
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Nvidia::Asleep(name) | Nvidia::NotAnswering(name) => name.as_deref(),
+            Nvidia::Awake(gpu) => gpu.name.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NvidiaGpu {
+    /// Exact GPU model name (e.g. `"NVIDIA GeForce RTX 4060 Laptop GPU"`), when known.
+    pub name: Option<String>,
     pub vram_used_bytes: u64,
     pub vram_total_bytes: u64,
     /// Device busy %, None where the driver doesn't report it.
@@ -355,12 +378,27 @@ pub struct IgpuAppUsage {
 pub struct Igpu {
     /// "Intel" or "AMD".
     pub vendor: &'static str,
+    /// Exact GPU model name (e.g. `"Intel Iris Xe Graphics"`), when known.
+    pub name: Option<String>,
     pub usage: IgpuUsage,
     /// Groups with processes whose GPU use couldn't be read.
     pub unreadable: BTreeSet<GroupKey>,
     /// Its own memory in use and its size in bytes, for a card with at least 1 GB of it: the
     /// VRAM bar, where there is no NVIDIA GPU. None on Linux, which doesn't read them.
     pub vram: Option<(u64, u64)>,
+}
+
+/// Strips trademark noise (`(R)`, `(TM)`, `®`, `™`) and collapses whitespace from a raw GPU model
+/// name (e.g. DXGI `Description`, NVML name, or `pci.ids` string). Returns `None` if empty.
+pub fn clean_gpu_name(raw: &str) -> Option<String> {
+    let stripped = raw
+        .replace("(R)", "")
+        .replace("(r)", "")
+        .replace("(TM)", "")
+        .replace("(tm)", "")
+        .replace(['®', '™'], "");
+    let cleaned = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 #[cfg(test)]

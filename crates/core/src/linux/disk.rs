@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use crate::disk::{Folder, KEPT, Mount, Progress, Space};
+use crate::model::DiskCounter;
 
 /// Filesystems smaller than this (an EFI partition, `/boot`) aren't worth a picture.
 const SMALLEST: u64 = 1 << 30;
@@ -339,6 +340,259 @@ fn mounted_btrfs_subvol_paths(root: &Path, root_fsid: [u8; 16]) -> HashSet<PathB
         paths.insert(m.path.clone());
     }
     paths
+}
+
+/// Reads cumulative read/write byte counters for every real physical whole-disk block device from
+/// `/proc/diskstats` and `/sys/block/<dev>/device`, labelled by primary mount point (`"/"`,
+/// `"Storage"`, etc.) or short device name (`"nvme0"`, `"sda"`) when unmounted.
+pub fn read_disks() -> Option<Vec<DiskCounter>> {
+    let diskstats = fs::read_to_string("/proc/diskstats").ok()?;
+    let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    Some(collect_disks(
+        &diskstats,
+        &mounts,
+        Path::new("/sys/block"),
+        Path::new("/sys/class/block"),
+    ))
+}
+
+fn collect_disks(
+    diskstats: &str,
+    mounts_text: &str,
+    sys_block: &Path,
+    sys_class_block: &Path,
+) -> Vec<DiskCounter> {
+    let physical: Vec<(String, u64, u64)> = parse_diskstats(diskstats)
+        .into_iter()
+        .filter(|(name, _, _)| is_physical_disk(name, sys_block))
+        .collect();
+    let physical_names: HashSet<&str> = physical.iter().map(|(n, _, _)| n.as_str()).collect();
+    let mounts_by_disk =
+        map_mounts_to_disks(mounts_text, &physical_names, sys_block, sys_class_block);
+
+    let mut disks: Vec<DiskCounter> = physical
+        .into_iter()
+        .map(|(id, read_bytes, write_bytes)| {
+            let label = mounts_by_disk
+                .get(&id)
+                .and_then(|ms| pick_primary_mount(ms))
+                .map(mount_label)
+                .unwrap_or_else(|| short_disk_name(&id));
+            DiskCounter {
+                id,
+                label,
+                read_bytes,
+                write_bytes,
+            }
+        })
+        .collect();
+
+    // Put the root disk ("/") first, then mounted disks before unmounted ones, preserving stable
+    // device order within each tier.
+    disks.sort_by_key(|d| {
+        let tier = if d.label == "/" {
+            0
+        } else if mounts_by_disk.contains_key(&d.id) {
+            1
+        } else {
+            2
+        };
+        (tier, d.id.clone())
+    });
+    disks
+}
+
+/// Parses `/proc/diskstats` lines into `(device_name, read_bytes, write_bytes)` using 512-byte
+/// sectors (kernel `iostats.rst`: field 5 = sectors read, field 9 = sectors written).
+pub(crate) fn parse_diskstats(text: &str) -> Vec<(String, u64, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let _major = fields.next()?;
+            let _minor = fields.next()?;
+            let name = fields.next()?;
+            // fields after name: 0=reads_completed, 1=reads_merged, 2=sectors_read,
+            // 3=read_ms, 4=writes_completed, 5=writes_merged, 6=sectors_written.
+            let sectors_read: u64 = fields.nth(2)?.parse().ok()?;
+            let sectors_written: u64 = fields.nth(3)?.parse().ok()?;
+            Some((
+                name.to_string(),
+                sectors_read.saturating_mul(512),
+                sectors_written.saturating_mul(512),
+            ))
+        })
+        .collect()
+}
+
+/// A real physical whole-disk block device: has `/sys/block/<dev>/device`, is not an optical or
+/// floppy drive (`sr*`, `fd*`), and has non-zero size when sysfs reports one (skips empty
+/// removable card-reader slots).
+fn is_physical_disk(name: &str, sys_block: &Path) -> bool {
+    if name.starts_with("sr") || name.starts_with("fd") {
+        return false;
+    }
+    let dir = sys_block.join(name);
+    if !dir.join("device").exists() {
+        return false;
+    }
+    if let Ok(size) = fs::read_to_string(dir.join("size"))
+        && size.trim() == "0"
+    {
+        return false;
+    }
+    true
+}
+
+/// Maps each mounted block device in `/proc/self/mounts` back to its underlying physical disk(s).
+fn map_mounts_to_disks(
+    mounts_text: &str,
+    physical: &HashSet<&str>,
+    sys_block: &Path,
+    sys_class_block: &Path,
+) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let all_mounts = parse_all_mounts(mounts_text);
+    for entry in disk_mounts(&all_mounts) {
+        let resolved =
+            fs::canonicalize(&entry.device).unwrap_or_else(|_| PathBuf::from(&entry.device));
+        let Some(dev_name) = resolved.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let mut roots = Vec::new();
+        resolve_physical_disks(
+            dev_name,
+            physical,
+            sys_block,
+            sys_class_block,
+            0,
+            &mut roots,
+        );
+        let mount_str = entry.path.to_string_lossy().into_owned();
+        for disk in roots {
+            let bucket = map.entry(disk).or_default();
+            if !bucket.contains(&mount_str) {
+                bucket.push(mount_str.clone());
+            }
+        }
+    }
+    map
+}
+
+fn resolve_physical_disks(
+    dev_name: &str,
+    physical: &HashSet<&str>,
+    sys_block: &Path,
+    sys_class_block: &Path,
+    depth: u8,
+    out: &mut Vec<String>,
+) {
+    if depth > 4 {
+        return;
+    }
+    if physical.contains(dev_name) {
+        if !out.iter().any(|d| d == dev_name) {
+            out.push(dev_name.to_string());
+        }
+        return;
+    }
+    // Check sysfs partition parent (e.g. `/sys/class/block/nvme0n1p4` -> `.../nvme0n1/nvme0n1p4`).
+    if let Ok(canon) = fs::canonicalize(sys_class_block.join(dev_name))
+        && let Some(parent) = canon
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        && physical.contains(parent)
+    {
+        if !out.iter().any(|d| d == parent) {
+            out.push(parent.to_string());
+        }
+        return;
+    }
+    // Follow device-mapper / md RAID slaves (e.g. LUKS/LVM `/sys/block/dm-0/slaves/*`).
+    if let Ok(entries) = fs::read_dir(sys_block.join(dev_name).join("slaves")) {
+        let mut found = false;
+        for entry in entries.flatten() {
+            if let Some(slave) = entry.file_name().to_str() {
+                found = true;
+                resolve_physical_disks(slave, physical, sys_block, sys_class_block, depth + 1, out);
+            }
+        }
+        if found {
+            return;
+        }
+    }
+    // Pure partition-name fallback (used in tests without `/sys/class/block` symlinks).
+    if let Some(parent) = physical
+        .iter()
+        .copied()
+        .find(|disk| is_partition_of(dev_name, disk))
+        && !out.iter().any(|d| d == parent)
+    {
+        out.push(parent.to_string());
+    }
+}
+
+fn is_partition_of(part: &str, disk: &str) -> bool {
+    let Some(rest) = part.strip_prefix(disk) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    // nvme0n1p1 / mmcblk0p2 vs sda1 / vda1.
+    let digits = if disk.as_bytes().last().is_some_and(u8::is_ascii_digit) {
+        rest.strip_prefix('p').unwrap_or("")
+    } else {
+        rest
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Chooses the best mount point to name a physical disk: `"/"` always wins, then user-facing
+/// mounts (skipping `/boot*`, `/efi`, `/snap/*`, `/var/snap/*` when another mount exists),
+/// preferring `/home` and shorter paths.
+fn pick_primary_mount(mounts: &[String]) -> Option<&str> {
+    if mounts.iter().any(|m| m == "/") {
+        return Some("/");
+    }
+    let is_system_submount = |m: &str| {
+        m == "/boot"
+            || m.starts_with("/boot/")
+            || m == "/efi"
+            || m.starts_with("/efi/")
+            || m.starts_with("/snap/")
+            || m.starts_with("/var/snap/")
+    };
+    mounts
+        .iter()
+        .min_by_key(|m| (is_system_submount(m), *m != "/home", m.len(), m.as_str()))
+        .map(String::as_str)
+}
+
+/// Turns a primary mount point into a short Disk-tile label: `"/"` stays `"/"`, `"/mnt/Storage"`
+/// becomes `"Storage"`, `"/media/ssd1"` becomes `"ssd1"`.
+fn mount_label(mount: &str) -> String {
+    if mount == "/" {
+        return "/".to_string();
+    }
+    Path::new(mount)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mount.to_string())
+}
+
+/// Short device name when a physical disk is unmounted: `"nvme0n1"` -> `"nvme0"`, `"sda"` ->
+/// `"sda"`.
+fn short_disk_name(dev: &str) -> String {
+    if let Some(stem) = dev.strip_suffix("n1")
+        && stem.starts_with("nvme")
+        && stem.len() > 4
+        && stem[4..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return stem.to_string();
+    }
+    dev.to_string()
 }
 
 /// The model of the drive holding `device` (`/dev/nvme0n1p2`), from sysfs; None for a device
@@ -928,5 +1182,73 @@ mod tests {
             "nothing in /proc/<pid> is on /'s filesystem"
         );
         assert!(proc_dir.folders.is_empty());
+    }
+
+    #[test]
+    fn parses_diskstats_filters_physical_disks_and_labels_from_mounts() {
+        let root = tempfile::tempdir().unwrap();
+        let sys_block = root.path().join("block");
+        let sys_class = root.path().join("class_block");
+        fs::create_dir_all(&sys_class).unwrap();
+        for (dev, has_device, size) in [
+            ("loop0", false, "102400"),
+            ("dm-0", false, "500000"),
+            ("nvme0n1", true, "1875385008"),
+            ("nvme1n1", true, "15002931888"),
+            ("sda", true, "1000000"),
+            ("sdb", true, "0"),
+            ("sr0", true, "2097151"),
+        ] {
+            let dir = sys_block.join(dev);
+            fs::create_dir_all(&dir).unwrap();
+            if has_device {
+                fs::create_dir_all(dir.join("device")).unwrap();
+            }
+            fs::write(dir.join("size"), format!("{size}\n")).unwrap();
+        }
+
+        let diskstats = "\
+   7       0 loop0 80 0 100 10 0 0 200 0 0 10 10 0 0 0 0 0 0
+ 253       0 dm-0 10 0 50 1 0 0 60 0 0 1 1 0 0 0 0 0 0
+ 259       0 nvme0n1 100 0 1000 10 50 0 2000 20 0 10 30 0 0 0 0 0 0
+ 259       1 nvme0n1p1 10 0 100 1 5 0 200 2 0 1 3 0 0 0 0 0 0
+ 259       2 nvme0n1p4 90 0 900 9 45 0 1800 18 0 9 27 0 0 0 0 0 0
+ 259       5 nvme1n1 200 0 3000 30 100 0 4000 40 0 20 70 0 0 0 0 0 0
+   8       0 sda 10 0 20 1 5 0 40 2 0 1 3 0 0 0 0 0 0
+   8      16 sdb 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  11       0 sr0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+";
+        let mounts = "\
+/dev/nvme0n1p1 /boot/efi vfat rw 0 0
+/dev/nvme0n1p4 / ext4 rw 0 0
+/dev/nvme1n1 /mnt/Storage ext4 rw 0 0
+";
+        let disks = collect_disks(diskstats, mounts, &sys_block, &sys_class);
+        assert_eq!(
+            disks,
+            [
+                DiskCounter {
+                    id: "nvme0n1".into(),
+                    label: "/".into(),
+                    read_bytes: 1000 * 512,
+                    write_bytes: 2000 * 512,
+                },
+                DiskCounter {
+                    id: "nvme1n1".into(),
+                    label: "Storage".into(),
+                    read_bytes: 3000 * 512,
+                    write_bytes: 4000 * 512,
+                },
+                DiskCounter {
+                    id: "sda".into(),
+                    label: "sda".into(),
+                    read_bytes: 20 * 512,
+                    write_bytes: 40 * 512,
+                },
+            ]
+        );
+        assert_eq!(short_disk_name("nvme0n1"), "nvme0");
+        assert_eq!(short_disk_name("nvme1n2"), "nvme1n2");
+        assert_eq!(short_disk_name("sda"), "sda");
     }
 }
