@@ -1827,7 +1827,7 @@ fn igpu_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
         None => i18n::used_only(&bytes(used)),
     };
     Some(bar(
-        &gpu_bar_title(igpu.name.as_deref(), &igpu.vendor),
+        &i18n::igpu_bar_title(igpu.name.as_deref(), &igpu.vendor),
         total_label,
         segments,
         "",
@@ -2240,10 +2240,10 @@ mod tests {
         let zen = shown.rows.iter().find(|r| r.name == "Zen Browser").unwrap();
         assert_eq!(zen.igpu_tip, "");
         assert_eq!(cell(&shown, "Discord"), (NONE.into(), NONE.into()));
-        // Its memory bar (#96, #179, #189): exact GPU name + "VRAM", total capacity and dashed
-        // Free segment matching the dGPU VRAM bar.
+        // Its memory bar (#96, #179, #189): exact GPU name + "available memory", total capacity
+        // and dashed Free segment matching the dGPU VRAM bar.
         let bar = shown.igpu_memory.as_ref().unwrap();
-        assert_eq!(bar.title, "Intel Iris Xe Graphics VRAM");
+        assert_eq!(bar.title, "Intel Iris Xe Graphics available memory");
         assert_eq!(bar.total, "976 MB used of 7.6 GB");
         assert_eq!(
             names(bar),
@@ -2267,7 +2267,10 @@ mod tests {
         fallback.igpu.as_mut().unwrap().name = None;
         let fallback_shown = View::default().update(fallback);
         assert_eq!(fallback_shown.vram.unwrap().title, "NVIDIA GPU VRAM");
-        assert_eq!(fallback_shown.igpu_memory.unwrap().title, "Intel GPU VRAM");
+        assert_eq!(
+            fallback_shown.igpu_memory.unwrap().title,
+            "Intel GPU available memory"
+        );
 
         // Sorted by it, the busiest first.
         let mut view = View {
@@ -2355,7 +2358,7 @@ mod tests {
         zh.igpu.as_mut().unwrap().memory_used = Some(2 << 30);
         zh.igpu.as_mut().unwrap().memory_total = Some(8 << 30);
         let zh_bar = View::default().update(zh).igpu_memory.unwrap();
-        assert_eq!(zh_bar.title, "Intel Iris Xe Graphics 显存");
+        assert_eq!(zh_bar.title, "Intel Iris Xe Graphics 可用内存");
         assert_eq!(zh_bar.total, "已用 2.0 GB / 共 8.0 GB");
         assert_eq!(
             names(&zh_bar),
