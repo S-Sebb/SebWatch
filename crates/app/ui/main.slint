@@ -2571,7 +2571,8 @@ component DrivePicker {
     callback chosen(int);
     height: 28px;
     horizontal-stretch: 0;
-    min-width: row.preferred-width;
+    preferred-width: row.preferred-width;
+    min-width: Math.min(row.preferred-width, 160px);
     accessible-role: combobox;
     accessible-label: "Drive";
     accessible-value: root.current >= 0 ? root.drives[root.current].path : "";
@@ -2582,19 +2583,27 @@ component DrivePicker {
     ButtonFace {
         hover: area.has-hover;
     }
-    row := HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 8px;
-        spacing: 6px;
-        Label {
-            text: root.current >= 0 ? root.drives[root.current].path : "";
-            font-weight: Theme.picnic ? 800 : 700;
-        }
-        Muted {
-            text: root.current >= 0 ? root.drives[root.current].label : "";
-        }
-        Label {
-            text: "▾";
+    Rectangle {
+        clip: true;
+        row := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 8px;
+            spacing: 6px;
+            Label {
+                text: root.current >= 0 ? root.drives[root.current].path : "";
+                font-weight: Theme.picnic ? 800 : 700;
+                overflow: elide;
+                min-width: Math.min(self.preferred-width, 60px);
+            }
+            Muted {
+                text: root.current >= 0 ? root.drives[root.current].label : "";
+                overflow: elide;
+                min-width: 0;
+                horizontal-stretch: 1;
+            }
+            Label {
+                text: "▾";
+            }
         }
     }
     area := Clickable {
@@ -2612,8 +2621,11 @@ component DrivePicker {
         }
     }
     list := PopupWindow {
-        y: root.height + (Theme.picnic ? 8px : 2px);
-        width: 380px;
+        property <length> max-room: Math.max(240px, WindowFrame.seen-width - 16px);
+        width: Math.max(Math.min(Math.max(360px, root.width), self.max-room), Math.min(popup-content.preferred-width, 560px, self.max-room));
+        x: Math.max(8px - root.absolute-position.x, Math.min(0, WindowFrame.seen-width - 8px - self.width - root.absolute-position.x));
+        y: Math.min(root.height + (Theme.picnic ? 8px : 2px), WindowFrame.seen-height - 8px - self.height - root.absolute-position.y);
+        close-policy: close-on-click-outside;
         Rectangle {
             background: Theme.popup;
             border-width: Theme.picnic ? 3px : 1px;
@@ -2623,10 +2635,11 @@ component DrivePicker {
             drop-shadow-offset-y: 3px;
             drop-shadow-offset-x: Theme.picnic ? 3px : 0;
             drop-shadow-color: Theme.picnic ? #5B331C30 : #00000040;
-            VerticalLayout {
+            popup-content := VerticalLayout {
                 padding: Theme.picnic ? 7px : 4px;
                 for d[i] in root.drives: Rectangle {
                     height: 28px;
+                    clip: true;
                     background: i == root.current ? Theme.selection : item.has-hover ? Theme.hover : transparent;
                     border-radius: Theme.picnic ? 0 : 3px;
                     HorizontalLayout {
@@ -2636,10 +2649,14 @@ component DrivePicker {
                         Label {
                             text: d.path;
                             font-weight: Theme.picnic ? 800 : 700;
+                            overflow: elide;
+                            min-width: Math.min(self.preferred-width, 100px);
                         }
                         Label {
                             text: d.label;
                             horizontal-stretch: 1;
+                            min-width: 0;
+                            overflow: elide;
                         }
                         Muted {
                             text: d.note == "" ? d.space : d.space + " · " + d.note;
@@ -2742,32 +2759,6 @@ component DiskPage {
                     horizontal-alignment: center;
                 }
             }
-            // Centred in the chart's room.
-            if !root.disk.scanned: VerticalLayout {
-                x: 12px;
-                y: (parent.height - self.height) / 2;
-                width: parent.width - 24px;
-                height: self.preferred-height;
-                spacing: 8px;
-                Paragraph {
-                    color: Theme.muted;
-                    text: root.disk.progress-text;
-                    font-size: Theme.small;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-                Rectangle {
-                    height: 6px;
-                    background: Theme.track;
-                    border-radius: Theme.picnic ? 0 : 3px;
-                    Rectangle {
-                        x: 0;
-                        width: parent.width * root.disk.progress;
-                        background: Theme.accent;
-                        border-radius: parent.border-radius;
-                    }
-                }
-            }
             touch := TouchArea {
                 mouse-cursor: root.disk.pointer ? MouseCursor.pointer : MouseCursor.default;
                 changed mouse-x => {
@@ -2836,7 +2827,8 @@ component DiskPage {
                     horizontal-stretch: 1;
                 }
                 PushButton {
-                    text: root.disk.scanning ? "Cancel" : "Rescan";
+                    min-width: self.preferred-width;
+                    text: root.disk.scanning ? "Cancel" : root.disk.scanned ? "Rescan" : "Scan";
                     clicked => {
                         if root.disk.scanning {
                             root.cancel();
@@ -2942,6 +2934,37 @@ component DiskPage {
                         font-size: Theme.small;
                         horizontal-alignment: right;
                     }
+                }
+            }
+            if !root.disk.scanned && root.disk.scanning: VerticalLayout {
+                padding-top: 8px;
+                spacing: 6px;
+                Paragraph {
+                    color: Theme.muted;
+                    text: root.disk.progress-text;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    height: 6px;
+                    background: Theme.track;
+                    border-radius: Theme.picnic ? 0 : 3px;
+                    clip: true;
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * root.disk.progress;
+                        background: Theme.accent;
+                        border-radius: parent.border-radius;
+                    }
+                }
+            }
+            if !root.disk.scanned && !root.disk.scanning && root.disk.error == "" && root.disk.drive >= 0: VerticalLayout {
+                padding-top: 8px;
+                Paragraph {
+                    color: Theme.muted;
+                    text: "Not scanned yet — scan to see space by folder";
+                    font-size: Theme.small;
+                    wrap: word-wrap;
                 }
             }
         }

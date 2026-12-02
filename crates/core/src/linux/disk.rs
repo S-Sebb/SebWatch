@@ -13,29 +13,83 @@ use crate::disk::{Folder, KEPT, Mount, Progress, Space};
 /// Filesystems smaller than this (an EFI partition, `/boot`) aren't worth a picture.
 const SMALLEST: u64 = 1 << 30;
 
+/// Btrfs superblock magic (`BTRFS_SUPER_MAGIC` in `linux/magic.h`).
+const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+
+/// `_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)` in `linux/btrfs.h`.
+const BTRFS_IOC_FS_INFO: libc::Ioctl = 0x8400_941f_u32 as libc::Ioctl;
+
+#[repr(C)]
+struct BtrfsFsInfoArgs {
+    max_id: u64,
+    num_devices: u64,
+    fsid: [u8; 16],
+    reserved: [u8; 992],
+}
+
+const _: () = assert!(std::mem::size_of::<BtrfsFsInfoArgs>() == 1024);
+
 /// Disk filesystems in `/proc/self/mounts`: on a block device, not a loop device (snaps), each
-/// device and btrfs subvolume once, at its first mount point (bind mounts share it).
+/// device and btrfs subvolume once, at its first mount point (bind mounts share it), collapsing
+/// child btrfs subvolumes mounted strictly under another mount of the same btrfs filesystem.
 pub fn mounts() -> Vec<Mount> {
     let text = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    parse_mounts(&text)
+    let entries: Vec<(Mount, Option<[u8; 16]>)> = parse_mounts(&text)
         .into_iter()
         .filter_map(|(device, path, fs_type)| {
             let Space { used, total, id } = space(&path)?;
-            (total >= SMALLEST).then(|| Mount {
-                label: model(&device).unwrap_or(fs_type),
-                path,
-                used,
-                total,
-                id,
+            if total < SMALLEST {
+                return None;
+            }
+            let fsid = (fs_type == "btrfs")
+                .then(|| open(&path).and_then(|fd| btrfs_fsid(fd.as_raw_fd())))
+                .flatten();
+            Some((
+                Mount {
+                    label: model(&device).unwrap_or(fs_type),
+                    path,
+                    used,
+                    total,
+                    id,
+                },
+                fsid,
+            ))
+        })
+        .collect();
+    collapse_btrfs_mounts(entries)
+}
+
+/// True when `path` sits strictly under `ancestor` (component-wise).
+fn is_strict_child(path: &Path, ancestor: &Path) -> bool {
+    path != ancestor && path.starts_with(ancestor)
+}
+
+/// Drops any btrfs mount whose path is strictly under another mount with the same 16-byte btrfs
+/// filesystem UUID (handles multi-device btrfs or device path aliases in `/proc/self/mounts`).
+fn collapse_btrfs_mounts(entries: Vec<(Mount, Option<[u8; 16]>)>) -> Vec<Mount> {
+    let btrfs_paths: Vec<(&Path, [u8; 16])> = entries
+        .iter()
+        .filter_map(|(m, fsid)| fsid.map(|id| (m.path.as_path(), id)))
+        .collect();
+    entries
+        .iter()
+        .filter(|(m, fsid)| {
+            !fsid.is_some_and(|id| {
+                btrfs_paths
+                    .iter()
+                    .any(|&(other, other_id)| other_id == id && is_strict_child(&m.path, other))
             })
         })
+        .map(|(m, _)| m.clone())
         .collect()
 }
 
-/// (device, mount point, type) of each disk filesystem, each device and subvolume once.
+/// (device, mount point, type) of each disk filesystem, each device and subvolume once, omitting
+/// btrfs subvolumes mounted strictly under another mount of the same btrfs device.
 fn parse_mounts(text: &str) -> Vec<(String, PathBuf, String)> {
     let mut seen = HashSet::new();
-    text.lines()
+    let mounts: Vec<(String, PathBuf, String)> = text
+        .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let (device, path, fs_type) = (fields.next()?, fields.next()?, fields.next()?);
@@ -47,6 +101,18 @@ fn parse_mounts(text: &str) -> Vec<(String, PathBuf, String)> {
                 (device.into(), PathBuf::from(path), fs_type.into())
             })
         })
+        .collect();
+    mounts
+        .iter()
+        .filter(|(device, path, fs_type)| {
+            if fs_type != "btrfs" {
+                return true;
+            }
+            !mounts.iter().any(|(other_dev, other_path, other_fs)| {
+                other_fs == "btrfs" && other_dev == device && is_strict_child(path, other_path)
+            })
+        })
+        .cloned()
         .collect()
 }
 
@@ -91,11 +157,32 @@ fn of(st: &libc::statvfs) -> Space {
     }
 }
 
-/// Every file and folder under `root` on `root`'s filesystem (mount points of other filesystems
-/// are left out), as the space it takes on disk; a file with several hard links counts once.
-/// Folders that can't be read count as empty. With it, the filesystem's space and id as read on
-/// the scan's own handle at its end, whatever is mounted at `root` by then. None if cancelled,
-/// or if `root` is a link.
+/// The 16-byte Btrfs filesystem UUID (`fsid`) of `fd`, shared by every subvolume of the same
+/// Btrfs filesystem (unlike `statvfs::f_fsid`, into which the kernel XORs each subvolume's root
+/// object id). `None` if `fd` is not on Btrfs or the query fails.
+fn btrfs_fsid(fd: i32) -> Option<[u8; 16]> {
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open and `st` a writable statfs.
+    if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if st.f_type as u64 != BTRFS_SUPER_MAGIC {
+        return None;
+    }
+    let mut args: BtrfsFsInfoArgs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open on Btrfs and `args` matches `struct btrfs_ioctl_fs_info_args`.
+    if unsafe { libc::ioctl(fd, BTRFS_IOC_FS_INFO, &mut args) } != 0 {
+        return None;
+    }
+    Some(args.fsid)
+}
+
+/// Every file and folder under `root` on `root`'s filesystem (including child Btrfs subvolumes of
+/// the same filesystem, while leaving out mount points of other filesystems), as the space it
+/// takes on disk; a file with several hard links counts once. Folders that can't be read count as
+/// empty. With it, the filesystem's space and id as read on the scan's own handle at its end,
+/// whatever is mounted at `root` by then. None if cancelled, or if `root` is a link.
 ///
 /// The root and each folder are opened without following links, each from its parent's open
 /// handle, and their filesystem checked on that handle: run as root, a folder swapped for a link
@@ -103,13 +190,37 @@ fn of(st: &libc::statvfs) -> Space {
 pub fn scan(root: &Path, progress: &Progress) -> Option<(Folder, Space)> {
     let dir = open(root)?;
     let fd = dir.as_raw_fd();
-    let device = stat(fd, None)?.st_dev;
+    let root_st = stat(fd, None)?;
+    let btrfs = btrfs_fsid(fd);
     // Kept open past the walk, which takes over `dir`, for the space at the end.
     let held = dir.try_clone().ok()?;
-    let mut linked = HashSet::new();
-    let mut folder = walk(dir, device, &mut linked, progress)?;
+    let mut ctx = WalkContext {
+        btrfs,
+        linked: HashSet::new(),
+        visited: HashSet::from([(root_st.st_dev, root_st.st_ino)]),
+        progress,
+    };
+    let mut folder = walk(dir, root_st.st_dev, &mut ctx)?;
     folder.name = root.display().to_string();
     Some((folder, space_of(held.as_raw_fd())?))
+}
+
+struct WalkContext<'a> {
+    /// For a Btrfs root, its 16-byte filesystem UUID so child subvolumes of the same filesystem
+    /// are scanned despite having distinct synthetic `st_dev` values.
+    btrfs: Option<[u8; 16]>,
+    /// Hard-linked files already counted, keyed by `(st_dev, st_ino)` because inode numbers
+    /// restart per Btrfs subvolume.
+    linked: HashSet<(u64, u64)>,
+    /// Directories already visited, keyed by `(st_dev, st_ino)`, guarding against bind-mount
+    /// loops and duplicate subvolume mounts.
+    visited: HashSet<(u64, u64)>,
+    progress: &'a Progress,
+}
+
+/// Whether a file with `(st_dev, st_ino)` and `st_nlink` should be counted.
+fn should_count_file(linked: &mut HashSet<(u64, u64)>, dev: u64, ino: u64, nlink: u64) -> bool {
+    nlink < 2 || linked.insert((dev, ino))
 }
 
 /// `path` opened as a folder, not through a link at its end.
@@ -144,12 +255,7 @@ impl Drop for Listing {
     }
 }
 
-fn walk(
-    dir: OwnedFd,
-    device: u64,
-    linked: &mut HashSet<u64>,
-    progress: &Progress,
-) -> Option<Folder> {
+fn walk(dir: OwnedFd, device: u64, ctx: &mut WalkContext<'_>) -> Option<Folder> {
     let mut folder = Folder::default();
     // The folder's own entries take space too.
     if let Some(st) = stat(dir.as_raw_fd(), None) {
@@ -165,7 +271,7 @@ fn walk(
     let fd = unsafe { libc::dirfd(listing.0) };
     loop {
         // Per entry: a folder of a million files alone takes seconds.
-        if progress.cancel.load(Ordering::Relaxed) {
+        if ctx.progress.cancel.load(Ordering::Relaxed) {
             return None;
         }
         // SAFETY: an open DIR; the entry stays valid until the next readdir.
@@ -180,10 +286,11 @@ fn walk(
         let Some(st) = stat(fd, Some(name)) else {
             continue;
         };
-        if st.st_dev != device {
+        let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        if st.st_dev != device && !(is_dir && ctx.btrfs.is_some()) {
             continue;
         }
-        if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+        if is_dir {
             let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
             // SAFETY: `fd` is open and `name` a valid C string; a returned fd is ours.
             let sub = unsafe { libc::openat(fd, name.as_ptr(), flags) };
@@ -192,20 +299,28 @@ fn walk(
             }
             let sub = unsafe { OwnedFd::from_raw_fd(sub) };
             // What was opened, not what was listed: it may have been swapped since.
-            if stat(sub.as_raw_fd(), None).is_none_or(|s| s.st_dev != device) {
+            let Some(sub_st) = stat(sub.as_raw_fd(), None) else {
+                continue;
+            };
+            let same_fs = sub_st.st_dev == device
+                || ctx
+                    .btrfs
+                    .is_some_and(|fsid| btrfs_fsid(sub.as_raw_fd()) == Some(fsid));
+            if !same_fs || !ctx.visited.insert((sub_st.st_dev, sub_st.st_ino)) {
                 continue;
             }
-            let mut sub = walk(sub, device, linked, progress)?;
+            let mut sub = walk(sub, sub_st.st_dev, ctx)?;
             folder.size += sub.size;
             if sub.size >= KEPT {
                 sub.name = String::from_utf8_lossy(name.to_bytes()).into();
                 folder.folders.push(sub);
             }
-        } else if st.st_nlink < 2 || linked.insert(st.st_ino) {
+        } else if should_count_file(&mut ctx.linked, st.st_dev, st.st_ino, st.st_nlink) {
             let size = st.st_blocks as u64 * 512;
             folder.size += size;
-            progress.files.fetch_add(1, Ordering::Relaxed);
-            progress.bytes.fetch_add(size, Ordering::Relaxed);
+            folder.files += size;
+            ctx.progress.files.fetch_add(1, Ordering::Relaxed);
+            ctx.progress.bytes.fetch_add(size, Ordering::Relaxed);
         }
     }
     folder.folders.sort_by_key(|f| std::cmp::Reverse(f.size));
@@ -238,6 +353,100 @@ mod tests {
     }
 
     #[test]
+    fn btrfs_child_subvolumes_collapse_under_parent_mount() {
+        // Standard Btrfs layout: /, /home, /swap on the same partition collapse to /,
+        // while /boot (ext4) and /mnt/Storage (another device) stay.
+        let text = "/dev/nvme0n1p3 / btrfs rw,subvol=/@ 0 0\n\
+                    /dev/nvme0n1p3 /home btrfs rw,subvol=/@home 0 0\n\
+                    /dev/nvme0n1p3 /swap btrfs rw,subvol=/@swap 0 0\n\
+                    /dev/nvme0n1p2 /boot ext4 rw 0 0\n\
+                    /dev/sda1 /mnt/Storage btrfs rw,subvol=/ 0 0\n";
+        assert_eq!(
+            parse_mounts(text),
+            [
+                ("/dev/nvme0n1p3".into(), "/".into(), "btrfs".into()),
+                ("/dev/nvme0n1p2".into(), "/boot".into(), "ext4".into()),
+                ("/dev/sda1".into(), "/mnt/Storage".into(), "btrfs".into()),
+            ]
+        );
+
+        // Order doesn't matter: /home listed before / still collapses under /.
+        let reversed = "/dev/nvme0n1p3 /home btrfs rw,subvol=/@home 0 0\n\
+                        /dev/nvme0n1p3 / btrfs rw,subvol=/@ 0 0\n";
+        assert_eq!(
+            parse_mounts(reversed),
+            [("/dev/nvme0n1p3".into(), "/".into(), "btrfs".into())]
+        );
+
+        // Standalone subvolumes with no common parent mount are both kept, including prefix traps.
+        let standalone = "/dev/sda1 /mnt/a btrfs rw,subvol=/@a 0 0\n\
+                          /dev/sda1 /mnt/ab btrfs rw,subvol=/@ab 0 0\n\
+                          /dev/sda1 /mnt/b btrfs rw,subvol=/@b 0 0\n\
+                          /dev/sda1 /mnt/a/nested btrfs rw,subvol=/@nested 0 0\n";
+        assert_eq!(
+            parse_mounts(standalone),
+            [
+                ("/dev/sda1".into(), "/mnt/a".into(), "btrfs".into()),
+                ("/dev/sda1".into(), "/mnt/ab".into(), "btrfs".into()),
+                ("/dev/sda1".into(), "/mnt/b".into(), "btrfs".into()),
+            ]
+        );
+
+        // Separate ext4 /home partition under a Btrfs / is untouched.
+        let separate_home = "/dev/nvme0n1p3 / btrfs rw,subvol=/@ 0 0\n\
+                             /dev/nvme0n1p4 /home ext4 rw 0 0\n";
+        assert_eq!(
+            parse_mounts(separate_home),
+            [
+                ("/dev/nvme0n1p3".into(), "/".into(), "btrfs".into()),
+                ("/dev/nvme0n1p4".into(), "/home".into(), "ext4".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn collapse_btrfs_mounts_handles_shared_fsid_across_devices() {
+        let fsid_a = [1u8; 16];
+        let fsid_b = [2u8; 16];
+        let mount = |path: &str, id: u64| Mount {
+            path: path.into(),
+            label: "SSD".into(),
+            used: 100,
+            total: 1000,
+            id,
+        };
+        let collapsed = collapse_btrfs_mounts(vec![
+            (mount("/", 1), Some(fsid_a)),
+            (mount("/home", 2), Some(fsid_a)),
+            (mount("/mnt/Storage", 3), Some(fsid_b)),
+            (mount("/boot", 4), None),
+        ]);
+        let paths: Vec<&Path> = collapsed.iter().map(|m| m.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            [
+                Path::new("/"),
+                Path::new("/mnt/Storage"),
+                Path::new("/boot")
+            ]
+        );
+    }
+
+    #[test]
+    fn hardlinks_are_deduplicated_per_device_and_inode() {
+        let mut linked = HashSet::new();
+        // Same inode on two different Btrfs subvolumes (distinct st_dev) must both count.
+        assert!(should_count_file(&mut linked, 30, 256, 2));
+        assert!(should_count_file(&mut linked, 31, 256, 2));
+        // Second hard link on the same subvolume is deduplicated.
+        assert!(!should_count_file(&mut linked, 30, 256, 2));
+        assert!(!should_count_file(&mut linked, 31, 256, 2));
+        // Files with a single link always count without entering the set.
+        assert!(should_count_file(&mut linked, 30, 999, 1));
+        assert!(should_count_file(&mut linked, 30, 999, 1));
+    }
+
+    #[test]
     fn scan_adds_up_folders_counts_hard_links_once_and_keeps_big_folders() {
         let root = tempfile::tempdir().unwrap();
         let big = root.path().join("big/inner");
@@ -255,7 +464,10 @@ mod tests {
         assert_eq!(names, ["big"]);
         let big = &tree.folders[0];
         assert!(big.size >= 3 << 20 && big.size < 4 << 20, "{}", big.size);
+        assert_eq!(big.files, 0);
         assert_eq!(big.folders[0].name, "inner");
+        assert!(big.folders[0].files >= 3 << 20 && big.folders[0].files < 4 << 20);
+        assert_eq!(tree.files, 0);
         assert!(tree.size > big.size && tree.size < big.size + (1 << 20));
         assert_eq!(progress.files.load(Ordering::Relaxed), 2);
 
@@ -274,13 +486,23 @@ mod tests {
     fn scan_stays_on_its_filesystem() {
         let root = Path::new("/");
         let progress = Progress::default();
-        let device = stat(open(root).unwrap().as_raw_fd(), None).unwrap().st_dev;
+        let root_fd = open(root).unwrap();
+        let root_st = stat(root_fd.as_raw_fd(), None).unwrap();
+        let btrfs = btrfs_fsid(root_fd.as_raw_fd());
         // Not `/proc/self`: a link, which the root isn't opened through.
         let proc_dir = open(Path::new(&format!("/proc/{}", std::process::id()))).unwrap();
-        assert_ne!(stat(proc_dir.as_raw_fd(), None).unwrap().st_dev, device);
+        assert_ne!(
+            stat(proc_dir.as_raw_fd(), None).unwrap().st_dev,
+            root_st.st_dev
+        );
         // Only the top level: walking all of `/` would take seconds.
-        let mut linked = HashSet::new();
-        let proc_dir = walk(proc_dir, device, &mut linked, &progress).unwrap();
+        let mut ctx = WalkContext {
+            btrfs,
+            linked: HashSet::new(),
+            visited: HashSet::from([(root_st.st_dev, root_st.st_ino)]),
+            progress: &progress,
+        };
+        let proc_dir = walk(proc_dir, root_st.st_dev, &mut ctx).unwrap();
         assert_eq!(
             proc_dir.size, 0,
             "nothing in /proc/<pid> is on /'s filesystem"
