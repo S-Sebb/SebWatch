@@ -1,9 +1,10 @@
 import { Theme, ThemeChoice, Art, SegmentKind, SegmentFill, Swatch, Dashed, Card, Chevron } from "theme.slint";
+import { L10n, LanguageChoice } from "l10n.slint";
 import { WindowFrame, TitleBar, WindowBody, WindowEdges } from "frame.slint";
 // For frame.rs, which does what the system's frame would.
 export { WindowFrame, ResizeEdge } from "frame.slint";
 
-export { Theme, ThemeChoice, Art, SegmentKind }
+export { Theme, ThemeChoice, L10n, LanguageChoice, Art, SegmentKind }
 
 // One line of a bar section's tooltip that breaks it down: "Kernel", "168 MB".
 export struct SegmentPart {
@@ -794,7 +795,7 @@ component SwapExplain {
             alignment: center;
             InfoTrigger {
                 keyboard: root.keyboard;
-                accessible-label: "Memory pressure high";
+                accessible-label: L10n.pressure-high;
                 open(keyboard) => {
                     root.open(keyboard);
                 }
@@ -836,7 +837,7 @@ component SwapExplain {
                             }
                         }
                         Label {
-                            text: "Memory pressure high";
+                            text: L10n.pressure-high;
                             font-size: Theme.small;
                         }
                     }
@@ -906,17 +907,17 @@ component SwapExplain {
                         spacing-vertical: 3px;
                         Row {
                             Muted {
-                                text: "Most in swap";
+                                text: L10n.most-in-swap;
                                 font-size: Theme.small;
                                 horizontal-stretch: 1;
                             }
                             Muted {
-                                text: "RAM";
+                                text: L10n.swap-col-ram;
                                 font-size: Theme.small;
                                 horizontal-alignment: right;
                             }
                             Muted {
-                                text: "Swap";
+                                text: L10n.swap-col-swap;
                                 font-size: Theme.small;
                                 horizontal-alignment: right;
                             }
@@ -926,7 +927,7 @@ component SwapExplain {
                                 spacing: 5px;
                                 accessible-role: list-item;
                                 accessible-label: s.name;
-                                accessible-description: "RAM " + s.ram + ", swap " + s.swap;
+                                accessible-description: L10n.swap-col-ram + " " + s.ram + ", " + L10n.swap-col-swap + " " + s.swap;
                                 VerticalLayout {
                                     alignment: center;
                                     Swatch {
@@ -1049,7 +1050,7 @@ component TileFigure inherits VerticalLayout {
     // No value while the GPU sleeps (the unit says so), but the same room for it.
     Label {
         text: root.value;
-        font-family: Theme.title-font;
+        font-family: Theme.display-font;
         font-size: root.compact ? (Theme.picnic ? 20px : 14.5px) : (Theme.picnic ? 28px : 22px);
         // Without the font's full leading, leaving the graph more room.
         height: 26px;
@@ -1198,7 +1199,7 @@ component TileStrip inherits FocusScope {
     property <int> rows: ceil(self.tiles.length / self.columns);
     focus-on-click: false;
     accessible-role: list;
-    accessible-label: "Totals";
+    accessible-label: L10n.totals-label;
     accessible-item-count: self.tiles.length;
     accessible-delegate-focus: self.at;
     key-pressed(event) => {
@@ -1454,10 +1455,15 @@ component MenuSwitch inherits Rectangle {
 
 component MenuButton {
     property <[{choice: ThemeChoice, name: string, note: string}]> choices: [
-        { choice: ThemeChoice.system, name: "System", note: Theme.windows ? "(follows Windows)" : "(follows the desktop)" },
-        { choice: ThemeChoice.light, name: Theme.windows ? "Windows Light" : "Light", note: "" },
-        { choice: ThemeChoice.dark, name: Theme.windows ? "Windows Dark" : "Dark", note: "" },
-        { choice: ThemeChoice.sebchat, name: "SebChat", note: "" },
+        { choice: ThemeChoice.system, name: L10n.theme-system, note: Theme.windows ? L10n.theme-system-note-windows : L10n.theme-system-note-desktop },
+        { choice: ThemeChoice.light, name: Theme.windows ? L10n.theme-light-windows : L10n.theme-light, note: "" },
+        { choice: ThemeChoice.dark, name: Theme.windows ? L10n.theme-dark-windows : L10n.theme-dark, note: "" },
+        { choice: ThemeChoice.sebchat, name: L10n.theme-sebchat, note: "" },
+    ];
+    property <[{choice: LanguageChoice, name: string, note: string}]> languages: [
+        { choice: LanguageChoice.system, name: L10n.language-system, note: Theme.windows ? L10n.language-system-note-windows : L10n.language-system-note-desktop },
+        { choice: LanguageChoice.english, name: "English", note: "" },
+        { choice: LanguageChoice.zh-cn, name: "简体中文", note: "" },
     ];
     in property <bool> enabled: true;
     // The window's right edge as seen; the menu ends where Breeze's menu button does, so it sits
@@ -1475,26 +1481,28 @@ component MenuButton {
     }
     property <bool> updating: Updates.state == UpdateState.updating;
     property <bool> can-check: !self.updating && Updates.state != UpdateState.checking;
-    property <string> update-label: Updates.state == UpdateState.failed ? "Try again" : Updates.from-source ? "Open the release page ↗" : "Update to " + Updates.latest;
+    property <string> update-label: Updates.state == UpdateState.failed ? L10n.version-try-again : Updates.from-source ? L10n.version-release-page : L10n.version-update-prefix + Updates.latest;
     // The Version section's items, Check for updates last in both lists so a check that finds an
     // update never puts another button where it was; the switch comes after them.
     property <[{action: VersionAction, label: string, enabled: bool, strong: bool}]> actions: self.offered ? [
         { action: VersionAction.update, label: self.update-label, enabled: !self.updating, strong: true },
-        { action: VersionAction.notes, label: "Patch notes", enabled: true, strong: false },
-        { action: VersionAction.check, label: "Check for updates", enabled: self.can-check, strong: false },
+        { action: VersionAction.notes, label: L10n.version-patch-notes, enabled: true, strong: false },
+        { action: VersionAction.check, label: L10n.version-check, enabled: self.can-check, strong: false },
     ] : [
-        { action: VersionAction.notes, label: "Patch notes", enabled: true, strong: false },
-        { action: VersionAction.check, label: "Check for updates", enabled: self.can-check, strong: false },
+        { action: VersionAction.notes, label: L10n.version-patch-notes, enabled: true, strong: false },
+        { action: VersionAction.check, label: L10n.version-check, enabled: self.can-check, strong: false },
     ];
     // The Network section (#70): when a helper answers or one sits beside the app to install.
     property <bool> net-shown: NetHelper.running != "" || NetHelper.bundled != "";
     // Its one button, empty for none. It is the menu's last item, so it never takes another
     // button's place when it comes or goes.
-    property <string> net-label: NetHelper.bundled == "" ? "" : NetHelper.error != "" ? "Try again" : NetHelper.running == "" ? "Enable…" : NetHelper.outdated ? "Update to " + NetHelper.bundled : "";
-    // The Shortcut section's items, after the themes: Change shortcut… and its switch.
+    property <string> net-label: NetHelper.bundled == "" ? "" : NetHelper.error != "" ? L10n.version-try-again : NetHelper.running == "" ? L10n.network-enable : NetHelper.outdated ? L10n.version-update-prefix + NetHelper.bundled : "";
+    // Section offsets: Theme, Language, Shortcut (when controls are shown), Version, then Network.
+    property <int> first-language: self.choices.length;
+    property <int> first-shortcut: self.first-language + self.languages.length;
     property <bool> shortcut-controls: Shortcut.shown && Shortcut.unavailable == "";
     property <int> shortcut-count: self.shortcut-controls ? 2 : 0;
-    property <int> first-action: self.choices.length + self.shortcut-count;
+    property <int> first-action: self.first-shortcut + self.shortcut-count;
     // Where the switch and the Network button are among the menu's items.
     property <int> auto-index: self.first-action + self.actions.length;
     property <int> count: self.auto-index + 1 + (self.net-label != "" ? 1 : 0);
@@ -1508,8 +1516,9 @@ component MenuButton {
         }
     }
     callback chosen(ThemeChoice);
-    // The item the keyboard is on: a theme, a shortcut item, a version item, then the Network
-    // button.
+    callback language-chosen(LanguageChoice);
+    // The item the keyboard is on: a theme, a language, a shortcut item, a version item, then the
+    // Network button.
     property <int> current;
     // The keyboard is on the Network button (kept when the Version section's items change).
     property <bool> on-net;
@@ -1556,8 +1565,8 @@ component MenuButton {
     width: 100%;
     height: 100%;
     accessible-role: button;
-    accessible-label: "Menu";
-    accessible-description: "Theme" + (Shortcut.shown ? ", shortcut" : "") + (self.net-shown ? ", version and network helper" : " and version") + (self.has-update ? ", update to " + Updates.latest + " available" : "");
+    accessible-label: L10n.menu-label;
+    accessible-description: L10n.menu-desc-theme + L10n.menu-desc-language + (Shortcut.shown ? L10n.menu-desc-shortcut : "") + (self.net-shown ? L10n.menu-desc-version-net : L10n.menu-desc-version) + (self.has-update ? L10n.menu-desc-update-prefix + Updates.latest + L10n.menu-desc-update-suffix : "");
     accessible-action-default => {
         root.open(false);
     }
@@ -1645,6 +1654,12 @@ component MenuButton {
         root.close();
     }
 
+    function choose-language(choice: LanguageChoice) {
+        L10n.choice = choice;
+        root.language-chosen(choice);
+        root.close();
+    }
+
     function act(action: VersionAction) {
         if action == VersionAction.update && Updates.from-source {
             Updates.release-page();
@@ -1716,12 +1731,38 @@ component MenuButton {
         y: root.height + (Theme.picnic ? 8px : 2px);
         // Wide enough for "Network helper 0.2.1  Out of date".
         width: 244px;
+        // Cap height in short windows so the menu stays inside the visible window, clear of
+        // SebChat's shadow, scrolling its sections if needed.
+        property <length> max-tall: Math.max(120px, WindowFrame.seen-height - 8px - (root.absolute-position.y + self.y));
         // Checking and updating keep it open, to show how they went.
         close-policy: close-on-click-outside;
         box := Rectangle {
             y: 0;
-            height: self.preferred-height;
-            // Up and Down across both sections, skipping greyed items; Home, End, Enter, Space and
+            height: Math.min(menu-content.preferred-height, menu.max-tall);
+            property <bool> overflows: menu-content.preferred-height > self.height;
+
+            function reveal-item() {
+                if !self.overflows {
+                    menu-scroll.content-y = 0px;
+                    return;
+                }
+                let lowest = min(0px, menu-scroll.height - menu-scroll.content-height);
+                if root.current <= 0 {
+                    menu-scroll.content-y = 0px;
+                } else if root.current >= root.count - 1 {
+                    menu-scroll.content-y = lowest;
+                } else {
+                    let top = root.current < root.first-language ? themes.y + root.current * 26px : root.current < root.first-shortcut ? language-group.y + (root.current - root.first-language) * 26px : root.current < root.first-action ? shortcut.y + (root.current - root.first-shortcut) * 30px : root.current <= root.auto-index ? version.y + (root.current - root.first-action) * 28px : network.y;
+                    let bottom = top + 30px;
+                    if top + menu-scroll.content-y < 4px {
+                        menu-scroll.content-y = min(0px, -(top - 4px));
+                    } else if bottom + menu-scroll.content-y > menu-scroll.height - 4px {
+                        menu-scroll.content-y = max(lowest, menu-scroll.height - bottom - 4px);
+                    }
+                }
+            }
+
+            // Up and Down across all sections, skipping greyed items; Home, End, Enter, Space and
             // Escape.
             function key(event: KeyEvent) -> EventResult {
                 if Shortcut.recording {
@@ -1741,9 +1782,11 @@ component MenuButton {
                     root.current = root.enabled-at(count - 1) ? count - 1 : count - 2;
                 } else if event.text == Key.Return || event.text == " " {
                     root.keyboard = true;
-                    if root.current < root.choices.length {
+                    if root.current < root.first-language {
                         root.choose(root.choices[root.current].choice);
-                    } else if root.current == root.choices.length && root.shortcut-controls {
+                    } else if root.current < root.first-shortcut {
+                        root.choose-language(root.languages[root.current - root.first-language].choice);
+                    } else if root.current == root.first-shortcut && root.shortcut-controls {
                         root.start-recording();
                     } else if root.current < root.first-action {
                         root.switch-shortcut();
@@ -1765,9 +1808,12 @@ component MenuButton {
                 }
                 root.keyboard = true;
                 root.remember();
+                self.reveal-item();
                 // The screen reader's focus follows into the section it moved to.
-                if root.current < root.choices.length {
+                if root.current < root.first-language {
                     themes.focus();
+                } else if root.current < root.first-shortcut {
+                    language-group.focus();
                 } else if root.current < root.first-action {
                     shortcut.focus();
                 } else if root.current <= root.auto-index {
@@ -1786,375 +1832,464 @@ component MenuButton {
             drop-shadow-offset-y: 3px;
             drop-shadow-offset-x: Theme.picnic ? 3px : 0;
             drop-shadow-color: Theme.picnic ? #5B331C30 : #00000040;
-            VerticalLayout {
-                padding: 4px;
-                spacing: 0;
-                HorizontalLayout {
-                    padding-left: 10px;
-                    height: 24px;
-                    Muted {
-                        text: "Theme";
-                        font-size: Theme.small;
-                        font-weight: Theme.picnic ? 800 : 400;
+            menu-scroll := Flickable {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                mouse-drag-pan-enabled: false;
+                content-width: self.width;
+                content-height: menu-content.preferred-height;
+                menu-content := VerticalLayout {
+                    width: menu-scroll.width;
+                    padding: 4px;
+                    spacing: 0;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        height: 24px;
+                        Muted {
+                            text: L10n.theme-heading;
+                            font-size: Theme.small;
+                            font-weight: Theme.picnic ? 800 : 400;
+                        }
                     }
-                }
-                // Only the items in the scope, so the screen reader's focus follows `current`.
-                themes := FocusScope {
-                    accessible-role: radio-group;
-                    accessible-label: "Theme";
-                    accessible-delegate-focus: root.current;
-                    accessible-item-count: root.choices.length;
-                    init => {
-                        self.focus();
-                    }
-                    key-pressed(event) => {
-                        box.key(event)
-                    }
-                    key-released(event) => {
-                        root.record-released(event)
-                    }
-                    VerticalLayout {
-                        for c[i] in root.choices: Rectangle {
-                            height: 26px;
-                            border-radius: Theme.picnic ? 0 : 3px;
-                            background: Theme.choice == c.choice ? Theme.selection : item.has-hover ? Theme.hover : transparent;
-                            accessible-role: radio-button;
-                            accessible-label: c.name;
-                            accessible-description: c.note;
-                            accessible-checkable: true;
-                            accessible-checked: Theme.choice == c.choice;
-                            accessible-item-index: i;
-                            accessible-action-default => {
-                                root.choose(c.choice);
-                            }
-                            Label {
-                                x: 9px;
-                                text: Theme.choice == c.choice ? "✓" : "";
-                            }
-                            HorizontalLayout {
-                                padding-left: 26px;
-                                spacing: 4px;
-                                alignment: start;
-                                Label {
-                                    text: c.name;
-                                    as-drawn: c.note != "";
-                                }
-                                Muted {
-                                    text: c.note;
-                                    color: Theme.choice == c.choice ? Theme.selected-muted : Theme.muted;
-                                }
-                            }
-                            if i == root.current && root.keyboard: FocusRing {
-                                width: 100%;
-                                height: 100%;
-                            }
-                            item := TouchArea {
-                                clicked => {
+                    // Only the items in the scope, so the screen reader's focus follows `current`.
+                    themes := FocusScope {
+                        accessible-role: radio-group;
+                        accessible-label: L10n.theme-heading;
+                        accessible-delegate-focus: root.current;
+                        accessible-item-count: root.choices.length;
+                        init => {
+                            self.focus();
+                        }
+                        key-pressed(event) => {
+                            box.key(event)
+                        }
+                        key-released(event) => {
+                            root.record-released(event)
+                        }
+                        VerticalLayout {
+                            for c[i] in root.choices: Rectangle {
+                                height: 26px;
+                                border-radius: Theme.picnic ? 0 : 3px;
+                                background: Theme.choice == c.choice ? Theme.selection : item.has-hover ? Theme.hover : transparent;
+                                accessible-role: radio-button;
+                                accessible-label: c.name;
+                                accessible-description: c.note;
+                                accessible-checkable: true;
+                                accessible-checked: Theme.choice == c.choice;
+                                accessible-item-index: i;
+                                accessible-action-default => {
                                     root.choose(c.choice);
                                 }
-                            }
-                        }
-                    }
-                }
-                Rectangle {
-                    height: 9px;
-                    Rectangle {
-                        x: 6px;
-                        width: parent.width - 12px;
-                        height: 1px;
-                        background: Theme.line;
-                    }
-                }
-                if Shortcut.shown: HorizontalLayout {
-                    padding-left: 10px;
-                    height: 24px;
-                    Muted {
-                        text: "Shortcut";
-                        font-size: Theme.small;
-                        font-weight: Theme.picnic ? 800 : 400;
-                    }
-                }
-                if Shortcut.shown && Shortcut.unavailable != "": VerticalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    padding-top: 2px;
-                    padding-bottom: 5px;
-                    Paragraph {
-                        color: Theme.muted;
-                        text: Shortcut.unavailable;
-                        font-size: Theme.small;
-                        wrap: word-wrap;
-                    }
-                }
-                // The keys, and while recording the ones held so far, in a key cap.
-                if root.shortcut-controls: VerticalLayout {
-                    padding-left: 10px;
-                    padding-right: 8px;
-                    padding-bottom: 4px;
-                    spacing: 2px;
-                    accessible-role: text;
-                    accessible-label: "Open SebWatch with";
-                    accessible-description: Shortcut.keys + (Shortcut.error != "" ? ". " + Shortcut.error : "");
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Label {
-                            text: "Open SebWatch with";
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
-                        }
-                        Rectangle {
-                            horizontal-stretch: 0;
-                            border-width: 1px;
-                            border-radius: Theme.picnic ? 0 : 3px;
-                            border-color: Shortcut.recording ? Theme.accent : Theme.button-line;
-                            background: Theme.button;
-                            HorizontalLayout {
-                                padding-left: 6px;
-                                padding-right: 6px;
-                                padding-top: 2px;
-                                padding-bottom: 2px;
                                 Label {
-                                    text: Shortcut.recording ? (Shortcut.held != "" ? Shortcut.held : "…") : Shortcut.keys;
-                                    color: Shortcut.recording ? Theme.accent : Theme.fg;
+                                    x: 9px;
+                                    text: Theme.choice == c.choice ? "✓" : "";
+                                }
+                                HorizontalLayout {
+                                    padding-left: 26px;
+                                    spacing: 4px;
+                                    alignment: start;
+                                    Label {
+                                        text: c.name;
+                                        as-drawn: c.note != "";
+                                    }
+                                    Muted {
+                                        text: c.note;
+                                        color: Theme.choice == c.choice ? Theme.selected-muted : Theme.muted;
+                                    }
+                                }
+                                if i == root.current && root.keyboard: FocusRing {
+                                    width: 100%;
+                                    height: 100%;
+                                }
+                                item := TouchArea {
+                                    clicked => {
+                                        root.choose(c.choice);
+                                    }
                                 }
                             }
                         }
                     }
-                    if Shortcut.error != "": Label {
-                        text: Shortcut.error;
-                        wrap: word-wrap;
-                        color: Theme.negative;
+                    Rectangle {
+                        height: 9px;
+                        Rectangle {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            height: 1px;
+                            background: Theme.line;
+                        }
                     }
-                }
-                shortcut := FocusScope {
-                    accessible-role: groupbox;
-                    accessible-label: "Shortcut";
-                    accessible-delegate-focus: root.current - root.choices.length;
-                    accessible-item-count: root.shortcut-count;
-                    key-pressed(event) => {
-                        box.key(event)
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        height: 24px;
+                        Muted {
+                            text: L10n.language-heading;
+                            font-size: Theme.small;
+                            font-weight: Theme.picnic ? 800 : 400;
+                        }
                     }
-                    key-released(event) => {
-                        root.record-released(event)
+                    language-group := FocusScope {
+                        accessible-role: radio-group;
+                        accessible-label: L10n.language-heading;
+                        accessible-delegate-focus: root.current - root.first-language;
+                        accessible-item-count: root.languages.length;
+                        key-pressed(event) => {
+                            box.key(event)
+                        }
+                        key-released(event) => {
+                            root.record-released(event)
+                        }
+                        VerticalLayout {
+                            for l[i] in root.languages: Rectangle {
+                                height: 26px;
+                                border-radius: Theme.picnic ? 0 : 3px;
+                                background: L10n.choice == l.choice ? Theme.selection : lang-item.has-hover ? Theme.hover : transparent;
+                                accessible-role: radio-button;
+                                accessible-label: l.name;
+                                accessible-description: l.note;
+                                accessible-checkable: true;
+                                accessible-checked: L10n.choice == l.choice;
+                                accessible-item-index: i;
+                                accessible-action-default => {
+                                    root.choose-language(l.choice);
+                                }
+                                Label {
+                                    x: 9px;
+                                    text: L10n.choice == l.choice ? "✓" : "";
+                                }
+                                HorizontalLayout {
+                                    padding-left: 26px;
+                                    spacing: 4px;
+                                    alignment: start;
+                                    Label {
+                                        text: l.name;
+                                        as-drawn: l.note != "";
+                                    }
+                                    Muted {
+                                        text: l.note;
+                                        color: L10n.choice == l.choice ? Theme.selected-muted : Theme.muted;
+                                    }
+                                }
+                                if i + root.first-language == root.current && root.keyboard: FocusRing {
+                                    width: 100%;
+                                    height: 100%;
+                                }
+                                lang-item := TouchArea {
+                                    clicked => {
+                                        root.choose-language(l.choice);
+                                    }
+                                }
+                            }
+                        }
                     }
-                    // A layout, so the popup grows to fit the section.
+                    Rectangle {
+                        height: 9px;
+                        Rectangle {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            height: 1px;
+                            background: Theme.line;
+                        }
+                    }
+                    if Shortcut.shown: HorizontalLayout {
+                        padding-left: 10px;
+                        height: 24px;
+                        Muted {
+                            text: L10n.shortcut-heading;
+                            font-size: Theme.small;
+                            font-weight: Theme.picnic ? 800 : 400;
+                        }
+                    }
+                    if Shortcut.shown && Shortcut.unavailable != "": VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 2px;
+                        padding-bottom: 5px;
+                        Paragraph {
+                            color: Theme.muted;
+                            text: Shortcut.unavailable;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                        }
+                    }
+                    // The keys, and while recording the ones held so far, in a key cap.
+                    if root.shortcut-controls: VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        padding-bottom: 4px;
+                        spacing: 2px;
+                        accessible-role: text;
+                        accessible-label: L10n.shortcut-open-with;
+                        accessible-description: Shortcut.keys + (Shortcut.error != "" ? ". " + Shortcut.error : "");
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Label {
+                                text: L10n.shortcut-open-with;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                horizontal-stretch: 0;
+                                border-width: 1px;
+                                border-radius: Theme.picnic ? 0 : 3px;
+                                border-color: Shortcut.recording ? Theme.accent : Theme.button-line;
+                                background: Theme.button;
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    padding-top: 2px;
+                                    padding-bottom: 2px;
+                                    Label {
+                                        text: Shortcut.recording ? (Shortcut.held != "" ? Shortcut.held : "…") : Shortcut.keys;
+                                        color: Shortcut.recording ? Theme.accent : Theme.fg;
+                                    }
+                                }
+                            }
+                        }
+                        if Shortcut.error != "": Label {
+                            text: Shortcut.error;
+                            wrap: word-wrap;
+                            color: Theme.negative;
+                        }
+                    }
+                    shortcut := FocusScope {
+                        accessible-role: groupbox;
+                        accessible-label: L10n.shortcut-heading;
+                        accessible-delegate-focus: root.current - root.first-shortcut;
+                        accessible-item-count: root.shortcut-count;
+                        key-pressed(event) => {
+                            box.key(event)
+                        }
+                        key-released(event) => {
+                            root.record-released(event)
+                        }
+                        // A layout, so the popup grows to fit the section.
+                        VerticalLayout {
+                            if root.shortcut-controls: VerticalLayout {
+                                VerticalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    padding-top: 2px;
+                                    padding-bottom: 4px;
+                                    MenuAction {
+                                        text: Shortcut.recording ? L10n.shortcut-press : L10n.shortcut-change;
+                                        primary: Shortcut.recording || Shortcut.error != "";
+                                        focused: root.current == root.first-shortcut && root.keyboard;
+                                        accessible-item-index: 0;
+                                        clicked => {
+                                            root.keyboard = false;
+                                            root.current = root.first-shortcut;
+                                            shortcut.focus();
+                                            root.start-recording();
+                                        }
+                                    }
+                                }
+                                MenuSwitch {
+                                    text: L10n.shortcut-use;
+                                    checked: Shortcut.on;
+                                    focused: root.current == root.first-shortcut + 1 && root.keyboard;
+                                    accessible-item-index: 1;
+                                    toggled => {
+                                        root.keyboard = false;
+                                        root.switch-shortcut();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if Shortcut.shown: Rectangle {
+                        height: 9px;
+                        Rectangle {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            height: 1px;
+                            background: Theme.line;
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        height: 24px;
+                        Muted {
+                            text: L10n.version-heading;
+                            font-size: Theme.small;
+                            font-weight: Theme.picnic ? 800 : 400;
+                        }
+                    }
+                    // The running version and how its check or update went.
                     VerticalLayout {
-                        if root.shortcut-controls: VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 3px;
+                        padding-bottom: 5px;
+                        spacing: 2px;
+                        accessible-role: text;
+                        accessible-label: running.text;
+                        accessible-description: Updates.status + (Updates.detail != "" ? ". " + Updates.detail : "");
+                        HorizontalLayout {
+                            spacing: 8px;
+                            running := Label {
+                                text: root.updating ? L10n.version-updating-prefix + Updates.latest + "…" : "SebWatch " + Updates.running;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            Label {
+                                text: Updates.status;
+                                horizontal-stretch: 0;
+                                // The accent and red are too faint for text: news in the text colour.
+                                color: Updates.state == UpdateState.failed || Updates.state == UpdateState.check-failed || Updates.state == UpdateState.available ? Theme.fg : Theme.muted;
+                            }
+                        }
+                        if Updates.detail != "": Paragraph {
+                            color: Theme.muted;
+                            text: Updates.detail;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                        }
+                        if root.updating && Updates.progress >= 0: Rectangle {
+                            height: 8px;
+                            Rectangle {
+                                y: parent.height - self.height;
+                                height: 4px;
+                                border-radius: Theme.picnic ? 0 : 2px;
+                                background: Theme.track;
+                                clip: true;
+                                Rectangle {
+                                    x: 0;
+                                    width: parent.width * Updates.progress;
+                                    background: Theme.accent;
+                                }
+                            }
+                        }
+                    }
+                    version := FocusScope {
+                        accessible-role: groupbox;
+                        accessible-label: L10n.version-heading;
+                        accessible-delegate-focus: root.current - root.first-action;
+                        accessible-item-count: root.actions.length + 1;
+                        key-pressed(event) => {
+                            box.key(event)
+                        }
+                        key-released(event) => {
+                            root.record-released(event)
+                        }
+                        VerticalLayout {
                             VerticalLayout {
                                 padding-left: 8px;
                                 padding-right: 8px;
                                 padding-top: 2px;
-                                padding-bottom: 4px;
-                                MenuAction {
-                                    text: Shortcut.recording ? "Press the new shortcut" : "Change shortcut…";
-                                    primary: Shortcut.recording || Shortcut.error != "";
-                                    focused: root.current == root.choices.length && root.keyboard;
-                                    accessible-item-index: 0;
+                                padding-bottom: 6px;
+                                spacing: 4px;
+                                for a[i] in root.actions: MenuAction {
+                                    text: a.label;
+                                    enabled: a.enabled;
+                                    primary: a.strong;
+                                    focused: i + root.first-action == root.current && root.keyboard;
+                                    accessible-item-index: i;
                                     clicked => {
                                         root.keyboard = false;
-                                        root.current = root.choices.length;
-                                        shortcut.focus();
-                                        root.start-recording();
+                                        root.act(a.action);
                                     }
                                 }
                             }
                             MenuSwitch {
-                                text: "Use the shortcut";
-                                checked: Shortcut.on;
-                                focused: root.current == root.choices.length + 1 && root.keyboard;
-                                accessible-item-index: 1;
+                                text: L10n.version-auto-check;
+                                checked: Updates.auto-check;
+                                focused: root.current == root.auto-index && root.keyboard;
+                                accessible-description: L10n.version-auto-check-desc;
+                                accessible-item-index: root.actions.length;
                                 toggled => {
                                     root.keyboard = false;
-                                    root.switch-shortcut();
+                                    root.act(VersionAction.auto);
                                 }
                             }
                         }
                     }
-                }
-                if Shortcut.shown: Rectangle {
-                    height: 9px;
-                    Rectangle {
-                        x: 6px;
-                        width: parent.width - 12px;
-                        height: 1px;
-                        background: Theme.line;
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: 10px;
-                    height: 24px;
-                    Muted {
-                        text: "Version";
-                        font-size: Theme.small;
-                        font-weight: Theme.picnic ? 800 : 400;
-                    }
-                }
-                // The running version and how its check or update went.
-                VerticalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    padding-top: 3px;
-                    padding-bottom: 5px;
-                    spacing: 2px;
-                    accessible-role: text;
-                    accessible-label: running.text;
-                    accessible-description: Updates.status + (Updates.detail != "" ? ". " + Updates.detail : "");
-                    HorizontalLayout {
-                        spacing: 8px;
-                        running := Label {
-                            text: root.updating ? "Updating to " + Updates.latest + "…" : "SebWatch " + Updates.running;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-                        Label {
-                            text: Updates.status;
-                            horizontal-stretch: 0;
-                            // The accent and red are too faint for text: news in the text colour.
-                            color: Updates.state == UpdateState.failed || Updates.state == UpdateState.check-failed || Updates.state == UpdateState.available ? Theme.fg : Theme.muted;
-                        }
-                    }
-                    if Updates.detail != "": Paragraph {
-                        color: Theme.muted;
-                        text: Updates.detail;
-                        font-size: Theme.small;
-                        wrap: word-wrap;
-                    }
-                    if root.updating && Updates.progress >= 0: Rectangle {
-                        height: 8px;
+                    if root.net-shown: Rectangle {
+                        height: 9px;
                         Rectangle {
-                            y: parent.height - self.height;
-                            height: 4px;
-                            border-radius: Theme.picnic ? 0 : 2px;
-                            background: Theme.track;
-                            clip: true;
-                            Rectangle {
-                                x: 0;
-                                width: parent.width * Updates.progress;
-                                background: Theme.accent;
+                            x: 6px;
+                            width: parent.width - 12px;
+                            height: 1px;
+                            background: Theme.line;
+                        }
+                    }
+                    if root.net-shown: HorizontalLayout {
+                        padding-left: 10px;
+                        height: 24px;
+                        Muted {
+                            text: L10n.network-heading;
+                            font-size: Theme.small;
+                            font-weight: Theme.picnic ? 800 : 400;
+                        }
+                    }
+                    // The helper's version and state, as the Version section's line.
+                    if root.net-shown: VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 3px;
+                        padding-bottom: 5px;
+                        spacing: 2px;
+                        accessible-role: text;
+                        accessible-label: helper.text;
+                        accessible-description: net-status.text;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            helper := Label {
+                                text: NetHelper.running == "" ? L10n.network-helper : L10n.network-helper + " " + NetHelper.running;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            net-status := Label {
+                                // A failure's reason in a few words ("Not authorised").
+                                text: NetHelper.enabling ? (NetHelper.running == "" ? L10n.network-enabling : L10n.network-updating) : NetHelper.error != "" ? NetHelper.error : NetHelper.running == "" ? L10n.network-not-installed : NetHelper.outdated ? L10n.network-out-of-date : L10n.network-running;
+                                horizontal-stretch: 0;
+                                // News in the text colour, as in the Version section.
+                                color: !NetHelper.enabling && (NetHelper.error != "" || NetHelper.outdated) ? Theme.fg : Theme.muted;
                             }
                         }
                     }
-                }
-                version := FocusScope {
-                    accessible-role: groupbox;
-                    accessible-label: "Version";
-                    accessible-delegate-focus: root.current - root.first-action;
-                    accessible-item-count: root.actions.length + 1;
-                    key-pressed(event) => {
-                        box.key(event)
-                    }
-                    key-released(event) => {
-                        root.record-released(event)
-                    }
-                    VerticalLayout {
+                    network := FocusScope {
+                        accessible-role: groupbox;
+                        accessible-label: L10n.network-heading;
+                        accessible-delegate-focus: 0;
+                        accessible-item-count: root.net-label != "" ? 1 : 0;
+                        key-pressed(event) => {
+                            box.key(event)
+                        }
+                        key-released(event) => {
+                            root.record-released(event)
+                        }
+                        // A layout, so the popup grows to fit the button.
                         VerticalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            padding-top: 2px;
-                            padding-bottom: 6px;
-                            spacing: 4px;
-                            for a[i] in root.actions: MenuAction {
-                                text: a.label;
-                                enabled: a.enabled;
-                                primary: a.strong;
-                                focused: i + root.first-action == root.current && root.keyboard;
-                                accessible-item-index: i;
-                                clicked => {
-                                    root.keyboard = false;
-                                    root.act(a.action);
-                                }
-                            }
-                        }
-                        MenuSwitch {
-                            text: "Check automatically";
-                            checked: Updates.auto-check;
-                            focused: root.current == root.auto-index && root.keyboard;
-                            accessible-description: "At every start and once a day";
-                            accessible-item-index: root.actions.length;
-                            toggled => {
-                                root.keyboard = false;
-                                root.act(VersionAction.auto);
-                            }
-                        }
-                    }
-                }
-                if root.net-shown: Rectangle {
-                    height: 9px;
-                    Rectangle {
-                        x: 6px;
-                        width: parent.width - 12px;
-                        height: 1px;
-                        background: Theme.line;
-                    }
-                }
-                if root.net-shown: HorizontalLayout {
-                    padding-left: 10px;
-                    height: 24px;
-                    Muted {
-                        text: "Network";
-                        font-size: Theme.small;
-                        font-weight: Theme.picnic ? 800 : 400;
-                    }
-                }
-                // The helper's version and state, as the Version section's line.
-                if root.net-shown: VerticalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    padding-top: 3px;
-                    padding-bottom: 5px;
-                    spacing: 2px;
-                    accessible-role: text;
-                    accessible-label: helper.text;
-                    accessible-description: net-status.text;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        helper := Label {
-                            text: NetHelper.running == "" ? "Network helper" : "Network helper " + NetHelper.running;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-                        net-status := Label {
-                            // A failure's reason in a few words ("Not authorised").
-                            text: NetHelper.enabling ? (NetHelper.running == "" ? "Enabling…" : "Updating…") : NetHelper.error != "" ? NetHelper.error : NetHelper.running == "" ? "Not installed" : NetHelper.outdated ? "Out of date" : "Running";
-                            horizontal-stretch: 0;
-                            // News in the text colour, as in the Version section.
-                            color: !NetHelper.enabling && (NetHelper.error != "" || NetHelper.outdated) ? Theme.fg : Theme.muted;
-                        }
-                    }
-                }
-                network := FocusScope {
-                    accessible-role: groupbox;
-                    accessible-label: "Network";
-                    accessible-delegate-focus: 0;
-                    accessible-item-count: root.net-label != "" ? 1 : 0;
-                    key-pressed(event) => {
-                        box.key(event)
-                    }
-                    key-released(event) => {
-                        root.record-released(event)
-                    }
-                    // A layout, so the popup grows to fit the button.
-                    VerticalLayout {
-                        if root.net-label != "": VerticalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            padding-top: 2px;
-                            padding-bottom: 6px;
-                            MenuAction {
-                                text: root.net-label;
-                                enabled: !NetHelper.enabling;
-                                primary: true;
-                                focused: root.current == root.auto-index + 1 && root.keyboard;
-                                accessible-item-index: 0;
-                                clicked => {
-                                    root.keyboard = false;
-                                    NetHelper.enable();
+                            if root.net-label != "": VerticalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 2px;
+                                padding-bottom: 6px;
+                                MenuAction {
+                                    text: root.net-label;
+                                    enabled: !NetHelper.enabling;
+                                    primary: true;
+                                    focused: root.current == root.auto-index + 1 && root.keyboard;
+                                    accessible-item-index: 0;
+                                    clicked => {
+                                        root.keyboard = false;
+                                        NetHelper.enable();
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+            if box.overflows: Rectangle {
+                width: 100%;
+                height: 100%;
+                border-width: box.border-width;
+                border-color: box.border-color;
+                border-radius: box.border-radius;
             }
         }
     }
@@ -2405,9 +2540,9 @@ component PatchNotes inherits Rectangle {
     // The taller tab's notes, so switching tabs doesn't resize the dialog.
     property <length> tall: max(self.two ? fresh.min-height : 0, now.min-height);
     property <[{index: int, name: string}]> tabs: self.two ? [
-        { index: 0, name: Updates.latest + " · new" },
-        { index: 1, name: Updates.running + " · running" },
-    ] : [{ index: 1, name: Updates.running + " · running" }];
+        { index: 0, name: Updates.latest + L10n.patch-notes-new-suffix },
+        { index: 1, name: Updates.running + L10n.patch-notes-running-suffix },
+    ] : [{ index: 1, name: Updates.running + L10n.patch-notes-running-suffix }];
     background: Theme.picnic ? #5B331C55 : Theme.dark ? #00000077 : #00000044;
     TouchArea {
         clicked => {
@@ -2450,18 +2585,18 @@ component PatchNotes inherits Rectangle {
             inset: 0;
             fill: Theme.popup;
             accessible-role: groupbox;
-            accessible-label: "Patch notes";
+            accessible-label: L10n.patch-notes-title;
             HorizontalLayout {
                 padding: 12px;
                 padding-bottom: 6px;
                 SectionTitle {
-                    text: "Patch notes";
+                    text: L10n.patch-notes-title;
                     horizontal-stretch: 1;
                 }
                 Rectangle {
                     width: 24px;
                     accessible-role: button;
-                    accessible-label: "Close";
+                    accessible-label: L10n.close;
                     accessible-action-default => {
                         Updates.notes-open = false;
                     }
@@ -2526,7 +2661,7 @@ component PatchNotes inherits Rectangle {
                     height: notes.content-height;
                     visible: root.tab == 0;
                     lines: Updates.new-notes;
-                    empty: "No notes for this release.";
+                    empty: L10n.patch-notes-empty;
                 }
                 now := NoteList {
                     width: notes.width;
@@ -2547,13 +2682,13 @@ component PatchNotes inherits Rectangle {
                 spacing: 8px;
                 alignment: end;
                 PushButton {
-                    text: "Close";
+                    text: L10n.close;
                     clicked => {
                         Updates.notes-open = false;
                     }
                 }
                 if Updates.latest != "" && !Updates.from-source && Updates.state != UpdateState.updating: PushButton {
-                    text: "Update to " + Updates.latest;
+                    text: L10n.version-update-prefix + Updates.latest;
                     update: true;
                     clicked => {
                         Updates.notes-open = false;
@@ -2655,7 +2790,7 @@ component DrivePicker {
     preferred-width: row.preferred-width;
     min-width: Math.min(row.preferred-width, 160px);
     accessible-role: combobox;
-    accessible-label: "Drive";
+    accessible-label: L10n.drive-label;
     accessible-value: root.current >= 0 ? root.drives[root.current].path : "";
     accessible-action-default => {
         list.show();
@@ -2800,7 +2935,7 @@ component DiskPage {
         chart := Rectangle {
             width: root.size;
             accessible-role: list;
-            accessible-label: "Disk space by folder";
+            accessible-label: L10n.disk-space-by-folder;
             accessible-item-count: root.disk.rows.length;
             for a in root.disk.arcs: Path {
                 y: (parent.height - root.size) / 2;
@@ -2923,7 +3058,7 @@ component DiskPage {
                 }
                 PushButton {
                     min-width: self.preferred-width;
-                    text: root.disk.scanning ? "Cancel" : root.disk.scanned ? "Rescan" : "Scan";
+                    text: root.disk.scanning ? L10n.disk-cancel : root.disk.scanned ? L10n.disk-rescan : L10n.disk-scan;
                     clicked => {
                         if root.disk.scanning {
                             root.cancel();
@@ -2982,7 +3117,7 @@ component DiskPage {
                             height: 18px;
                             width: admin-row.preferred-width;
                             accessible-role: button;
-                            accessible-label: "Scan as admin";
+                            accessible-label: L10n.disk-scan-as-admin;
                             accessible-action-default => {
                                 root.scan-as-admin();
                             }
@@ -3001,7 +3136,7 @@ component DiskPage {
                                     }
                                 }
                                 Label {
-                                    text: "Scan as admin";
+                                    text: L10n.disk-scan-as-admin;
                                     font-size: Theme.small;
                                     vertical-alignment: center;
                                 }
@@ -3057,7 +3192,7 @@ component DiskPage {
                 padding-top: 8px;
                 Paragraph {
                     color: Theme.muted;
-                    text: "Not scanned yet — scan to see space by folder";
+                    text: L10n.disk-not-scanned-yet;
                     font-size: Theme.small;
                     wrap: word-wrap;
                 }
@@ -3190,7 +3325,7 @@ export global Columns {
     // An app's row opens to its processes where they can be listed.
     in property <bool> apps-open: true;
     out property <[length]> widths: [110px, self.swap-and-cache ? 112px : 0, self.swap-and-cache ? 90px : 0, self.cpu ? 94px : 0, self.disk ? 84px : 0, self.net ? 92px : 0, self.net ? 84px : 0, self.igpu == "" ? 0 : 52px, self.igpu == "" ? 46px : 62px, 60px];
-    out property <[string]> titles: ["RAM in use", "Swapped out", "File cache", "CPU (cores)", "Disk", "Download", "Upload", self.igpu, self.igpu == "" ? "GPU" : "NVIDIA", "VRAM"];
+    out property <[string]> titles: [L10n.col-ram, L10n.col-swap, L10n.col-cache, L10n.col-cpu, L10n.col-disk, L10n.col-down, L10n.col-up, self.igpu, self.igpu == "" ? L10n.col-gpu : L10n.col-nvidia, L10n.col-vram];
     // The widths' sum.
     out property <length> total: self.tails[0];
     // The widths from each column to the table's right end, then none.
@@ -3209,7 +3344,7 @@ export global Columns {
     ];
     // What each column measures, on its header (Seb's wording, #41).
     out property <string> name-about: "";
-    out property <[string]> abouts: [self.swap-and-cache ? "incl. kernel memory and zswap" : "", "", "", "1.00 = one core", "", "", "", "", "", ""];
+    out property <[string]> abouts: [self.swap-and-cache ? L10n.col-ram-about : "", "", "", L10n.col-cpu-about, "", "", "", "", "", ""];
 }
 
 // A column's header: a click or Enter sorts by it (not the name column), and it says what the
@@ -3340,7 +3475,7 @@ component RowView inherits Rectangle {
     accessible-label: self.entry.detail == "" ? self.entry.name : self.entry.name + " " + self.entry.detail;
     // AT-SPI (AccessKit 0.24) passes on neither text values nor the expanded state, so the
     // description says both, then the tooltip.
-    accessible-description: (!self.opens ? "" : self.entry.expanded ? "expanded, " : "collapsed, ") + (self.entry.about == "" ? "" : self.entry.about + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + (Columns.swap-and-cache ? Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " : "") + (Columns.cpu ? Columns.titles[3] + " " + self.entry.cpu + ", " : "") + (Columns.disk ? Columns.titles[4] + " " + self.entry.disk + ", " : "") + (Columns.net ? "Download " + self.entry.down + ", Upload " + self.entry.up + ", " : "") + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[9] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
+    accessible-description: (!self.opens ? "" : self.entry.expanded ? L10n.row-expanded : L10n.row-collapsed) + (self.entry.about == "" ? "" : self.entry.about + ", ") + Columns.titles[0] + " " + self.entry.ram + ", " + (Columns.swap-and-cache ? Columns.titles[1] + " " + self.entry.swap + ", " + Columns.titles[2] + " " + self.entry.cache + ", " : "") + (Columns.cpu ? Columns.titles[3] + " " + self.entry.cpu + ", " : "") + (Columns.disk ? Columns.titles[4] + " " + self.entry.disk + ", " : "") + (Columns.net ? Columns.titles[5] + " " + self.entry.down + ", " + Columns.titles[6] + " " + self.entry.up + ", " : "") + (Columns.igpu == "" ? "" : Columns.igpu + " GPU " + self.entry.igpu + (self.entry.igpu-tip == "" ? "" : " (" + self.entry.igpu-tip + ")") + ", ") + (Columns.igpu == "" ? "GPU " : "NVIDIA GPU ") + self.entry.gpu + ", " + Columns.titles[9] + " " + self.entry.vram + (self.entry.tip == "" ? "" : ". " + self.entry.tip);
     accessible-expandable: self.opens;
     accessible-expanded: self.entry.expanded;
     accessible-item-selectable: true;
@@ -3629,7 +3764,7 @@ component SearchField inherits Rectangle {
             }
             if root.text == "": Muted {
                 width: 100%;
-                text: "Search apps, groups or PIDs";
+                text: L10n.search-placeholder;
             }
             input := TextInput {
                 text <=> root.text;
@@ -3638,7 +3773,7 @@ component SearchField inherits Rectangle {
                 selection-foreground-color: Theme.fg;
                 single-line: true;
                 vertical-alignment: center;
-                accessible-label: "Search apps, groups or PIDs";
+                accessible-label: L10n.search-placeholder;
                 edited => {
                     root.edited(self.text);
                 }
@@ -3654,7 +3789,7 @@ component SearchField inherits Rectangle {
                 width: 16px;
                 height: 16px;
                 accessible-role: button;
-                accessible-label: "Clear search";
+                accessible-label: L10n.clear-search;
                 accessible-action-default => {
                     root.clear();
                 }
@@ -3859,7 +3994,7 @@ component Table {
         x: header.absolute-position.x + (self.column == 0 ? 0 : view.content-x + self.content-width - Columns.tails[self.column]),
         y: header.absolute-position.y + header.height + 4px,
         right: self.column != 0,
-        title: self.column == 0 ? "Name" : Columns.titles[self.column - 1],
+        title: self.column == 0 ? L10n.col-name : Columns.titles[self.column - 1],
         about: self.column == 0 ? Columns.name-about : Columns.abouts[self.column - 1],
     };
     property <length> row-height: 28px;
@@ -4032,9 +4167,9 @@ component Table {
                 PushButton {
                     max-width: 260px;
                     glyph: Glyph.end;
-                    text: "End " + root.end-name;
-                    tip: "End " + root.end-full;
-                    notes: ["Asks it to close, as closing its window would.", "Delete"];
+                    text: L10n.end-prefix + root.end-name;
+                    tip: L10n.end-prefix + root.end-full;
+                    notes: [L10n.end-tip-note, "Delete"];
                     clicked => {
                         root.ask-end();
                     }
@@ -4042,9 +4177,9 @@ component Table {
                 if root.kill-refused == "": PushButton {
                     max-width: 260px;
                     glyph: Glyph.kill;
-                    text: "Kill " + root.end-name;
-                    tip: "Kill " + root.end-full;
-                    notes: ["Stops it at once; unsaved work is lost.", "Shift+Delete"];
+                    text: L10n.kill-prefix + root.end-name;
+                    tip: L10n.kill-prefix + root.end-full;
+                    notes: [L10n.kill-tip-note, "Shift+Delete"];
                     clicked => {
                         root.ask-kill();
                     }
@@ -4073,10 +4208,10 @@ component Table {
             PushButton {
                 min-width: self.preferred-width;
                 glyph: root.paused ? Glyph.play : Glyph.pause;
-                text: root.paused ? "Resume" : "Pause";
+                text: root.paused ? L10n.resume : L10n.pause;
                 on: root.paused;
                 tip: self.text;
-                notes: [root.paused ? "Reads again and updates the window." : "Freezes the window: SebWatch stops reading until you resume."];
+                notes: [root.paused ? L10n.resume-note : L10n.pause-note];
                 clicked => {
                     root.pause-clicked();
                 }
@@ -4091,7 +4226,7 @@ component Table {
                 glyph: Glyph.info;
                 tone: Theme.accent;
                 background: Theme.info-bg;
-                message: "Paused at " + root.paused-at + ". Nothing updates until you resume.";
+                message: L10n.paused-at-prefix + root.paused-at + L10n.paused-at-suffix;
             }
             if root.strip != "": Strip {
                 glyph: root.strip-error ? Glyph.kill : Glyph.warn;
@@ -4103,7 +4238,7 @@ component Table {
                     PushButton {
                         max-width: 260px;
                         glyph: Glyph.kill;
-                        text: "Kill " + root.end-name;
+                        text: L10n.kill-prefix + root.end-name;
                         clicked => {
                             root.ask-kill();
                         }
@@ -4117,7 +4252,7 @@ component Table {
             height: 29px;
             focus-on-click: false;
             accessible-role: list;
-            accessible-label: "Columns";
+            accessible-label: L10n.columns-label;
             accessible-item-count: Columns.titles.length + 1;
             accessible-delegate-focus: root.column;
             focus-gained => {
@@ -4171,7 +4306,7 @@ component Table {
                     x: 0;
                     width: root.content-width - Columns.total;
                     name: true;
-                    title: "Name";
+                    title: L10n.col-name;
                     about: Columns.name-about;
                     index: 0;
                     ring-left: Theme.picnic ? 3px : 0;
@@ -4245,7 +4380,7 @@ component Table {
                 padding-left: 60px;
                 padding-right: 60px;
                 Text {
-                    text: "SebWatch can't split memory by app on this system";
+                    text: L10n.unsplit-title;
                     color: Theme.muted;
                     font-size: 18px;
                     font-family: Theme.title-font;
@@ -4254,7 +4389,7 @@ component Table {
                 }
                 Paragraph {
                     color: Theme.muted;
-                    text: "It needs cgroup v2 memory accounting and the per-app groups a systemd user session creates; this system has neither. The bars above still show the totals.";
+                    text: L10n.unsplit-body;
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
@@ -4269,7 +4404,7 @@ component Table {
             min-height: root.unsplit ? 0 : 8 * root.row-height;
             max-height: root.unsplit ? 0 : 100000px;
             accessible-role: list;
-            accessible-label: "Apps";
+            accessible-label: L10n.apps-label;
             accessible-item-count: root.rows.length;
             // Resolves to the child index in the cyclic repeater holding `root.current`.
             accessible-delegate-focus: root.current >= root.first && root.current < root.first + root.slot-count ? Math.mod(root.current, max(1, root.slot-count)) : -1;
@@ -4518,7 +4653,7 @@ component Table {
                     padding: 4px;
                     if root.can-end: MenuItem {
                         glyph: Glyph.end;
-                        text: "End " + root.end-name;
+                        text: L10n.end-prefix + root.end-name;
                         keys: "Delete";
                         current: root.menu-current == 0;
                         clicked => {
@@ -4527,7 +4662,7 @@ component Table {
                     }
                     if root.can-end && root.kill-refused == "": MenuItem {
                         glyph: Glyph.kill;
-                        text: "Kill " + root.end-name;
+                        text: L10n.kill-prefix + root.end-name;
                         keys: "Shift+Delete";
                         current: root.menu-current == 1;
                         clicked => {
@@ -4539,7 +4674,7 @@ component Table {
                         padding-left: 8px;
                         padding-right: 8px;
                         Muted {
-                            text: "Kill: " + root.kill-refused;
+                            text: L10n.kill-refused-prefix + root.kill-refused;
                             accessible-role: text;
                             accessible-label: self.text;
                         }
@@ -4630,6 +4765,7 @@ export component MainWindow inherits Window {
     // The search field's new text.
     callback searched(string);
     callback theme-chosen(ThemeChoice);
+    callback language-chosen(LanguageChoice);
 
     in property <string> version;
 
@@ -4762,6 +4898,9 @@ export component MainWindow inherits Window {
                     chosen(choice) => {
                         root.theme-chosen(choice);
                     }
+                    language-chosen(choice) => {
+                        root.language-chosen(choice);
+                    }
                 }
             }
         }
@@ -4829,7 +4968,7 @@ export component MainWindow inherits Window {
                     if root.warning != "": HorizontalLayout {
                         Rectangle {
                             accessible-role: text;
-                            accessible-label: "Warning";
+                            accessible-label: L10n.warning-label;
                             accessible-description: root.warning;
                             background: Theme.warning-bg;
                             border-width: 1px;
@@ -4895,7 +5034,7 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: start;
                                     PageTabs {
-                                        pages: ["RAM", "VRAM", "Disk"];
+                                        pages: [L10n.tab-ram, L10n.tab-vram, L10n.tab-disk];
                                         current <=> root.page;
                                         chosen(i) => {
                                             root.page-chosen(i);
@@ -4911,7 +5050,7 @@ export component MainWindow inherits Window {
                                     ram-page := VerticalLayout {
                                         visible: root.page == 0;
                                         accessible-role: tab-panel;
-                                        accessible-label: "RAM";
+                                        accessible-label: L10n.tab-ram;
                                         BarView {
                                             bar: root.memory;
                                             bar-height: 34px;
@@ -4939,7 +5078,7 @@ export component MainWindow inherits Window {
                                     gpu-page := VerticalLayout {
                                         visible: root.page == 1;
                                         accessible-role: tab-panel;
-                                        accessible-label: "VRAM";
+                                        accessible-label: L10n.tab-vram;
                                         if root.has-vram: BarView {
                                             bar: root.vram;
                                             bar-height: 34px - max(0, root.gpu-cut - root.gpu-gap) / root.gpu-bars;
@@ -4959,7 +5098,7 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                         if !root.has-vram && !root.has-igpu: Muted {
-                                            text: "No GPU found";
+                                            text: L10n.no-gpu;
                                         }
                                         Rectangle {
                                             vertical-stretch: 1;
@@ -4969,7 +5108,7 @@ export component MainWindow inherits Window {
                                         width: 100%;
                                         height: 100%;
                                         accessible-role: tab-panel;
-                                        accessible-label: "Disk";
+                                        accessible-label: L10n.tab-disk;
                                         disk: root.disk;
                                         point(x, y) => {
                                             root.disk-point(x, y);
@@ -5141,12 +5280,12 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         spacing: 4px;
                         title := Paragraph {
-                            text: (root.asking == root.asking-kill ? "Kill " : "End ") + root.end-full + "?";
+                            text: (root.asking == root.asking-kill ? L10n.confirm-kill-prefix : L10n.confirm-end-prefix) + root.end-full + L10n.confirm-question-suffix;
                             font-weight: Theme.picnic ? 800 : 700;
                             wrap: word-wrap;
                         }
                         Paragraph {
-                            text: root.asking == root.asking-kill ? "It stops at once. Unsaved work is lost." : "It is part of the desktop: ending it can close your session or leave the screen blank.";
+                            text: root.asking == root.asking-kill ? L10n.confirm-kill-body : L10n.confirm-end-body;
                             wrap: word-wrap;
                         }
                         HorizontalLayout {
@@ -5155,13 +5294,13 @@ export component MainWindow inherits Window {
                             alignment: LayoutAlignment.end;
                             PushButton {
                                 glyph: root.asking == root.asking-kill ? Glyph.kill : Glyph.end;
-                                text: root.asking == root.asking-kill ? "Kill" : "End";
+                                text: root.asking == root.asking-kill ? L10n.confirm-kill-btn : L10n.confirm-end-btn;
                                 clicked => {
                                     root.answer(true);
                                 }
                             }
                             cancel := PushButton {
-                                text: "Cancel";
+                                text: L10n.cancel;
                                 init => {
                                     self.focus-button();
                                 }

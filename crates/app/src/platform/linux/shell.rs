@@ -14,6 +14,7 @@ use zbus::blocking::fdo::DBusProxy;
 use zbus::blocking::{Connection, Proxy};
 use zbus::fdo::RequestNameFlags;
 
+use crate::i18n;
 use crate::platform::shortcut::{self, Keys};
 use crate::{MainWindow, Shortcut, settings};
 
@@ -37,8 +38,47 @@ const SEBWATCH: &[&str] = &["sebwatch.desktop", "_launch", "SebWatch", "SebWatch
 /// removes only that one.
 const APPIMAGE_MARK: &str = "X-SebWatch-AppImage=true";
 /// Shown in the menu's Shortcut section on non-KDE desktops vs when KDE's daemon fails to answer.
-const KDE_REQUIRED: &str = "Global shortcuts require KDE Plasma.";
-const KDE_READ_ERROR: &str = "Could not read KDE shortcuts.";
+fn kde_required() -> &'static str {
+    i18n::pick(
+        "Global shortcuts require KDE Plasma.",
+        "全局快捷键需要 KDE Plasma。",
+    )
+}
+
+fn kde_read_error() -> &'static str {
+    i18n::pick("Could not read KDE shortcuts.", "无法读取 KDE 快捷键。")
+}
+
+fn update_error() -> &'static str {
+    i18n::pick("Could not update the shortcut.", "无法更新快捷键。")
+}
+
+fn custom_label() -> &'static str {
+    i18n::pick("Custom", "自定义")
+}
+
+#[derive(Clone, Debug, Default)]
+enum ShortcutUiState {
+    #[default]
+    None,
+    NotKde,
+    KdeUnavailable,
+    Active {
+        custom_keys: bool,
+        error: ShortcutError,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+enum ShortcutError {
+    #[default]
+    None,
+    Taken {
+        keys: String,
+        holder: String,
+    },
+    UpdateFailed,
+}
 
 /// The connection that owns `NAME`, kept open until the app exits.
 static OWNER: OnceLock<Connection> = OnceLock::new();
@@ -96,6 +136,31 @@ thread_local! {
     static BUS: RefCell<Option<Connection>> = const { RefCell::new(None) };
     /// Active `blockGlobalShortcuts(true)` guard while the menu is recording a new chord.
     static BLOCK_GUARD: RefCell<Option<BlockGuard>> = const { RefCell::new(None) };
+    /// Last Shortcut section text state, re-translated on live language switch.
+    static UI_STATE: RefCell<ShortcutUiState> = const { RefCell::new(ShortcutUiState::None) };
+}
+
+/// Re-renders Shortcut section strings after a live language change.
+pub fn refresh_language(window: &MainWindow) {
+    let global = window.global::<Shortcut>();
+    UI_STATE.with_borrow(|state| match state {
+        ShortcutUiState::None => {}
+        ShortcutUiState::NotKde => global.set_unavailable(kde_required().into()),
+        ShortcutUiState::KdeUnavailable => global.set_unavailable(kde_read_error().into()),
+        ShortcutUiState::Active { custom_keys, error } => {
+            if *custom_keys {
+                global.set_keys(custom_label().into());
+            }
+            global.set_error(
+                match error {
+                    ShortcutError::None => String::new(),
+                    ShortcutError::Taken { keys, holder } => i18n::shortcut_taken_by(keys, holder),
+                    ShortcutError::UpdateFailed => update_error().into(),
+                }
+                .into(),
+            );
+        }
+    });
 }
 
 /// Minimal `org.kde.KGlobalAccel` surface, factored behind a trait so conflict, toggle, rollback,
@@ -189,13 +254,15 @@ pub fn serve(window: &MainWindow) {
     let connection = match connect_kglobalaccel() {
         DesktopAccel::Ready(connection) => connection,
         DesktopAccel::NotKde => {
+            UI_STATE.set(ShortcutUiState::NotKde);
             global.set_shown(true);
-            global.set_unavailable(KDE_REQUIRED.into());
+            global.set_unavailable(kde_required().into());
             return;
         }
         DesktopAccel::KdeUnavailable => {
+            UI_STATE.set(ShortcutUiState::KdeUnavailable);
             global.set_shown(true);
-            global.set_unavailable(KDE_READ_ERROR.into());
+            global.set_unavailable(kde_read_error().into());
             return;
         }
     };
@@ -420,7 +487,7 @@ fn unbind_keys(accel: &impl Accel, always_restore_meta_esc: bool) -> zbus::Resul
 }
 
 fn taken(keys: Keys, holder: &str) -> String {
-    format!("{} is taken by {holder}.", keys.name())
+    i18n::shortcut_taken_by(&keys.name(), holder)
 }
 
 /// Tries `saved` if set, otherwise `DEFAULT` then `FALLBACK`.
@@ -467,7 +534,7 @@ fn startup_sync(
             });
         }
         return Ok(SyncResult {
-            keys_label: "Custom".into(),
+            keys_label: custom_label().into(),
             on: true,
             save_keys: None,
             save_on: (saved_on == Some(false)).then_some(true),
@@ -526,6 +593,10 @@ fn take(window: &MainWindow, new: Keys) {
     ensure_appimage_launcher();
     match with_accel(|accel| bind_keys(accel, new)) {
         Ok(BindOutcome::Bound) => {
+            UI_STATE.set(ShortcutUiState::Active {
+                custom_keys: false,
+                error: ShortcutError::None,
+            });
             global.set_on(true);
             global.set_error("".into());
             global.set_keys(new.name().into());
@@ -533,11 +604,25 @@ fn take(window: &MainWindow, new: Keys) {
             settings::save_shortcut_on(true);
         }
         Ok(BindOutcome::Conflict(holder)) => {
-            global.set_error(taken(new, &holder).into());
+            let msg = taken(new, &holder);
+            UI_STATE.with_borrow_mut(|state| {
+                if let ShortcutUiState::Active { error, .. } = state {
+                    *error = ShortcutError::Taken {
+                        keys: new.name(),
+                        holder,
+                    };
+                }
+            });
+            global.set_error(msg.into());
         }
         Err(error) => {
             eprintln!("sebwatch: cannot change the shortcut: {error}");
-            global.set_error("Could not update the shortcut.".into());
+            UI_STATE.with_borrow_mut(|state| {
+                if let ShortcutUiState::Active { error, .. } = state {
+                    *error = ShortcutError::UpdateFailed;
+                }
+            });
+            global.set_error(update_error().into());
         }
     }
 }
@@ -547,15 +632,33 @@ fn turn_on(global: &Shortcut) {
     match with_accel(|accel| pick_and_bind(accel, saved())) {
         Ok((keys, conflict)) => {
             global.set_keys(keys.name().into());
-            global.set_error(
-                conflict
-                    .map_or_else(String::new, |holder| taken(keys, &holder))
-                    .into(),
-            );
+            let (err_state, msg) = match conflict {
+                Some(holder) => {
+                    let msg = taken(keys, &holder);
+                    (
+                        ShortcutError::Taken {
+                            keys: keys.name(),
+                            holder,
+                        },
+                        msg,
+                    )
+                }
+                None => (ShortcutError::None, String::new()),
+            };
+            UI_STATE.set(ShortcutUiState::Active {
+                custom_keys: false,
+                error: err_state,
+            });
+            global.set_error(msg.into());
         }
         Err(error) => {
             eprintln!("sebwatch: cannot enable the shortcut: {error}");
-            global.set_error("Could not update the shortcut.".into());
+            UI_STATE.with_borrow_mut(|state| {
+                if let ShortcutUiState::Active { error, .. } = state {
+                    *error = ShortcutError::UpdateFailed;
+                }
+            });
+            global.set_error(update_error().into());
         }
     }
 }
@@ -566,6 +669,11 @@ fn setup_shortcut(window: &MainWindow) {
     let saved_on = settings::shortcut_on_saved();
     match with_accel(|accel| startup_sync(accel, saved_keys, saved_on)) {
         Ok(sync) => {
+            let custom_keys = sync.keys_label == custom_label();
+            UI_STATE.set(ShortcutUiState::Active {
+                custom_keys,
+                error: ShortcutError::None,
+            });
             global.set_keys(sync.keys_label.into());
             global.set_on(sync.on);
             global.set_error("".into());
@@ -580,8 +688,9 @@ fn setup_shortcut(window: &MainWindow) {
         }
         Err(error) => {
             eprintln!("sebwatch: cannot read KDE global shortcuts: {error}");
+            UI_STATE.set(ShortcutUiState::KdeUnavailable);
             global.set_shown(true);
-            global.set_unavailable(KDE_READ_ERROR.into());
+            global.set_unavailable(kde_read_error().into());
             return;
         }
     }
@@ -607,8 +716,18 @@ fn setup_shortcut(window: &MainWindow) {
             turn_on(&global);
         } else if let Err(error) = with_accel(|accel| unbind_keys(accel, false)) {
             eprintln!("sebwatch: cannot disable the shortcut: {error}");
-            global.set_error("Could not update the shortcut.".into());
+            UI_STATE.with_borrow_mut(|state| {
+                if let ShortcutUiState::Active { error, .. } = state {
+                    *error = ShortcutError::UpdateFailed;
+                }
+            });
+            global.set_error(update_error().into());
         } else {
+            UI_STATE.with_borrow_mut(|state| {
+                if let ShortcutUiState::Active { error, .. } = state {
+                    *error = ShortcutError::None;
+                }
+            });
             global.set_error("".into());
         }
         settings::save_shortcut_on(on);

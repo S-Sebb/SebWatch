@@ -9,6 +9,7 @@ use slint::{ModelRc, SharedString, VecModel};
 
 use crate::ending::Endable;
 use crate::history::{History, Measure};
+use crate::i18n;
 use crate::icons::Icons;
 use crate::{
     Bar, InfoRow, Row, RowKind, Segment, SegmentKind, SegmentPart, SwapHolder, SwapInfo, TableKey,
@@ -381,9 +382,9 @@ pub enum Note {
 impl Note {
     fn text(self) -> &'static str {
         match self {
-            Note::Ending => "ending…",
-            Note::Running => "still running",
-            Note::Ended => "ended",
+            Note::Ending => i18n::pick("ending…", "正在结束…"),
+            Note::Running => i18n::pick("still running", "仍在运行"),
+            Note::Ended => i18n::pick("ended", "已结束"),
         }
     }
 }
@@ -501,16 +502,22 @@ const MORE: &str = "\u{0}more";
 const CLOSED: &str = "\u{0}closed";
 const CLOSED_APPS: &str = LABELS.closed_apps;
 
-/// "1 app", "3 apps".
+/// "1 app", "3 apps" (or "1 个应用", "3 个应用").
 fn apps(n: usize) -> String {
-    format!("{n} app{}", if n == 1 { "" } else { "s" })
+    i18n::apps_count(n)
 }
 
 /// The closed apps' segment in a bar, when they hold some of it.
 fn closed_segment(closed: &Closed, size: u64, total: u64) -> Option<Segment> {
     (size > 0).then(|| {
         let notes = [apps(closed.exited.len())];
-        segment(SegmentKind::Closed, CLOSED_APPS, size, total, &notes)
+        segment(
+            SegmentKind::Closed,
+            i18n::platform_label(CLOSED_APPS),
+            size,
+            total,
+            &notes,
+        )
     })
 }
 
@@ -756,6 +763,11 @@ impl View {
         self.render()
     }
 
+    /// Whether at least one reading has been received and can be re-rendered.
+    pub fn has_snapshot(&self) -> bool {
+        self.last.is_some()
+    }
+
     /// Shows the last reading again, e.g. after a row was expanded.
     pub fn render(&mut self) -> Shown {
         let s = self.last.take().expect("a reading before rendering");
@@ -820,26 +832,16 @@ impl View {
             focus: self.refocus(),
             warning: match self.failures {
                 0 => String::new(),
-                n => format!(
-                    "Not updating: the last {} failed ({}). Showing the reading from {}.",
-                    if n == 1 {
-                        "reading".into()
-                    } else {
-                        format!("{n} readings")
-                    },
-                    self.error,
-                    self.shown_at
-                ),
+                n => i18n::stale_warning(n, &self.error, &self.shown_at),
             },
             unsplit: s.unsplit,
             capabilities: s.capabilities,
             selected: None,
             sort: self.sort_shown(s),
             filtered: match self.searching() {
-                Some(query) => format!(
-                    "Filtered: {} of {} apps · the bars show the whole system",
+                Some(query) => i18n::filtered_summary(
                     s.apps.iter().filter(|a| matches(a, &query)).count(),
-                    s.apps.len()
+                    s.apps.len(),
                 ),
                 None => String::new(),
             },
@@ -902,24 +904,34 @@ impl View {
         let more = &sorted[listed..];
         if !more.is_empty() {
             let expanded = self.expanded.contains(MORE);
+            let more_label = i18n::more_apps(more.len());
             rows.push(Row {
                 kind: RowKind::More,
-                name: format!("{} more apps", more.len()).into(),
+                name: more_label.as_str().into(),
                 expanded,
                 ram: bytes(more.iter().map(|a| a.ram).sum()).into(),
                 ..empty_row()
             });
-            let why = Endable::Nothing("Nothing to end: pick one of its apps.".into());
-            self.node(RowId::More, None, &format!("{} more apps", more.len()), why);
+            let why = Endable::Nothing(
+                i18n::pick(
+                    "Nothing to end: pick one of its apps.",
+                    "无法结束：请选择其中的某个应用。",
+                )
+                .into(),
+            );
+            self.node(RowId::More, None, &more_label, why);
             if expanded {
                 for app in more {
                     self.app_rows(&mut rows, app, colour(app), Some(RowId::More));
                 }
             }
         }
+        let closed_label = i18n::platform_label(CLOSED_APPS);
         let found = |query: &str| {
             let found = |text: &str| text.to_lowercase().contains(query);
-            found(CLOSED_APPS) || s.closed.exited.iter().any(|e| found(&e.name))
+            found(CLOSED_APPS)
+                || found(closed_label)
+                || s.closed.exited.iter().any(|e| found(&e.name))
         };
         if query.as_deref().is_none_or(found) {
             self.closed_rows(&mut rows, &s.closed);
@@ -933,9 +945,10 @@ impl View {
             return;
         }
         let expanded = self.expanded.contains(CLOSED);
+        let closed_label = i18n::platform_label(CLOSED_APPS);
         rows.push(Row {
             kind: RowKind::More,
-            name: CLOSED_APPS.into(),
+            name: closed_label.into(),
             detail: apps(closed.exited.len()).into(),
             expanded,
             ram: bytes(closed.ram).into(),
@@ -943,8 +956,16 @@ impl View {
             cache: bytes(closed.file_cache).into(),
             ..empty_row()
         });
-        let why = || Endable::Nothing("Nothing to end: these apps have closed.".into());
-        self.node(RowId::Closed, None, CLOSED_APPS, why());
+        let why = || {
+            Endable::Nothing(
+                i18n::pick(
+                    "Nothing to end: these apps have closed.",
+                    "无法结束：这些应用已关闭。",
+                )
+                .into(),
+            )
+        };
+        self.node(RowId::Closed, None, closed_label, why());
         if expanded {
             for e in &closed.exited {
                 self.node(
@@ -954,11 +975,12 @@ impl View {
                     why(),
                 );
             }
+            let exited_label = i18n::pick("exited", "已退出");
             rows.extend(closed.exited.iter().map(|e| Row {
                 kind: RowKind::Process,
                 depth: 1,
                 name: e.name.as_str().into(),
-                detail: "exited".into(),
+                detail: exited_label.into(),
                 ram: bytes(e.ram).into(),
                 swap: bytes(e.swap).into(),
                 cache: bytes(e.file_cache).into(),
@@ -980,12 +1002,14 @@ impl View {
             &name,
             Endable::Groups(app.group_keys.clone()),
         );
+        let detail = i18n::app_detail(&app.detail);
+        let na = na();
         rows.push(Row {
             kind: RowKind::App,
             depth: 0,
             key: "".into(),
             name: app.name.as_str().into(),
-            detail: app.detail.as_str().into(),
+            detail: detail.into(),
             about: "".into(),
             taller_before: 0,
             series,
@@ -995,12 +1019,12 @@ impl View {
             swap: bytes(app.swap).into(),
             cache: bytes(app.file_cache).into(),
             cpu: cores(app.cpu).into(),
-            disk: app.disk_per_s.map_or(NA.into(), rate).into(),
+            disk: app.disk_per_s.map_or(na.into(), rate).into(),
             down: app.net_per_s.map_or(NONE.into(), |n| rate(n.0)).into(),
             up: app.net_per_s.map_or(NONE.into(), |n| rate(n.1)).into(),
             igpu: match app.igpu_percent {
                 Some(p) => percent(p),
-                None if app.igpu_unreadable => NA.into(),
+                None if app.igpu_unreadable => na.into(),
                 None => NONE.into(),
             }
             .into(),
@@ -1010,13 +1034,13 @@ impl View {
             }
             .into(),
             gpu: match app.gpu_percent {
-                _ if self.gpu_unavailable => NA.into(),
+                _ if self.gpu_unavailable => na.into(),
                 Some(p) => percent(p),
                 None => NONE.into(),
             }
             .into(),
             vram: match app.vram {
-                _ if self.gpu_unavailable => NA.into(),
+                _ if self.gpu_unavailable => na.into(),
                 Some(b) => bytes(b),
                 None => NONE.into(),
             }
@@ -1054,13 +1078,22 @@ impl View {
                 Some(group) if app.group_keys.contains(group) => {
                     Endable::Groups(vec![group.clone()])
                 }
-                Some(_) => Endable::Nothing("Nothing to end: no process runs in it.".into()),
+                Some(_) => Endable::Nothing(
+                    i18n::pick(
+                        "Nothing to end: no process runs in it.",
+                        "无法结束：其中没有运行中的进程。",
+                    )
+                    .into(),
+                ),
                 None => match part.detail.parse() {
                     Ok(pid) => Endable::Process {
                         pid,
                         start: part.start,
                     },
-                    Err(_) => Endable::Nothing("Nothing to end: it has exited.".into()),
+                    Err(_) => Endable::Nothing(
+                        i18n::pick("Nothing to end: it has exited.", "无法结束：进程已退出。")
+                            .into(),
+                    ),
                 },
             };
             self.node(id, Some(parent), &part.name, endable);
@@ -1077,13 +1110,13 @@ impl View {
                 },
                 name: part.name.as_str().into(),
                 detail: part.detail.as_str().into(),
-                about: part.about.as_str().into(),
+                about: i18n::process_about(&part.about).into(),
                 ram: part.ram.map_or(NONE.into(), bytes).into(),
                 swap: part.swap.map_or(NONE.into(), bytes).into(),
                 cpu: cores(part.cpu).into(),
                 disk: part
                     .disk_per_s
-                    .map_or(if part.group.is_some() { NA } else { NONE }.into(), rate)
+                    .map_or(if part.group.is_some() { na } else { NONE }.into(), rate)
                     .into(),
                 down: part.net_per_s.map_or(NONE.into(), |n| rate(n.0)).into(),
                 up: part.net_per_s.map_or(NONE.into(), |n| rate(n.1)).into(),
@@ -1095,7 +1128,13 @@ impl View {
             || !app.unreadable.is_empty()
         {
             let net = unattributed_net(app);
-            let why = Endable::Nothing("Nothing to end: no process owns this memory.".into());
+            let why = Endable::Nothing(
+                i18n::pick(
+                    "Nothing to end: no process owns this memory.",
+                    "无法结束：没有进程占用此内存。",
+                )
+                .into(),
+            );
             self.node(
                 RowId::Leftover(app.key.clone()),
                 Some(RowId::App(app.key.clone())),
@@ -1122,20 +1161,20 @@ fn unattributed_net(app: &App) -> Option<(u64, u64)> {
 }
 
 fn leftover_row(app: &App, net: Option<(u64, u64)>) -> Row {
-    let mut name = "Not attributed to processes".to_string();
+    let mut name = i18n::pick("Not attributed to processes", "未归属到进程").to_string();
     if !app.unreadable.is_empty() {
-        name += &format!(" · {} unreadable", app.unreadable.len());
+        name += &i18n::unreadable_suffix(app.unreadable.len());
     }
     let mut lines = Vec::new();
     if app.unattributed_ram + app.unattributed_swap > 0 || !app.unreadable.is_empty() {
         lines.extend(memory_left(app));
     }
     if net.is_some_and(|(rx, tx)| rx + tx > 0) {
-        lines.push("Network: exited processes".to_string());
+        lines.push(i18n::pick("Network: exited processes", "网络：已退出进程").to_string());
     }
     if app.over_charge > 0 {
-        name += &format!(" · processes show {} more", bytes(app.over_charge));
-        lines.push(format!("Shared pages: +{}", bytes(app.over_charge)));
+        name += &i18n::processes_show_more(&bytes(app.over_charge));
+        lines.push(i18n::shared_pages(&bytes(app.over_charge)));
     }
     let tip = lines.join("\n");
     Row {
@@ -1153,7 +1192,7 @@ fn leftover_row(app: &App, net: Option<(u64, u64)>) -> Row {
 
 /// The leftover row's lines on memory: what it holds and whose memory couldn't be read.
 fn memory_left(app: &App) -> Vec<String> {
-    let mut lines = vec!["Kernel memory and zswap".to_string()];
+    let mut lines = vec![i18n::pick("Kernel memory and zswap", "内核内存与 zswap").to_string()];
     let (denied, failed): (Vec<_>, Vec<_>) = app.unreadable.iter().partition(|u| u.denied);
     let list = |procs: &[&Unreadable]| {
         procs
@@ -1163,18 +1202,23 @@ fn memory_left(app: &App) -> Vec<String> {
             .join(", ")
     };
     if !denied.is_empty() {
-        lines.push(format!("Other user: {}", list(&denied)));
+        lines.push(i18n::other_user_list(&list(&denied)));
     }
     if !failed.is_empty() {
-        lines.push(format!("Unreadable: {}", list(&failed)));
+        lines.push(i18n::unreadable_list(&list(&failed)));
     }
     lines
 }
 
 /// A figure that doesn't apply ("0" is zero, "n/a" a reading that failed).
 const NONE: &str = "—";
-/// A figure that couldn't be read.
+/// A figure that couldn't be read (in English tests).
+#[cfg(test)]
 const NA: &str = "n/a";
+
+fn na() -> &'static str {
+    i18n::pick("n/a", "无数据")
+}
 
 /// Whether a search (in lower case) finds the app: part of its name or one of its groups' names,
 /// or one of its PIDs in full.
@@ -1220,10 +1264,10 @@ fn others(
         key: if apps.len() > LISTED { MORE } else { "" }.into(),
         ..segment(
             SegmentKind::Other,
-            "Other apps",
+            i18n::pick("Other apps", "其他应用"),
             rest.iter().map(|a| measure(a)).sum(),
             total,
-            &[format!("{} apps", rest.len())],
+            &[i18n::apps_count(rest.len())],
         )
     })
 }
@@ -1320,7 +1364,7 @@ fn app_segment(app: &App, series: usize, size: u64, total: u64, notes: Vec<Strin
     Segment {
         kind: SegmentKind::App,
         series: series as i32,
-        detail: app.detail.as_str().into(),
+        detail: i18n::app_detail(&app.detail).into(),
         notes: strings(&notes),
         key: app.key.as_str().into(),
         ..segment(SegmentKind::App, &short(&app.name), size, total, &[])
@@ -1362,10 +1406,10 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         .map(|app| {
             let mut notes = Vec::new();
             if let Some(zswap) = app.zswap.filter(|&z| z > 0) {
-                notes.push(format!("incl. zswap {}", bytes(zswap)));
+                notes.push(i18n::incl_zswap(&bytes(zswap)));
             }
             if app.swap > 0 {
-                notes.push(format!("swap {}", bytes(app.swap)));
+                notes.push(i18n::swap_note(&bytes(app.swap)));
             }
             app_segment(app, series[app.key.as_str()], app.ram, total, notes)
         })
@@ -1374,13 +1418,13 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     let c = &s.closed;
     let in_use = c.ram.saturating_sub(c.shmem + c.kernel + c.zswap);
     let parts = [
-        ("Shared memory", c.shmem),
-        ("Kernel", c.kernel),
+        (i18n::pick("Shared memory", "共享内存"), c.shmem),
+        (i18n::pick("Kernel", "内核"), c.kernel),
         ("zswap", c.zswap),
-        ("In use", in_use),
+        (i18n::pick("In use", "使用中"), in_use),
     ];
     // Its cache stays in File cache, as every app's does.
-    let after = (c.file_cache > 0).then(|| format!("+{} in File cache", bytes(c.file_cache)));
+    let after = (c.file_cache > 0).then(|| i18n::in_file_cache(&bytes(c.file_cache)));
     segments.extend(closed_segment(c, c.ram, total).map(|segment| {
         Segment {
             parts: ModelRc::from(Rc::new(VecModel::from(
@@ -1399,13 +1443,13 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     }));
     let mut cache_notes = Vec::new();
     if s.kernel_caches > 0 {
-        cache_notes.push(format!("incl. kernel caches {}", bytes(s.kernel_caches)));
+        cache_notes.push(i18n::incl_kernel_caches(&bytes(s.kernel_caches)));
     }
     // What the kernel frees on its own sits last, next to Free.
     segments.extend([
         segment(
             SegmentKind::Zswap,
-            LABELS.compressed,
+            i18n::platform_label(LABELS.compressed),
             s.zswap_pool,
             total,
             &[],
@@ -1413,7 +1457,7 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         if s.unsplit {
             segment(
                 SegmentKind::Kernel,
-                "Used, not split by app",
+                i18n::pick("Used, not split by app", "已用（未按应用拆分）"),
                 s.kernel,
                 total,
                 &[],
@@ -1424,18 +1468,30 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
                 .kernel_parts
                 .iter()
                 .filter(|(_, size)| *size > 0)
-                .map(|(name, size)| format!("{name} {}", bytes(*size)))
+                .map(|(name, size)| format!("{} {}", i18n::kernel_part(name), bytes(*size)))
                 .collect();
-            segment(SegmentKind::Kernel, LABELS.kernel, s.kernel, total, &parts)
+            segment(
+                SegmentKind::Kernel,
+                i18n::platform_label(LABELS.kernel),
+                s.kernel,
+                total,
+                &parts,
+            )
         },
         segment(
             SegmentKind::Cache,
-            LABELS.file_cache,
+            i18n::platform_label(LABELS.file_cache),
             s.file_cache,
             total,
             &cache_notes,
         ),
-        segment(SegmentKind::Free, "Free", s.free, total, &[]),
+        segment(
+            SegmentKind::Free,
+            i18n::pick("Free", "可用"),
+            s.free,
+            total,
+            &[],
+        ),
     ]);
     if s.unsplit {
         // No apps: memory in use leads, where they would be.
@@ -1447,8 +1503,8 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     // File cache frees itself on demand, so like Free it isn't used (#164): the solid part.
     let used = total.saturating_sub(s.free + s.file_cache);
     bar(
-        "Memory",
-        format!("{} used of {}", bytes(used), bytes(total)),
+        i18n::pick("Memory", "内存"),
+        i18n::used_of(&bytes(used), &bytes(total)),
         segments,
         "",
     )
@@ -1457,8 +1513,9 @@ fn memory_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
 /// The swap bar; its title alone where swap couldn't be read, which keeps the popup's other
 /// lines reachable.
 fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
+    let swap_title = i18n::platform_label(LABELS.swap);
     let Some((total, _)) = s.swap else {
-        return bar(LABELS.swap, String::new(), Vec::new(), "");
+        return bar(swap_title, String::new(), Vec::new(), "");
     };
     let mut segments: Vec<Segment> = named
         .iter()
@@ -1469,13 +1526,25 @@ fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
         .collect();
     let used = swap_used(s);
     let free = if s.unsplit {
-        segments.push(segment(SegmentKind::Other, "Used swap", used, total, &[]));
-        "Free swap"
+        segments.push(segment(
+            SegmentKind::Other,
+            i18n::pick("Used swap", "已用交换空间"),
+            used,
+            total,
+            &[],
+        ));
+        i18n::pick("Free swap", "可用交换空间")
     } else if !s.capabilities.app_swap_and_cache {
-        segments.push(segment(SegmentKind::Other, "In use", used, total, &[]));
-        "Free"
+        segments.push(segment(
+            SegmentKind::Other,
+            i18n::pick("In use", "使用中"),
+            used,
+            total,
+            &[],
+        ));
+        i18n::pick("Free", "可用")
     } else {
-        "Free swap"
+        i18n::pick("Free swap", "可用交换空间")
     };
     segments.extend(others(&s.apps, named, |a| a.swap, total));
     segments.extend(closed_segment(&s.closed, s.closed.swap, total));
@@ -1488,8 +1557,8 @@ fn swap_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Bar {
     ));
     stack(&mut segments);
     bar(
-        LABELS.swap,
-        format!("{} used of {}", bytes(used), bytes(total)),
+        swap_title,
+        i18n::used_of(&bytes(used), &bytes(total)),
         segments,
         "",
     )
@@ -1543,30 +1612,38 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
     let mut rows = Vec::new();
     if let Some(p) = s.pressure {
         let level = match pressure(p) {
-            Pressure::High => "High",
-            Pressure::Some => "Some",
-            Pressure::None => "None",
+            Pressure::High => i18n::pick("High", "高"),
+            Pressure::Some => i18n::pick("Some", "轻度"),
+            Pressure::None => i18n::pick("None", "无"),
         };
-        rows.push(row("Pressure", level, format!("· {p:.0}% waiting")));
+        rows.push(row(
+            i18n::pick("Pressure", "压力"),
+            level,
+            i18n::pressure_waiting(p),
+        ));
     }
     if let Some((total, _)) = s.swap {
         rows.push(row(
-            LABELS.swap,
+            i18n::platform_label(LABELS.swap),
             "",
-            format!("{} of {}", bytes(used), bytes(total)),
+            i18n::of_total(&bytes(used), &bytes(total)),
         ));
     }
     if let Some((charge, limit)) = s.commit {
-        let commit = format!("{} of {}", bytes(charge), bytes(limit));
-        rows.push(row("Commit charge", "", commit));
+        let commit = i18n::of_total(&bytes(charge), &bytes(limit));
+        rows.push(row(i18n::pick("Commit charge", "提交大小"), "", commit));
     }
     if by_app && s.swap.is_some() && used > 0 {
         let stored = s.zswap.as_ref().map_or(0, |z| z.stored);
         if let Some(z) = &s.zswap {
-            let zswap = format!("{} in {} of RAM", bytes(z.stored), bytes(z.pool));
+            let zswap = i18n::zswap_in_ram(&bytes(z.stored), &bytes(z.pool));
             rows.push(row("zswap", "", zswap));
         }
-        rows.push(row("On disk", "", bytes(used.saturating_sub(stored))));
+        rows.push(row(
+            i18n::pick("On disk", "磁盘上"),
+            "",
+            bytes(used.saturating_sub(stored)),
+        ));
     }
     // RAM in use and swap, not file cache: the kernel frees that anyway when it needs to.
     let top: Vec<SwapHolder> = most
@@ -1588,8 +1665,8 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
         .collect();
     SwapInfo {
         title: match by_app {
-            true => "Memory pressure and swap".into(),
-            false => format!("{} and commit charge", LABELS.swap).into(),
+            true => i18n::pick("Memory pressure and swap", "内存压力与交换空间").into(),
+            false => i18n::swap_and_commit_title(LABELS.swap).into(),
         },
         high: s.pressure.is_some_and(|p| pressure(p) == Pressure::High),
         rows: ModelRc::from(Rc::new(VecModel::from(rows))),
@@ -1599,10 +1676,7 @@ fn swap_info(s: &Snapshot, series: &Series, most: &[&App]) -> SwapInfo {
 
 /// Bar title on the VRAM tab: `"<Exact GPU Name> VRAM"`, falling back to `"<Vendor> GPU VRAM"`.
 fn gpu_bar_title(name: Option<&str>, vendor: &str) -> String {
-    match name.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(name) => format!("{name} VRAM"),
-        None => format!("{vendor} GPU VRAM"),
-    }
+    i18n::gpu_bar_title(name, vendor)
 }
 
 /// VRAM by app from NVML's per-process figures (on Windows, the GPU counters'), the rest of the
@@ -1611,12 +1685,22 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     let nvidia_title = || gpu_bar_title(s.nvidia_name.as_deref(), "NVIDIA");
     let Some((used, total)) = s.vram else {
         if s.nvidia_unavailable {
-            let note = "The NVIDIA driver is not answering";
-            return Some(bar(&nvidia_title(), "unavailable".into(), Vec::new(), note));
+            let note = i18n::pick("The NVIDIA driver is not answering", "NVIDIA 驱动无响应");
+            return Some(bar(
+                &nvidia_title(),
+                unavailable_label().into(),
+                Vec::new(),
+                note,
+            ));
         }
-        return s
-            .gpu_asleep
-            .then(|| bar(&nvidia_title(), "GPU asleep".into(), Vec::new(), ""));
+        return s.gpu_asleep.then(|| {
+            bar(
+                &nvidia_title(),
+                i18n::pick("GPU asleep", "GPU 休眠中").into(),
+                Vec::new(),
+                "",
+            )
+        });
     };
     let igpu = s.igpu.as_ref().filter(|g| g.vram);
     let vram = |app: &App| app.vram.unwrap_or(0);
@@ -1642,9 +1726,9 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
         segments.push(segment(
             SegmentKind::Kernel,
             if s.unsplit {
-                "Used"
+                i18n::pick("Used", "已用")
             } else {
-                "Driver and other"
+                i18n::pick("Driver and other", "驱动程序及其他")
             },
             unattributed,
             total,
@@ -1653,7 +1737,7 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     }
     segments.push(segment(
         SegmentKind::Free,
-        "Free",
+        i18n::pick("Free", "可用"),
         total.saturating_sub(used.max(apps)),
         total,
         &[],
@@ -1665,7 +1749,7 @@ fn vram_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     };
     Some(bar(
         &title,
-        format!("{} used of {}", bytes(used), bytes(total)),
+        i18n::used_of(&bytes(used), &bytes(total)),
         segments,
         "",
     ))
@@ -1693,7 +1777,7 @@ fn igpu_bar(s: &Snapshot, series: &Series, named: &[&App]) -> Option<Bar> {
     stack(&mut segments);
     Some(bar(
         &gpu_bar_title(igpu.name.as_deref(), &igpu.vendor),
-        format!("{} used", bytes(total)),
+        i18n::used_only(&bytes(total)),
         segments,
         "",
     ))
@@ -1731,17 +1815,19 @@ fn tile(name: &str, value: String, unit: String, graph: Option<(&History, Measur
 
 /// A tile whose reading failed: it says so, with no figure and no graph.
 fn unavailable(name: &str) -> Tile {
-    tile(name, String::new(), UNAVAILABLE.into(), None)
+    tile(name, String::new(), unavailable_label().into(), None)
 }
 
-const UNAVAILABLE: &str = "unavailable";
+fn unavailable_label() -> &'static str {
+    i18n::pick("unavailable", "不可用")
+}
 
 fn tiles(s: &Snapshot, history: &History) -> Vec<Tile> {
     let mut tiles = vec![match s.cpu_used {
         Some(cpu) => tile(
             "CPU",
             format!("{cpu:.1}"),
-            format!("of {} cores", s.cpu_cores),
+            i18n::of_cores(s.cpu_cores),
             Some((history, Measure::Cpu)),
         ),
         None => unavailable("CPU"),
@@ -1753,13 +1839,18 @@ fn tiles(s: &Snapshot, history: &History) -> Vec<Tile> {
             Some(igpu) => igpu_tile(
                 igpu,
                 history,
-                tile("GPU", String::new(), "NVIDIA n/a".into(), None),
+                tile(
+                    "GPU",
+                    String::new(),
+                    i18n::pick("NVIDIA n/a", "NVIDIA 不可用").into(),
+                    None,
+                ),
             ),
             None => unavailable("GPU"),
         });
     } else if let Some(nvidia) = s.nvidia_percent {
         let (value, unit) = if s.gpu_asleep {
-            (String::new(), "NVIDIA asleep")
+            (String::new(), i18n::pick("NVIDIA asleep", "NVIDIA 休眠中"))
         } else {
             (percent(nvidia), "NVIDIA")
         };
@@ -1778,22 +1869,24 @@ fn tiles(s: &Snapshot, history: &History) -> Vec<Tile> {
 }
 
 fn disk_tile(s: &Snapshot, history: &History) -> Tile {
+    let disk_name = i18n::pick("Disk", "磁盘");
+    let rw_unit = i18n::pick("MB/s read + write", "MB/s 读写");
     match s.disks.as_slice() {
         [] => match s.disk_per_s {
             Some(disk) => tile(
-                "Disk",
+                disk_name,
                 format!("{:.1}", disk as f64 / MB),
-                "MB/s read + write".into(),
+                rw_unit.into(),
                 Some((history, Measure::Disk)),
             ),
-            None => unavailable("Disk"),
+            None => unavailable(disk_name),
         },
         [only] => {
             let (line, area) = history.graph_disk(&only.id);
             Tile {
-                name: "Disk".into(),
+                name: disk_name.into(),
                 value: format!("{:.1}", only.bytes_per_s as f64 / MB).into(),
-                unit: "MB/s read + write".into(),
+                unit: rw_unit.into(),
                 graphed: true,
                 line: line.into(),
                 area: area.into(),
@@ -1804,7 +1897,7 @@ fn disk_tile(s: &Snapshot, history: &History) -> Tile {
             let (first, second) = pick_two_disks(many, history);
             let (line, area, line2) = history.graph_disk_pair(&first.id, &second.id);
             Tile {
-                name: "Disk".into(),
+                name: disk_name.into(),
                 value: tile_rate(first.bytes_per_s).into(),
                 unit: first.label.as_str().into(),
                 graphed: true,
@@ -1839,19 +1932,20 @@ fn pick_two_disks<'a>(disks: &'a [DiskRate], history: &History) -> (&'a DiskRate
 }
 
 fn network_tile(s: &Snapshot, history: &History) -> Tile {
+    let net_name = i18n::pick("Network", "网络");
     let Some((down, up)) = s.sys_net_per_s else {
-        return unavailable("Network");
+        return unavailable(net_name);
     };
     let (line, area, line2) = history.graph_network();
     Tile {
-        name: "Network".into(),
+        name: net_name.into(),
         value: tile_rate(down).into(),
-        unit: "Down".into(),
+        unit: i18n::pick("Down", "下载").into(),
         graphed: true,
         line: line.into(),
         area: area.into(),
         value2: tile_rate(up).into(),
-        unit2: "Up".into(),
+        unit2: i18n::pick("Up", "上传").into(),
         line2: line2.into(),
         compact: true,
     }
@@ -1926,12 +2020,7 @@ fn cores(n: f32) -> String {
 /// Why an app's Intel or AMD GPU figure is "n/a": its processes run with extra privileges (KWin),
 /// so the kernel keeps their GPU clients from other programs.
 fn igpu_hidden(tile_counts_it: bool) -> String {
-    let tile = if tile_counts_it {
-        "\nIn the GPU tile"
-    } else {
-        ""
-    };
-    format!("Privileged: unreadable{tile}")
+    i18n::igpu_hidden(tile_counts_it)
 }
 
 fn percent(n: f32) -> String {

@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use slint::{ModelRc, SharedString, VecModel};
 
+use crate::i18n;
 use crate::model::bytes;
 use crate::{DiskArc, DiskRow, DiskView, Drive, SegmentKind};
 use sebwatch_core::disk::{Folder, Mount, Progress};
@@ -249,18 +250,28 @@ pub fn run(job: &Job) -> Ended {
         };
         match program {
             Ok(program) => as_admin(&["pkexec".as_ref(), program.as_os_str()], drive, progress),
-            Err(error) => Ended::Failed(format!("Can't find SebWatch to scan as admin: {error}.")),
+            Err(error) => Ended::Failed(match i18n::current() {
+                i18n::Language::En => {
+                    format!("Can't find SebWatch to scan as admin: {error}.")
+                }
+                i18n::Language::ZhCn => {
+                    format!("找不到 SebWatch，无法以管理员身份扫描：{error}。")
+                }
+            }),
         }
     } else {
         match Native::scan(drive, progress) {
             Some((tree, space)) => Ended::Done(scanned(tree, space, false)),
             // Cancelled, or the mount point is no longer a folder.
             None if progress.cancel.load(Ordering::Relaxed) => Ended::Cancelled,
-            None => Ended::Failed(format!("Can't open {}.", drive.display())),
+            None => Ended::Failed(match i18n::current() {
+                i18n::Language::En => format!("Can't open {}.", drive.display()),
+                i18n::Language::ZhCn => format!("无法打开 {}。", drive.display()),
+            }),
         }
     };
     let ended = match ended {
-        Ended::Done(scan) if scan.id != job.id => Ended::Failed(CHANGED.into()),
+        Ended::Done(scan) if scan.id != job.id => Ended::Failed(changed_message().into()),
         ended => ended,
     };
     if let Ended::Done(scan) = &ended {
@@ -284,7 +295,12 @@ fn as_admin(command: &[&std::ffi::OsStr], drive: &Path, progress: &Progress) -> 
         .spawn();
     let mut child = match child {
         Ok(child) => child,
-        Err(error) => return Ended::Failed(format!("Can't run pkexec: {error}.")),
+        Err(error) => {
+            return Ended::Failed(match i18n::current() {
+                i18n::Language::En => format!("Can't run pkexec: {error}."),
+                i18n::Language::ZhCn => format!("无法运行 pkexec：{error}。"),
+            });
+        }
     };
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let cancelled = || progress.cancel.load(Ordering::Relaxed);
@@ -344,21 +360,39 @@ fn as_admin(command: &[&std::ffi::OsStr], drive: &Path, progress: &Progress) -> 
     let last = err.lines().last().unwrap_or_default();
     match code {
         Some(0) => Scan::from_text(&text).map_or_else(
-            || Ended::Failed("The scan as admin sent nothing back.".into()),
+            || {
+                Ended::Failed(
+                    i18n::pick(
+                        "The scan as admin sent nothing back.",
+                        "管理员扫描未返回任何结果。",
+                    )
+                    .into(),
+                )
+            },
             Ended::Done,
         ),
         // pkexec: 126 when the password prompt was dismissed.
         Some(126) => Ended::Cancelled,
         // pkexec: 127 when not authorised, or when it couldn't run the program.
-        Some(127) if err.contains("Not authorized") => {
-            Ended::Failed("Not allowed to scan as admin.".into())
+        Some(127) if err.contains("Not authorized") => Ended::Failed(
+            i18n::pick("Not allowed to scan as admin.", "未获得管理员扫描权限。").into(),
+        ),
+        _ if last.is_empty() => {
+            Ended::Failed(i18n::pick("The scan as admin failed.", "管理员扫描失败。").into())
         }
-        _ if last.is_empty() => Ended::Failed("The scan as admin failed.".into()),
-        _ => Ended::Failed(format!("The scan as admin failed: {last}")),
+        _ => Ended::Failed(match i18n::current() {
+            i18n::Language::En => format!("The scan as admin failed: {last}"),
+            i18n::Language::ZhCn => format!("管理员扫描失败：{last}"),
+        }),
     }
 }
 
-const CHANGED: &str = "Another drive was mounted here during the scan.";
+fn changed_message() -> &'static str {
+    i18n::pick(
+        "Another drive was mounted here during the scan.",
+        "扫描期间此处挂载了其他驱动器。",
+    )
+}
 
 /// The argument that makes SebWatch the root half of a scan as admin.
 pub const SERVE: &str = "--scan-disk";
@@ -731,12 +765,14 @@ impl Disk {
             .map(|d| Drive {
                 path: d.path.display().to_string().into(),
                 label: d.label.as_str().into(),
-                space: format!("{} of {}", bytes(d.used), bytes(d.total)).into(),
+                space: i18n::of_total(&bytes(d.used), &bytes(d.total)).into(),
                 note: match &self.scanning {
-                    Some((p, _)) if *p == d.path => "scanning".into(),
-                    _ if self.queued.iter().any(|(p, _)| *p == d.path) => "waiting".into(),
+                    Some((p, _)) if *p == d.path => i18n::pick("scanning", "扫描中").into(),
+                    _ if self.queued.iter().any(|(p, _)| *p == d.path) => {
+                        i18n::pick("waiting", "等待中").into()
+                    }
                     _ if self.scan_of(&d.path).is_some() => "".into(),
-                    _ => "not scanned".into(),
+                    _ => i18n::pick("not scanned", "未扫描").into(),
                 },
             })
             .collect();
@@ -754,7 +790,7 @@ impl Disk {
             return view;
         };
         // The drive's space now; the chart keeps the space at its scan.
-        let space = format!("{} used of {}", bytes(drive.used), bytes(drive.total));
+        let space = i18n::used_of(&bytes(drive.used), &bytes(drive.total));
         view.error = match self.stopped_of(&drive.path) {
             Some(Some(error)) => error.into(),
             _ => "".into(),
@@ -763,7 +799,7 @@ impl Disk {
         if let (true, Some((running, _))) = (waiting, &self.scanning) {
             // Shown with Cancel, which takes it out of the queue.
             view.scanning = true;
-            view.progress_text = format!("Waiting for {} to finish", running.display()).into();
+            view.progress_text = i18n::disk_waiting_for(&running.display().to_string()).into();
         } else if let Some((path, progress)) = &self.scanning
             && *path == drive.path
         {
@@ -771,15 +807,11 @@ impl Disk {
             view.scanning = true;
             view.progress = (done as f64 / drive.used.max(1) as f64).min(1.0) as f32;
             let files = progress.files.load(Ordering::Relaxed);
+            let display_path = drive.path.display().to_string();
             view.progress_text = match files {
                 // Before the first file, or while pkexec asks for the password.
-                0 => format!("Scanning {}", drive.path.display()),
-                _ => format!(
-                    "Scanning {} · {} files, {} so far",
-                    drive.path.display(),
-                    thousands(files),
-                    bytes(done)
-                ),
+                0 => i18n::disk_scanning(&display_path),
+                _ => i18n::disk_scanning_progress(&display_path, &thousands(files), &bytes(done)),
             }
             .into();
         }
@@ -791,7 +823,7 @@ impl Disk {
                 _ => None,
             };
             view.centre_size = bytes(drive.used).into();
-            view.centre_name = "used".into();
+            view.centre_name = i18n::pick("used", "已用").into();
             view.arcs = model(
                 self.pieces
                     .iter()
@@ -824,13 +856,8 @@ impl Disk {
         view.scanned = true;
         let age = now.duration_since(scan.at).unwrap_or_default();
         // Match the donut centre and rows: use the drive's space as recorded at scan time.
-        view.space = format!(
-            "{} used of {} · scanned {}",
-            bytes(scan.used),
-            bytes(scan.total),
-            ago(age)
-        )
-        .into();
+        view.space =
+            i18n::disk_scanned_space(&bytes(scan.used), &bytes(scan.total), age.as_secs()).into();
         let centre = descend(tree, &self.zoom).expect("the zoom is a path in the tree");
         let top = self.zoom.is_empty().then_some(scan);
         self.pieces = layout(centre, top);
@@ -867,7 +894,7 @@ impl Disk {
         view.centre_name = if view.zoomed {
             centre.name.as_str().into()
         } else {
-            "used".into()
+            i18n::pick("used", "已用").into()
         };
         view.crumbs = model(names.iter().map(SharedString::from).collect());
         view.arcs = model(
@@ -906,7 +933,7 @@ impl Disk {
             let (title, detail) = match p.kind {
                 Kind::Folder => (format!("{} · {size}", full(&p.trail)), String::new()),
                 Kind::Other => (
-                    format!("{} in {} · {size}", name(p), full(&p.trail)),
+                    i18n::disk_other_in(name(p), &full(&p.trail), &size),
                     folded_detail(&p.folded, p.has_files),
                 ),
                 Kind::Used | Kind::Uncounted | Kind::Free => {
@@ -1217,26 +1244,20 @@ fn name(p: &Piece) -> &'static str {
         Kind::Other => {
             let has_folders = !p.folded.is_empty() || p.has_small_folders;
             match (has_folders, p.has_files) {
-                (false, true) => "Files",
-                (true, true) => "Other folders & files",
-                (_, false) => "Other folders",
+                (false, true) => i18n::pick("Files", "文件"),
+                (true, true) => i18n::pick("Other folders & files", "其他文件夹与文件"),
+                (_, false) => i18n::pick("Other folders", "其他文件夹"),
             }
         }
-        Kind::Used => "Used",
-        Kind::Uncounted => "Other used space",
-        Kind::Free => "Free",
+        Kind::Used => i18n::pick("Used", "已用"),
+        Kind::Uncounted => i18n::pick("Other used space", "其他已用空间"),
+        Kind::Free => i18n::pick("Free", "可用"),
     }
 }
 
 /// What `Kind::Other` holds, as its tooltip's second line.
 fn folded_detail(names: &[String], has_files: bool) -> String {
-    match (names, has_files) {
-        ([], _) => String::new(),
-        ([one], false) => one.clone(),
-        ([one], true) => format!("{one} + files"),
-        ([first, rest @ ..], false) => format!("{first} + {} more", rest.len()),
-        ([first, rest @ ..], true) => format!("{first} + {} more + files", rest.len()),
-    }
+    i18n::disk_folded_detail(names, has_files)
 }
 
 fn share_angle(span: f64) -> String {
@@ -1245,16 +1266,6 @@ fn share_angle(span: f64) -> String {
         "<1%".into()
     } else {
         format!("{p:.0}%")
-    }
-}
-
-fn ago(d: Duration) -> String {
-    match d.as_secs() / 60 {
-        0 => "just now".into(),
-        m @ 1..60 => format!("{m} min ago"),
-        m @ 60..1440 => format!("{} h ago", m / 60),
-        1440..2880 => "1 day ago".into(),
-        m => format!("{} days ago", m / 1440),
     }
 }
 

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use slint::{ComponentHandle, ModelRc, SharedString, StyledText, VecModel, Weak};
 
+use crate::i18n;
 use crate::update::{self, After, Failure, Install, Release, Step};
 use crate::{MainWindow, NoteLine, UpdateState, Updates, settings};
 
@@ -77,6 +78,24 @@ impl Work {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+enum NotesStatus {
+    #[default]
+    None,
+    Loading,
+    Empty,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default)]
+enum DetailKind {
+    #[default]
+    None,
+    Password,
+    Installing,
+    Raw(String),
+}
+
 #[derive(Default)]
 struct State {
     /// GitHub's API, a missing folder in tests.
@@ -86,6 +105,8 @@ struct State {
     latest: Option<Release>,
     /// The running version's notes are loaded or loading.
     running_notes: bool,
+    notes_status: NotesStatus,
+    detail_kind: DetailKind,
     work: Work,
     daily: Option<slint::Timer>,
     /// What to run once the window has closed, after an update.
@@ -129,20 +150,81 @@ pub fn lines(markdown: &str) -> ModelRc<NoteLine> {
 }
 
 /// Shows the state, with the words beside the version and below it.
-fn show(window: &MainWindow, state: UpdateState, status: &str, detail: &str) {
+fn show(window: &MainWindow, state: UpdateState, status: &str, detail: DetailKind) {
+    let detail_text = format_detail(&detail);
+    STATE.with_borrow_mut(|s| s.detail_kind = detail);
     let updates = window.global::<Updates>();
     updates.set_state(state);
     updates.set_status(status.into());
-    updates.set_detail(detail.into());
+    updates.set_detail(detail_text.into());
     updates.set_progress(-1.0);
+}
+
+fn format_detail(detail: &DetailKind) -> String {
+    match detail {
+        DetailKind::None => String::new(),
+        DetailKind::Password => {
+            i18n::pick("Waiting for your password…", "正在等待输入密码…").into()
+        }
+        DetailKind::Installing => i18n::pick("Installing…", "正在安装…").into(),
+        DetailKind::Raw(text) => text.clone(),
+    }
+}
+
+fn format_notes_status(status: &NotesStatus) -> String {
+    match status {
+        NotesStatus::None => String::new(),
+        NotesStatus::Loading => i18n::pick("Loading…", "正在加载…").into(),
+        NotesStatus::Empty => {
+            i18n::pick("No notes for this release.", "此版本暂无更新日志。").into()
+        }
+        NotesStatus::Failed(why) => i18n::notes_load_failed(why),
+    }
+}
+
+/// Re-renders Version section status strings after a live language change.
+pub fn refresh_language(window: &MainWindow) {
+    let updates = window.global::<Updates>();
+    let latest = updates.get_latest().to_string();
+    match updates.get_state() {
+        UpdateState::Idle => {}
+        UpdateState::Checking => {
+            updates.set_status(i18n::pick("Checking…", "正在检查…").into());
+        }
+        UpdateState::Current => {
+            updates.set_status(i18n::pick("Up to date", "已是最新").into());
+        }
+        UpdateState::Available => {
+            updates.set_status(i18n::version_available(&latest).into());
+        }
+        UpdateState::Updating => {}
+        UpdateState::Failed => {
+            updates.set_status(i18n::pick("Update failed", "更新失败").into());
+        }
+        UpdateState::CheckFailed => {
+            updates.set_status(i18n::pick("Check failed", "检查失败").into());
+        }
+    }
+    let (detail, notes) = STATE.with_borrow(|s| {
+        (
+            format_detail(&s.detail_kind),
+            format_notes_status(&s.notes_status),
+        )
+    });
+    if !detail.is_empty() {
+        updates.set_detail(detail.into());
+    }
+    if !notes.is_empty() {
+        updates.set_running_notes_status(notes.into());
+    }
 }
 
 fn available(window: &MainWindow, version: &str) {
     show(
         window,
         UpdateState::Available,
-        &format!("{version} is out"),
-        "",
+        &i18n::version_available(version),
+        DetailKind::None,
     );
 }
 
@@ -180,7 +262,12 @@ fn check(weak: Weak<MainWindow>, asked: bool) {
     let Some(window) = weak.upgrade() else { return };
     let start = STATE.with_borrow_mut(|s| s.work.start_check(asked));
     if asked && STATE.with_borrow(|s| !s.work.installing) {
-        show(&window, UpdateState::Checking, "Checking…", "");
+        show(
+            &window,
+            UpdateState::Checking,
+            i18n::pick("Checking…", "正在检查…"),
+            DetailKind::None,
+        );
     }
     if !start {
         return;
@@ -203,10 +290,20 @@ fn check(weak: Weak<MainWindow>, asked: bool) {
                 }
                 Ok(_) => {
                     updates.set_latest(SharedString::new());
-                    show(window, UpdateState::Current, "Up to date", "");
+                    show(
+                        window,
+                        UpdateState::Current,
+                        i18n::pick("Up to date", "已是最新"),
+                        DetailKind::None,
+                    );
                     STATE.with_borrow_mut(|s| s.latest = None);
                 }
-                Err(why) if asked => show(window, UpdateState::CheckFailed, "Check failed", &why),
+                Err(why) if asked => show(
+                    window,
+                    UpdateState::CheckFailed,
+                    i18n::pick("Check failed", "检查失败"),
+                    DetailKind::Raw(why),
+                ),
                 Err(why) => eprintln!("sebwatch: the update check failed: {why}"),
             }
         },
@@ -223,7 +320,7 @@ fn start_update(weak: Weak<MainWindow>) {
         return;
     };
     let version = release.version.clone();
-    show(&window, UpdateState::Updating, "", "");
+    show(&window, UpdateState::Updating, "", DetailKind::None);
     std::thread::spawn(move || {
         let progress = {
             let weak = weak.clone();
@@ -235,13 +332,12 @@ fn start_update(weak: Weak<MainWindow>) {
                             updates.set_status(format!("{:.0}%", done * 100.0).into());
                             updates.set_progress(done);
                         }
-                        Step::Password => show(
-                            &window,
-                            UpdateState::Updating,
-                            "",
-                            "Waiting for your password…",
-                        ),
-                        Step::Installing => show(&window, UpdateState::Updating, "", "Installing…"),
+                        Step::Password => {
+                            show(&window, UpdateState::Updating, "", DetailKind::Password)
+                        }
+                        Step::Installing => {
+                            show(&window, UpdateState::Updating, "", DetailKind::Installing)
+                        }
                     }
                 });
             }
@@ -269,9 +365,12 @@ fn start_update(weak: Weak<MainWindow>) {
                     let _ = slint::quit_event_loop();
                 }
                 Err(Failure::Cancelled) => available(&window, &version),
-                Err(Failure::Failed(why)) => {
-                    show(&window, UpdateState::Failed, "Update failed", &why)
-                }
+                Err(Failure::Failed(why)) => show(
+                    &window,
+                    UpdateState::Failed,
+                    i18n::pick("Update failed", "更新失败"),
+                    DetailKind::Raw(why),
+                ),
             }
         });
     });
@@ -282,10 +381,11 @@ fn load_running_notes(weak: Weak<MainWindow>) {
     if STATE.with_borrow_mut(|s| std::mem::replace(&mut s.running_notes, true)) {
         return;
     }
+    STATE.with_borrow_mut(|s| s.notes_status = NotesStatus::Loading);
     if let Some(window) = weak.upgrade() {
         window
             .global::<Updates>()
-            .set_running_notes_status("Loading…".into());
+            .set_running_notes_status(format_notes_status(&NotesStatus::Loading).into());
     }
     let api = api();
     background(
@@ -296,15 +396,19 @@ fn load_running_notes(weak: Weak<MainWindow>) {
             match release {
                 Ok(release) => {
                     // Shown only when the release has no notes.
-                    updates.set_running_notes_status("No notes for this release.".into());
+                    STATE.with_borrow_mut(|s| s.notes_status = NotesStatus::Empty);
+                    updates
+                        .set_running_notes_status(format_notes_status(&NotesStatus::Empty).into());
                     updates.set_running_notes(lines(&release.notes));
                 }
                 Err(why) => {
-                    updates.set_running_notes_status(
-                        format!("Can't load the patch notes. {why}").into(),
-                    );
+                    let status = NotesStatus::Failed(why);
+                    updates.set_running_notes_status(format_notes_status(&status).into());
                     // Tried again the next time they are opened.
-                    STATE.with_borrow_mut(|s| s.running_notes = false);
+                    STATE.with_borrow_mut(|s| {
+                        s.running_notes = false;
+                        s.notes_status = status;
+                    });
                 }
             }
         },

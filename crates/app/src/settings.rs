@@ -1,13 +1,14 @@
-//! The chosen theme, table order, window size, update check, bars card page, Disk page drive,
-//! and global shortcut, kept in `sebwatch/settings` in the user's settings folder
-//! (`$XDG_CONFIG_HOME`, `%APPDATA%`) as `theme=<name>`, `sort=<column>[ ascending]`,
-//! `size=<width>x<height>` (logical pixels), `update-check=off`, `page=<ram|gpu|disk>`,
-//! `drive=<mount point>`, `shortcut=<keys>` (`Win+Esc`) and `use-shortcut=off` lines.
+//! The chosen theme, language, table order, window size, update check, bars card page, Disk page
+//! drive, and global shortcut, kept in `sebwatch/settings` in the user's settings folder
+//! (`$XDG_CONFIG_HOME`, `%APPDATA%`) as `theme=<name>`, `language=<system|en|zh-CN>`,
+//! `sort=<column>[ ascending]`, `size=<width>x<height>` (logical pixels), `update-check=off`,
+//! `page=<ram|gpu|disk>`, `drive=<mount point>`, `shortcut=<keys>` (`Win+Esc`) and
+//! `use-shortcut=off` lines.
 
 use std::path::PathBuf;
 
-use crate::ThemeChoice;
 use crate::model::{Column, Sort};
+use crate::{LanguageChoice, ThemeChoice};
 
 fn path() -> Option<PathBuf> {
     Some(
@@ -22,6 +23,12 @@ const THEMES: [(ThemeChoice, &str); 4] = [
     (ThemeChoice::Light, "light"),
     (ThemeChoice::Dark, "dark"),
     (ThemeChoice::Sebchat, "sebchat"),
+];
+
+const LANGUAGES: [(LanguageChoice, &str); 3] = [
+    (LanguageChoice::System, "system"),
+    (LanguageChoice::English, "en"),
+    (LanguageChoice::ZhCn, "zh-CN"),
 ];
 
 const COLUMNS: [(Column, &str); 10] = [
@@ -90,6 +97,21 @@ fn format_theme(choice: ThemeChoice) -> &'static str {
         .map_or("system", |(_, n)| n)
 }
 
+fn parse_language(text: &str) -> LanguageChoice {
+    let name = get(text, "language");
+    LANGUAGES
+        .iter()
+        .find(|(_, n)| *n == name)
+        .map_or(LanguageChoice::System, |(choice, _)| *choice)
+}
+
+fn format_language(choice: LanguageChoice) -> &'static str {
+    LANGUAGES
+        .iter()
+        .find(|(c, _)| *c == choice)
+        .map_or("system", |(_, n)| n)
+}
+
 /// RAM, largest first, when nothing is saved yet.
 fn parse_sort(text: &str) -> Sort {
     let mut words = get(text, "sort").split_whitespace();
@@ -140,6 +162,15 @@ pub fn theme() -> ThemeChoice {
 
 pub fn save_theme(choice: ThemeChoice) {
     save("theme", format_theme(choice));
+}
+
+/// System when nothing is saved yet.
+pub fn language() -> LanguageChoice {
+    parse_language(&read())
+}
+
+pub fn save_language(choice: LanguageChoice) {
+    save("language", format_language(choice));
 }
 
 pub fn sort() -> Sort {
@@ -241,6 +272,19 @@ mod tests {
         }
         assert_eq!(parse_theme(""), ThemeChoice::System);
         assert_eq!(parse_theme("theme=neon\n"), ThemeChoice::System);
+    }
+
+    #[test]
+    fn language_round_trips_and_defaults_to_system() {
+        for (choice, expected_value) in LANGUAGES {
+            let text = set("theme=dark\n", "language", format_language(choice));
+            assert_eq!(get(&text, "language"), expected_value);
+            assert_eq!(parse_language(&text), choice);
+            assert_eq!(parse_theme(&text), ThemeChoice::Dark);
+        }
+        assert_eq!(parse_language(""), LanguageChoice::System);
+        assert_eq!(parse_language("theme=dark\n"), LanguageChoice::System);
+        assert_eq!(parse_language("language=fr-FR\n"), LanguageChoice::System);
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod disk;
 mod ending;
 mod frame;
 mod history;
+mod i18n;
 mod icons;
 mod live;
 mod model;
@@ -135,15 +136,7 @@ fn end(window: &MainWindow, kill: bool) {
             });
         }
         Err(why) => {
-            let verb = if kill { "kill" } else { "end" };
-            window.set_strip(
-                format!(
-                    "Could not {verb} {}: {}.",
-                    selected.name,
-                    why.trim_end_matches('.')
-                )
-                .into(),
-            );
+            window.set_strip(i18n::end_failed(kill, &selected.name, &why).into());
             window.set_strip_error(true);
         }
     }
@@ -173,7 +166,7 @@ fn watch(window: &MainWindow) {
     if window.get_strip_key() == key.text().as_str() {
         window.set_strip(match gone {
             true => "".into(),
-            false => format!("Still running {} s after End.", END_GRACE.as_secs()).into(),
+            false => i18n::still_running_after_end(END_GRACE.as_secs()).into(),
         });
         window.set_strip_error(false);
     }
@@ -532,7 +525,10 @@ fn launch(window: &MainWindow, job: disk::Job) {
             window,
             path_of_failed,
             id,
-            disk::Ended::Failed(format!("Can't start the scan: {error}.")),
+            disk::Ended::Failed(match i18n::current() {
+                i18n::Language::En => format!("Can't start the scan: {error}."),
+                i18n::Language::ZhCn => format!("无法开始扫描：{error}。"),
+            }),
         ),
     }
 }
@@ -718,6 +714,23 @@ fn main() {
     }
 }
 
+/// Applies a newly selected language across the entire live UI immediately without restarting.
+fn apply_language(window: &MainWindow, choice: LanguageChoice) {
+    i18n::apply(window, choice);
+    if !window.get_strip().is_empty() && !window.get_strip_error() {
+        window.set_strip(i18n::still_running_after_end(END_GRACE.as_secs()).into());
+    }
+    VIEW.with_borrow_mut(|view| {
+        if view.has_snapshot() {
+            show(window, view.render());
+        }
+    });
+    show_disk(window);
+    version::refresh_language(window);
+    net_helper::refresh_language(window);
+    platform::shell::refresh_language(window);
+}
+
 fn run() -> Result<(), slint::PlatformError> {
     // The root half of Scan as admin, under pkexec.
     if std::env::args().nth(1).as_deref() == Some(disk::SERVE) {
@@ -752,6 +765,9 @@ fn run() -> Result<(), slint::PlatformError> {
     });
     let window = MainWindow::new()?;
     frame::decorate(&window);
+    // Apply the saved language before setting up theme, shortcut, version, and readings so all
+    // initial strings render in the chosen locale.
+    i18n::apply(&window, settings::language());
     // The theme first: SebChat's shadow adds to the window's size.
     let theme = window.global::<Theme>();
     theme.set_choice(settings::theme());
@@ -792,6 +808,13 @@ fn run() -> Result<(), slint::PlatformError> {
             .upgrade_in_event_loop(move |window| window.global::<Theme>().set_desktop_dark(dark));
     });
     window.on_theme_chosen(settings::save_theme);
+    let weak = window.as_weak();
+    window.on_language_chosen(move |choice| {
+        settings::save_language(choice);
+        if let Some(window) = weak.upgrade() {
+            apply_language(&window, choice);
+        }
+    });
     platform::shell::serve(&window);
     version::setup(
         &window,

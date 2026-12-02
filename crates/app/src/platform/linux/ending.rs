@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use sebwatch_core::linux::{CGROUP_ROOT, PROC_ROOT};
 
 use crate::ending::Endable;
+use crate::i18n;
 
 #[derive(Debug, PartialEq)]
 pub enum Target {
@@ -57,7 +58,10 @@ impl System {
         match what {
             Endable::Nothing(why) => Err(why.clone()),
             Endable::Process { pid, .. } => {
-                let owner = self.owner(*pid).ok_or("Nothing to end: it has exited.")?;
+                let owner = self.owner(*pid).ok_or_else(|| {
+                    i18n::pick("Nothing to end: it has exited.", "无法结束：进程已退出。")
+                        .to_string()
+                })?;
                 if owner != self.uid {
                     return Err(refusal(owner));
                 }
@@ -71,9 +75,11 @@ impl System {
                 let mut others = None;
                 for group in groups.iter().map(|g| Path::new(g.as_os_str())) {
                     if group.ends_with(format!("{}/init.scope", self.manager())) {
-                        return Err(
-                            "Nothing to end: this is the systemd that runs your session.".into(),
-                        );
+                        return Err(i18n::pick(
+                            "Nothing to end: this is the systemd that runs your session.",
+                            "无法结束：这是运行当前会话的 systemd 进程。",
+                        )
+                        .into());
                     }
                     if let Some(name) = self.unit(group) {
                         targets.push(Target::Unit {
@@ -93,7 +99,11 @@ impl System {
                 if targets.is_empty() {
                     return Err(match others {
                         Some(owner) => refusal(owner),
-                        None => "Nothing to end: no process runs in it.".into(),
+                        None => i18n::pick(
+                            "Nothing to end: no process runs in it.",
+                            "无法结束：其中没有运行中的进程。",
+                        )
+                        .into(),
                     });
                 }
                 Ok(Plan {
@@ -184,10 +194,7 @@ impl System {
 }
 
 fn refusal(owner: u32) -> String {
-    format!(
-        "Owned by {}: SebWatch can only end your own processes.",
-        user_name(owner)
-    )
+    i18n::owned_by(&user_name(owner))
 }
 
 fn user_name(uid: u32) -> String {
@@ -200,7 +207,7 @@ fn user_name(uid: u32) -> String {
                 (fields.nth(1)? == uid.to_string()).then(|| name.to_string())
             })
         })
-        .unwrap_or_else(|| format!("user {uid}"))
+        .unwrap_or_else(|| i18n::user_uid(uid))
 }
 
 /// The group's processes; none once it has gone.

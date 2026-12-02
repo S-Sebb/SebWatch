@@ -1,0 +1,148 @@
+// UI localization strings populated from Rust (`i18n.rs`) on startup and whenever the user
+// switches languages. Every property carries its English text as default so tests and initial
+// frames never see blank labels.
+
+export enum LanguageChoice { system, english, zh-cn }
+
+export global L10n {
+    in-out property <LanguageChoice> choice: LanguageChoice.system;
+    // True for CJK scripts where bundled Latin-only display fonts (e.g. Jersey 10) lack glyphs.
+    in property <bool> cjk: false;
+
+    // Window frame buttons (accessible labels).
+    in property <string> win-minimise: "Minimise";
+    in property <string> win-maximise: "Maximise";
+    in property <string> win-restore: "Restore";
+    in property <string> win-close: "Close";
+
+    // Top-level tabs & empty GPU state.
+    in property <string> tab-ram: "RAM";
+    in property <string> tab-vram: "VRAM";
+    in property <string> tab-disk: "Disk";
+    in property <string> no-gpu: "No GPU found";
+
+    // Left rail.
+    in property <string> totals-label: "Totals";
+
+    // Swap info popup & pressure chip.
+    in property <string> pressure-high: "Memory pressure high";
+    in property <string> most-in-swap: "Most in swap";
+    in property <string> swap-col-ram: "RAM";
+    in property <string> swap-col-swap: "Swap";
+
+    // Hamburger menu button & sections.
+    in property <string> menu-label: "Menu";
+    in property <string> theme-heading: "Theme";
+    in property <string> theme-system: "System";
+    in property <string> theme-system-note-desktop: "(follows the desktop)";
+    in property <string> theme-system-note-windows: "(follows Windows)";
+    in property <string> theme-light: "Light";
+    in property <string> theme-light-windows: "Windows Light";
+    in property <string> theme-dark: "Dark";
+    in property <string> theme-dark-windows: "Windows Dark";
+    in property <string> theme-sebchat: "SebChat";
+
+    in property <string> language-heading: "Language";
+    in property <string> language-system: "System";
+    in property <string> language-system-note-desktop: "(follows the desktop)";
+    in property <string> language-system-note-windows: "(follows Windows)";
+
+    in property <string> shortcut-heading: "Shortcut";
+    in property <string> shortcut-open-with: "Open SebWatch with";
+    in property <string> shortcut-change: "Change shortcut…";
+    in property <string> shortcut-press: "Press the new shortcut";
+    in property <string> shortcut-use: "Use the shortcut";
+
+    in property <string> version-heading: "Version";
+    in property <string> version-updating-prefix: "Updating to ";
+    in property <string> version-try-again: "Try again";
+    in property <string> version-release-page: "Open the release page ↗";
+    in property <string> version-update-prefix: "Update to ";
+    in property <string> version-patch-notes: "Patch notes";
+    in property <string> version-check: "Check for updates";
+    in property <string> version-auto-check: "Check automatically";
+    in property <string> version-auto-check-desc: "At every start and once a day";
+
+    in property <string> network-heading: "Network";
+    in property <string> network-helper: "Network helper";
+    in property <string> network-enabling: "Enabling…";
+    in property <string> network-updating: "Updating…";
+    in property <string> network-not-installed: "Not installed";
+    in property <string> network-out-of-date: "Out of date";
+    in property <string> network-running: "Running";
+    in property <string> network-enable: "Enable…";
+
+    // Menu button accessible description fragments.
+    in property <string> menu-desc-theme: "Theme";
+    in property <string> menu-desc-language: ", language";
+    in property <string> menu-desc-shortcut: ", shortcut";
+    in property <string> menu-desc-version-net: ", version and network helper";
+    in property <string> menu-desc-version: " and version";
+    in property <string> menu-desc-update-prefix: ", update to ";
+    in property <string> menu-desc-update-suffix: " available";
+
+    // Patch notes dialog.
+    in property <string> patch-notes-title: "Patch notes";
+    in property <string> patch-notes-new-suffix: " · new";
+    in property <string> patch-notes-running-suffix: " · running";
+    in property <string> patch-notes-empty: "No notes for this release.";
+    in property <string> close: "Close";
+
+    // Disk page.
+    in property <string> drive-label: "Drive";
+    in property <string> disk-space-by-folder: "Disk space by folder";
+    in property <string> disk-scan: "Scan";
+    in property <string> disk-rescan: "Rescan";
+    in property <string> disk-cancel: "Cancel";
+    in property <string> disk-scan-as-admin: "Scan as admin";
+    in property <string> disk-not-scanned-yet: "Not scanned yet — scan to see space by folder";
+
+    // Table columns & headers.
+    in property <string> col-name: "Name";
+    in property <string> col-ram: "RAM in use";
+    in property <string> col-swap: "Swapped out";
+    in property <string> col-cache: "File cache";
+    in property <string> col-cpu: "CPU (cores)";
+    in property <string> col-disk: "Disk";
+    in property <string> col-down: "Download";
+    in property <string> col-up: "Upload";
+    in property <string> col-gpu: "GPU";
+    in property <string> col-nvidia: "NVIDIA";
+    in property <string> col-vram: "VRAM";
+    in property <string> col-ram-about: "incl. kernel memory and zswap";
+    in property <string> col-cpu-about: "1.00 = one core";
+    in property <string> columns-label: "Columns";
+    in property <string> apps-label: "Apps";
+    in property <string> row-expanded: "expanded, ";
+    in property <string> row-collapsed: "collapsed, ";
+
+    // Search & table actions.
+    in property <string> search-placeholder: "Search apps, groups or PIDs";
+    in property <string> clear-search: "Clear search";
+    in property <string> end-prefix: "End ";
+    in property <string> kill-prefix: "Kill ";
+    in property <string> end-tip-note: "Asks it to close, as closing its window would.";
+    in property <string> kill-tip-note: "Stops it at once; unsaved work is lost.";
+    in property <string> pause: "Pause";
+    in property <string> resume: "Resume";
+    in property <string> pause-note: "Freezes the window: SebWatch stops reading until you resume.";
+    in property <string> resume-note: "Reads again and updates the window.";
+    in property <string> paused-at-prefix: "Paused at ";
+    in property <string> paused-at-suffix: ". Nothing updates until you resume.";
+    in property <string> kill-refused-prefix: "Kill: ";
+
+    // Unsplit memory placeholder & warning banner.
+    in property <string> unsplit-title: "SebWatch can't split memory by app on this system";
+    in property <string> unsplit-body: "It needs cgroup v2 memory accounting and the per-app groups a systemd user session creates; this system has neither. The bars above still show the totals.";
+    in property <string> warning-label: "Warning";
+
+    // End / Kill confirmation dialog.
+    in property <string> confirm-end-prefix: "End ";
+    in property <string> confirm-kill-prefix: "Kill ";
+    in property <string> confirm-question-suffix: "?";
+    in property <string> confirm-kill-body: "It stops at once. Unsaved work is lost.";
+    in property <string> confirm-end-body: "It is part of the desktop: ending it can close your session or leave the screen blank.";
+    in property <string> confirm-end-btn: "End";
+    in property <string> confirm-kill-btn: "Kill";
+    in property <string> cancel: "Cancel";
+}

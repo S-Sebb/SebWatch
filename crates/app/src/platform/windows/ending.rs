@@ -37,14 +37,37 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::BOOL;
 
 use crate::ending::Endable;
+use crate::i18n;
 
+#[cfg(test)]
 const SYSTEM_PROCESS: &str = "System process";
+#[cfg(test)]
 const OTHER_USER: &str = "Another user's";
-const NEEDS_ADMIN: &str = "Needs admin";
-const NO_WINDOW: &str = "No window";
-// Shared with Linux, so both say the same.
+#[cfg(test)]
 const EXITED: &str = "Nothing to end: it has exited.";
-const EMPTY: &str = "Nothing to end: no process runs in it.";
+
+fn system_process() -> &'static str {
+    i18n::pick("System process", "系统进程")
+}
+fn other_user() -> &'static str {
+    i18n::pick("Another user's", "属于其他用户")
+}
+fn needs_admin() -> &'static str {
+    i18n::pick("Needs admin", "需要管理员权限")
+}
+fn no_window() -> &'static str {
+    i18n::pick("No window", "没有窗口")
+}
+// Shared with Linux, so both say the same.
+fn exited() -> &'static str {
+    i18n::pick("Nothing to end: it has exited.", "无法结束：进程已退出。")
+}
+fn empty() -> &'static str {
+    i18n::pick(
+        "Nothing to end: no process runs in it.",
+        "无法结束：其中没有运行中的进程。",
+    )
+}
 
 /// Refused: Windows can't run without them (ending one stops the PC with a blue screen), or,
 /// for the window manager, restarts it at once under an account of its own.
@@ -139,7 +162,7 @@ impl System {
                 let p = table
                     .iter()
                     .find(|p| p.pid == *pid && p.create_time == *start);
-                (vec![p.ok_or(EXITED)?], &[])
+                (vec![p.ok_or_else(exited)?], &[])
             }
             Endable::Groups(groups) => {
                 let pids: HashSet<u32> = groups.iter().flat_map(|g| host.pids(g)).collect();
@@ -149,7 +172,7 @@ impl System {
             Endable::Nothing(_) => unreachable!(),
         };
         if members.iter().any(|p| critical(p)) {
-            return Err(SYSTEM_PROCESS.into());
+            return Err(system_process().into());
         }
         members.sort_by_key(|p| std::cmp::Reverse(p.create_time));
 
@@ -175,7 +198,7 @@ impl System {
                 for service in running.get(&p.pid).into_iter().flatten() {
                     match service_handle(&service.name, SERVICE_STOP) {
                         Some(_) => services.push(service.name.clone()),
-                        None => refusal = Some(NEEDS_ADMIN),
+                        None => refusal = Some(needs_admin()),
                     }
                 }
             }
@@ -183,14 +206,14 @@ impl System {
         if processes.is_empty() && services.is_empty() {
             return Err(match (refusal, what) {
                 (Some(why), _) => why.into(),
-                (None, Endable::Process { .. }) => EXITED.into(),
-                _ => EMPTY.into(),
+                (None, Endable::Process { .. }) => exited().into(),
+                _ => empty().into(),
             });
         }
         Ok(Plan {
             chase: !groups.is_empty(),
             existed: table.iter().map(|p| (p.pid, p.create_time)).collect(),
-            kill_refused: processes.is_empty().then_some(OTHER_USER),
+            kill_refused: processes.is_empty().then(other_user),
             services,
             processes,
             chased: RefCell::new(Vec::new()),
@@ -219,7 +242,7 @@ impl System {
         match (failed, asked) {
             (Some(why), _) => Err(why),
             (None, true) => Ok(()),
-            (None, false) => Err(NO_WINDOW.into()),
+            (None, false) => Err(no_window().into()),
         }
     }
 
@@ -306,13 +329,13 @@ impl System {
         // A token this user can't read is an elevated process's in this session, another
         // user's elsewhere.
         if !mine.unwrap_or(p.session != 0 && Some(p.session) == session) {
-            return Err(OTHER_USER);
+            return Err(other_user());
         }
         let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
-        let handle = open(p.pid, access).ok_or(NEEDS_ADMIN)?;
+        let handle = open(p.pid, access).ok_or_else(needs_admin)?;
         // The PID may have been reused since the table was read.
         if created(&handle) != Some(p.create_time) {
-            return Err(EXITED);
+            return Err(exited());
         }
         Ok(handle)
     }
@@ -520,7 +543,7 @@ fn service_handle(name: &str, access: u32) -> Option<Service> {
 
 /// Asks the service to stop; one stopped already is fine.
 fn stop_service(name: &str) -> Result<(), String> {
-    let service = service_handle(name, SERVICE_STOP).ok_or(NEEDS_ADMIN)?;
+    let service = service_handle(name, SERVICE_STOP).ok_or_else(needs_admin)?;
     // SAFETY: plain data, filled by the call.
     let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
     // SAFETY: an open service handle and a status to fill.
@@ -549,10 +572,12 @@ fn service_running(name: &str) -> bool {
 fn reason(error: &io::Error) -> String {
     let code = error.raw_os_error().unwrap_or_default() as u32;
     match code {
-        ERROR_ACCESS_DENIED => "Access denied".into(),
-        ERROR_DEPENDENT_SERVICES_RUNNING => "Other services need it".into(),
-        ERROR_SERVICE_CANNOT_ACCEPT_CTRL => "Busy".into(),
-        _ => format!("Error {code}"),
+        ERROR_ACCESS_DENIED => i18n::pick("Access denied", "拒绝访问").into(),
+        ERROR_DEPENDENT_SERVICES_RUNNING => {
+            i18n::pick("Other services need it", "其他服务依赖此项").into()
+        }
+        ERROR_SERVICE_CANNOT_ACCEPT_CTRL => i18n::pick("Busy", "正忙").into(),
+        _ => i18n::win_error_code(code),
     }
 }
 
@@ -821,7 +846,7 @@ mod tests {
             })
             .unwrap();
         assert!(!plan.desktop);
-        assert_eq!(system.end(&plan).unwrap_err(), NO_WINDOW);
+        assert_eq!(system.end(&plan).unwrap_err(), no_window());
         system.kill(&plan).unwrap();
         assert!(gone(&system, &plan), "the child survived Kill");
 
@@ -857,7 +882,7 @@ mod tests {
         let pid = app.launch("spawner");
         let group = group(&system, &app, pid, 3);
         let plan = system.plan(&Endable::Groups(vec![group])).unwrap();
-        assert_eq!(system.end(&plan).unwrap_err(), NO_WINDOW);
+        assert_eq!(system.end(&plan).unwrap_err(), no_window());
         // Children it starts after the plan, which only the chase finds.
         std::thread::sleep(Duration::from_millis(200));
         system.kill(&plan).unwrap();

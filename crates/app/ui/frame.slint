@@ -3,6 +3,7 @@
 // resize, minimise, maximise, the window menu).
 
 import { Theme, Art, Card } from "theme.slint";
+import { L10n } from "l10n.slint";
 
 // The edge or corner pressed.
 export enum ResizeEdge { n, s, e, w, ne, nw, se, sw }
@@ -84,7 +85,7 @@ component WindowButton {
         root.place();
     }
     accessible-role: button;
-    accessible-label: self.action == WindowAction.minimize ? "Minimise" : self.action == WindowAction.close ? "Close" : WindowFrame.maximized ? "Restore" : "Maximise";
+    accessible-label: self.action == WindowAction.minimize ? L10n.win-minimise : self.action == WindowAction.close ? L10n.win-close : WindowFrame.maximized ? L10n.win-restore : L10n.win-maximise;
     accessible-action-default => {
         root.act();
     }
@@ -224,7 +225,7 @@ export component TitleBar inherits Rectangle {
         }
         if Theme.picnic: Text {
             text: "SebWatch";
-            font-family: Theme.title-font;
+            font-family: Theme.display-font;
             font-size: 28px;
             font-weight: 400;
             color: Theme.fg;

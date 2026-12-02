@@ -20,7 +20,8 @@ use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, Rgb8Pixel};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 
 use crate::{
-    Hover, MainWindow, NetHelper, Shortcut, Theme, ThemeChoice, UpdateState, Updates, WindowFrame,
+    Hover, L10n, LanguageChoice, MainWindow, NetHelper, Shortcut, Theme, ThemeChoice, UpdateState,
+    Updates, WindowFrame,
 };
 
 struct Offscreen {
@@ -282,6 +283,7 @@ fn screenshots() {
     // The same window as seen in each theme, as SebWatch restores it.
     for (choice, windows, name, width, height) in THEMES {
         let ui = MainWindow::new().unwrap();
+        crate::i18n::apply_resolved(&ui, LanguageChoice::English, crate::i18n::Language::En);
         ui.set_version(env!("CARGO_PKG_VERSION").into());
         ui.global::<Theme>().set_choice(choice);
         ui.global::<Theme>().set_windows(windows);
@@ -1213,6 +1215,7 @@ fn sample_window() -> (Shot, MainWindow) {
         height: 844,
     };
     let ui = MainWindow::new().unwrap();
+    crate::i18n::apply_resolved(&ui, LanguageChoice::English, crate::i18n::Language::En);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.global::<Theme>().set_choice(ThemeChoice::Dark);
     crate::setup(
@@ -1469,14 +1472,15 @@ fn shortcut_records_keys() {
                 .push((text.to_string(), ctrl, alt, shift, win));
         }
     });
-    // Home to the first theme, then Down past the other three to Change shortcut….
+    // Home to the first theme, then Down past the other three themes and three language items to
+    // Change shortcut….
     let button = ElementHandle::find_by_accessible_label(&ui, "Menu")
         .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
         .expect("the menu button");
     let (at, size) = (button.absolute_position(), button.size());
     shot.pointer(at.x + size.width / 2.0, at.y + size.height / 2.0, true);
     shot.tap(Key::Home);
-    for _ in 0..4 {
+    for _ in 0..7 {
         shot.tap(Key::DownArrow);
     }
     shot.tap(Key::Return);
@@ -2917,4 +2921,252 @@ fn no_net() -> crate::model::Snapshot {
         app.net_per_s = None;
     }
     s
+}
+
+/// #181: live language switching updates every UI surface immediately without restarting, menu
+/// keyboard navigation steps cleanly across Theme -> Language -> Shortcut -> Version -> Network,
+/// and a full menu in a short 480 px window stays inside the visible viewport.
+#[test]
+fn language_switcher_live_update_and_short_menu_fit() {
+    let (shot, ui) = sample_window();
+    let weak = ui.as_weak();
+    ui.on_language_chosen(move |choice| {
+        if let Some(window) = weak.upgrade() {
+            crate::apply_language(&window, choice);
+        }
+    });
+    let (mut mount, mut scan) = crate::disk::tests::sample();
+    (mount.used, scan.used) = (552 << 30, 552 << 30);
+    crate::DISK.set(Default::default());
+    crate::DISK.with_borrow_mut(|d| {
+        d.set_drives(vec![mount.clone()]);
+        d.add("/".into(), scan);
+    });
+    crate::setup_pages(&ui, 0, vec![mount], None, |_| {});
+    let shortcut = ui.global::<Shortcut>();
+    shortcut.set_shown(true);
+    shortcut.set_keys("Win+Esc".into());
+    let updates = ui.global::<Updates>();
+    updates.set_running("0.3.0".into());
+    updates.set_state(UpdateState::Current);
+    updates.set_status("Up to date".into());
+    let helper = ui.global::<NetHelper>();
+    helper.set_bundled("0.3.0".into());
+    helper.set_running("0.3.0".into());
+    shot.render();
+
+    // Open menu, press Home (Theme: System = 0), then 6× DownArrow to Language: 简体中文 (index 6).
+    let open_menu = |label: &str| {
+        let button = ElementHandle::find_by_accessible_label(&ui, label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("menu button {label:?}"));
+        let (x, y) = middle(&button);
+        shot.pointer(x, y, true);
+    };
+    open_menu("Menu");
+    shot.tap(Key::Home);
+    for _ in 0..6 {
+        shot.tap(Key::DownArrow);
+    }
+    shot.tap(Key::Return);
+    shot.render();
+
+    // Entire live UI switched to Simplified Chinese.
+    assert_eq!(ui.global::<L10n>().get_choice(), LanguageChoice::ZhCn);
+    assert!(ui.global::<L10n>().get_cjk());
+    assert_eq!(ui.get_memory().title, "内存");
+    assert_eq!(ui.get_swap().title, "交换空间");
+    assert_eq!(ui.get_tiles().row_data(2).unwrap().name, "磁盘");
+    assert_eq!(ui.get_tiles().row_data(3).unwrap().name, "网络");
+    assert_eq!(ui.get_tiles().row_data(3).unwrap().unit, "下载");
+    assert_eq!(ui.get_tiles().row_data(3).unwrap().unit2, "上传");
+    assert_eq!(ui.global::<Updates>().get_status(), "已是最新");
+    assert_eq!(ui.get_disk().centre_name, "已用");
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "内存")
+            .any(|e| e.accessible_role() == Some(AccessibleRole::Tab)),
+        "RAM tab translated to 内存"
+    );
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "显存")
+            .any(|e| e.accessible_role() == Some(AccessibleRole::Tab)),
+        "VRAM tab translated to 显存"
+    );
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "磁盘")
+            .any(|e| e.accessible_role() == Some(AccessibleRole::Tab)),
+        "Disk tab translated to 磁盘"
+    );
+
+    // Reopen menu (now labelled "菜单") and switch back to English (index 5 = Home + 5× Down).
+    open_menu("菜单");
+    shot.tap(Key::Home);
+    for _ in 0..5 {
+        shot.tap(Key::DownArrow);
+    }
+    shot.tap(Key::Return);
+    shot.render();
+    assert_eq!(ui.global::<L10n>().get_choice(), LanguageChoice::English);
+    assert!(!ui.global::<L10n>().get_cjk());
+    assert_eq!(ui.get_memory().title, "Memory");
+    assert_eq!(ui.get_tiles().row_data(2).unwrap().name, "Disk");
+    assert_eq!(ui.global::<Updates>().get_status(), "Up to date");
+
+    // In a short 760×480 window with every menu section visible (Theme + Language + Shortcut +
+    // Version + Network + Update button), the menu caps its height and never spills past the
+    // visible window bottom (clear of SebChat's shadow too).
+    updates.set_state(UpdateState::Available);
+    updates.set_latest("0.4.0".into());
+    updates.set_status("0.4.0 is out".into());
+    helper.set_running("".into());
+    for choice in [ThemeChoice::Light, ThemeChoice::Sebchat] {
+        ui.global::<Theme>().set_choice(choice);
+        let drop = ui.global::<WindowFrame>().get_drop() as u32;
+        let short = Shot {
+            width: 760 + drop,
+            height: 480 + drop,
+            now: shot.now.clone(),
+            window: shot.window.clone(),
+        };
+        short
+            .window
+            .set_size(PhysicalSize::new(short.width, short.height));
+        let closed = short.render();
+        let button = ElementHandle::find_by_accessible_label(&ui, "Menu")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .expect("Menu button");
+        let (x, y) = middle(&button);
+        short.pointer(x, y, true);
+        let open = short.render();
+        let changed_ys: Vec<u32> = (0..open.len())
+            .filter(|&i| open[i] != closed[i])
+            .map(|i| i as u32 / short.width)
+            .collect();
+        assert!(!changed_ys.is_empty(), "{choice:?}: short menu opened");
+        let max_y = *changed_ys.iter().max().unwrap();
+        assert!(
+            max_y < 480,
+            "{choice:?}: menu overflowed 480 px window (max_y={max_y})"
+        );
+        short.tap(Key::Escape);
+        short.render();
+    }
+}
+
+/// Renders the 7 Simplified Chinese & English visual verification PNGs for issue #181 into
+/// `SEBWATCH_SHOTS`.
+#[test]
+#[ignore = "writes PNG files; run with SEBWATCH_SHOTS=<dir>"]
+fn language_screenshots() {
+    let dir = std::path::PathBuf::from(
+        std::env::var("SEBWATCH_SHOTS").expect("SEBWATCH_SHOTS names the output folder"),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(Offscreen {
+        window: window.clone(),
+        now: now.clone(),
+    }))
+    .unwrap();
+
+    let ui = MainWindow::new().unwrap();
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    crate::setup(
+        &ui,
+        crate::sample::snapshot(),
+        Default::default(),
+        sample_system(),
+        |_| {},
+        |_| {},
+        |_| {},
+    );
+    let began = crate::sample::clock();
+    for reading in crate::sample::minute(crate::sample::snapshot, began) {
+        crate::present(&ui, reading);
+    }
+    let (mut mount, mut scan) = crate::disk::tests::sample();
+    (mount.used, scan.used) = (552 << 30, 552 << 30);
+    crate::DISK.set(Default::default());
+    crate::DISK.with_borrow_mut(|d| {
+        d.set_drives(vec![mount.clone()]);
+        d.add("/".into(), scan);
+    });
+    crate::setup_pages(&ui, 0, vec![mount], None, |_| {});
+
+    let shortcut = ui.global::<Shortcut>();
+    shortcut.set_shown(true);
+    shortcut.set_keys("Win+Esc".into());
+    let updates = ui.global::<Updates>();
+    updates.set_running(env!("CARGO_PKG_VERSION").into());
+    updates.set_state(UpdateState::Current);
+    let helper = ui.global::<NetHelper>();
+    helper.set_bundled(env!("CARGO_PKG_VERSION").into());
+    helper.set_running(env!("CARGO_PKG_VERSION").into());
+
+    ui.show().unwrap();
+
+    let resize = |choice: ThemeChoice| -> Shot {
+        ui.global::<Theme>().set_choice(choice);
+        let drop = ui.global::<WindowFrame>().get_drop() as u32;
+        let shot = Shot {
+            window: window.clone(),
+            now: now.clone(),
+            width: 1000 + drop,
+            height: 844 + drop,
+        };
+        window.set_size(PhysicalSize::new(shot.width, shot.height));
+        shot
+    };
+
+    // Switch to Simplified Chinese and render all Chinese views.
+    crate::apply_language(&ui, LanguageChoice::ZhCn);
+
+    // 1. zh-overview-sebchat.png
+    let shot = resize(ThemeChoice::Sebchat);
+    ui.set_page(0);
+    shot.save(&shot.render(), &dir.join("zh-overview-sebchat.png"));
+
+    // 2. zh-vram-sebchat.png
+    ui.set_page(1);
+    shot.save(&shot.render(), &dir.join("zh-vram-sebchat.png"));
+
+    // 3. zh-disk-sebchat.png
+    ui.set_page(2);
+    crate::show_disk(&ui);
+    shot.save(&shot.render(), &dir.join("zh-disk-sebchat.png"));
+
+    // 4. zh-menu-sebchat.png
+    ui.set_page(0);
+    shot.render();
+    let click_menu = |s: &Shot, label: &str| {
+        let button = ElementHandle::find_by_accessible_label(&ui, label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("menu button {label:?}"));
+        let (x, y) = middle(&button);
+        s.pointer(x, y, true);
+    };
+    click_menu(&shot, "菜单");
+    shot.save(&shot.render(), &dir.join("zh-menu-sebchat.png"));
+    shot.tap(Key::Escape);
+    shot.render();
+
+    // 5. zh-overview-light.png & 6. zh-menu-light.png
+    let shot = resize(ThemeChoice::Light);
+    ui.set_page(0);
+    shot.save(&shot.render(), &dir.join("zh-overview-light.png"));
+    click_menu(&shot, "菜单");
+    shot.save(&shot.render(), &dir.join("zh-menu-light.png"));
+    shot.tap(Key::Escape);
+    shot.render();
+
+    // 7. en-menu-sebchat.png (English menu showing the new Language section)
+    crate::apply_language(&ui, LanguageChoice::English);
+    let shot = resize(ThemeChoice::Sebchat);
+    ui.set_page(0);
+    shot.render();
+    click_menu(&shot, "Menu");
+    shot.save(&shot.render(), &dir.join("en-menu-sebchat.png"));
+    shot.tap(Key::Escape);
+    ui.hide().unwrap();
 }

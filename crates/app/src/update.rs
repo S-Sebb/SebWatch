@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use crate::i18n;
+
 /// GitHub's API for the repository's releases.
 pub const API: &str = "https://api.github.com/repos/S-Sebb/SebWatch";
 /// For installs that can't update themselves.
@@ -344,12 +346,19 @@ fn fetch(url: &str) -> Result<String, String> {
         .output()
         .map_err(|e| format!("Can't run curl: {e}."))?;
     if !output.status.success() {
-        return Err(format!(
-            "Can't reach GitHub ({}).",
-            curl_reason(&output.stderr)
-        ));
+        let reason = curl_reason(&output.stderr);
+        return Err(match i18n::current() {
+            i18n::Language::En => format!("Can't reach GitHub ({reason})."),
+            i18n::Language::ZhCn => format!("无法连接 GitHub（{reason}）。"),
+        });
     }
-    String::from_utf8(output.stdout).map_err(|_| "GitHub's answer is unreadable.".into())
+    String::from_utf8(output.stdout).map_err(|_| {
+        i18n::pick(
+            "GitHub's answer is unreadable.",
+            "无法解析 GitHub 返回的数据。",
+        )
+        .into()
+    })
 }
 
 /// Reads `pipe` to its end on a thread of its own, so a full pipe never stalls the child.
@@ -405,9 +414,16 @@ fn download(
     drop(stdout);
     let status = child.wait().map_err(|e| e.to_string())?;
     let stderr = stderr.join().unwrap_or_default();
-    written.map_err(|e| format!("The download failed ({e})."))?;
+    written.map_err(|e| match i18n::current() {
+        i18n::Language::En => format!("The download failed ({e})."),
+        i18n::Language::ZhCn => format!("下载失败（{e}）。"),
+    })?;
     if !status.success() {
-        return Err(format!("The download failed ({}).", curl_reason(&stderr)));
+        let reason = curl_reason(&stderr);
+        return Err(match i18n::current() {
+            i18n::Language::En => format!("The download failed ({reason})."),
+            i18n::Language::ZhCn => format!("下载失败（{reason}）。"),
+        });
     }
     Ok(hex(&hasher.finalize()))
 }
@@ -430,7 +446,11 @@ fn verify(sha256: &str, sums: &str, name: &str) -> Result<(), String> {
         listed(sums, name).ok_or_else(|| format!("The release's checksums don't list {name}."))?;
     match sha256 == expected {
         true => Ok(()),
-        false => Err("The download didn't match its checksum, so nothing was changed.".into()),
+        false => Err(i18n::pick(
+            "The download didn't match its checksum, so nothing was changed.",
+            "下载文件的校验和不匹配，未作任何更改。",
+        )
+        .into()),
     }
 }
 

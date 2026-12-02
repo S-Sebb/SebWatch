@@ -11,6 +11,7 @@
 import "../fonts/Nunito-Bold.ttf";
 import "../fonts/Nunito-ExtraBold.ttf";
 import "../fonts/Jersey10-Regular.ttf";
+import { L10n } from "l10n.slint";
 
 export enum ThemeChoice { system, light, dark, sebchat }
 
@@ -95,11 +96,14 @@ export global Theme {
     out property <length> small: self.picnic ? 12.4px : self.fluent ? 11px : 12px;
     // Section titles: Breeze bold body text, SebChat Jersey 10 at twice its pixel grid, which keeps
     // it crisp; its line is cut to Breeze's (`title-line`), as its leading is empty (#132).
-    out property <string> title-font: self.picnic ? "Jersey 10" : self.font;
-    out property <length> title-size: self.picnic ? 20px : self.font-size;
+    // Pure-ASCII brand/figure displays keep `display-font`, while section titles switch to bold
+    // sans in CJK locales where Jersey 10 has no CJK glyphs.
+    out property <string> display-font: self.picnic ? "Jersey 10" : self.font;
+    out property <string> title-font: self.picnic && !L10n.cjk ? "Jersey 10" : self.font;
+    out property <length> title-size: self.picnic && !L10n.cjk ? 20px : self.font-size;
     // The line of Breeze's bold 10 pt title, the height a SebChat title takes.
     out property <length> title-line: 19px;
-    out property <int> title-weight: self.picnic ? 400 : 700;
+    out property <int> title-weight: self.picnic && !L10n.cjk ? 400 : (self.picnic ? 800 : 700);
     // Square corners in SebChat.
     out property <length> radius: self.picnic ? 0 : 4px;
 }
