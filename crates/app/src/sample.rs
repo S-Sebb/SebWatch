@@ -447,6 +447,8 @@ pub fn snapshot() -> Snapshot {
             percent: 14.0,
             whole_device: true,
             vram: false,
+            memory_used: None,
+            memory_total: Some(ram_total / 2),
         }),
         vram: Some((b(0.3, G), b(8.0, G))),
         gpu_asleep: false,

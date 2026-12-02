@@ -97,8 +97,14 @@ fn main() {
         let vram = i.vram.map_or("none".into(), |(u, t)| {
             format!("{:.1}/{:.1}", mib(u), mib(t))
         });
+        let mem = i.memory_total.map_or("none".into(), |t| {
+            let u = i
+                .memory_used
+                .unwrap_or_else(|| i.usage.apps.values().map(|a| a.memory_bytes).sum());
+            format!("{:.1}/{:.1}", mib(u), mib(t))
+        });
         println!(
-            "other {} busy {:.1} vram_mib {vram} apps {}",
+            "other {} busy {:.1} vram_mib {vram} mem_mib {mem} apps {}",
             i.vendor,
             i.usage.busy_percent,
             i.usage.apps.len()

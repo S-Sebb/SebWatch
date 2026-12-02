@@ -510,6 +510,10 @@ impl Host for Windows {
             .max_by_key(|c| c.adapter.dedicated)?;
         let size = card.adapter.dedicated;
         let vendor = card.adapter.other_vendor()?;
+        let memory_total = card.adapter.dedicated.saturating_add(card.adapter.shared);
+        let memory_used = card
+            .shared_used
+            .map(|shared| card.dedicated_used.saturating_add(shared));
         Some(Igpu {
             vendor,
             name: card.adapter.name,
@@ -531,6 +535,8 @@ impl Host for Windows {
             },
             unreadable: Default::default(),
             vram: (size >= gpu::VRAM_BAR_MIN).then_some((card.dedicated_used, size)),
+            memory_used,
+            memory_total: (memory_total > 0).then_some(memory_total),
         })
     }
 

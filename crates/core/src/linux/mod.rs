@@ -233,6 +233,7 @@ impl IgpuReader {
             None => drm::usage(&sample, &sample, Duration::ZERO),
         };
         let unreadable = sample.unreadable.clone();
+        let memory_used = sample.memory_used;
         self.last = Some((now, sample));
         Igpu {
             vendor: self.device.vendor,
@@ -240,6 +241,8 @@ impl IgpuReader {
             usage,
             unreadable,
             vram: None,
+            memory_used,
+            memory_total: self.device.memory_total,
         }
     }
 }

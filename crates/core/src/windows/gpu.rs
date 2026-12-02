@@ -1,7 +1,8 @@
 //! GPUs on Windows, every vendor alike, from the counters Task Manager reads: PDH's `GPU Engine`
 //! (each process's busy % on each engine), `GPU Process Memory` (its dedicated and shared
-//! memory) and `GPU Adapter Memory` (each card's dedicated memory in use). DXGI lists the cards,
-//! their vendor and their dedicated memory; the LUID in each counter's instance name says
+//! memory) and `GPU Adapter Memory` (each card's dedicated and shared memory in use). DXGI lists
+//! the cards, their vendor, their dedicated memory and their shared system memory limit; the LUID
+//! in each counter's instance name says
 //! which card it is on. A process's or app's busy % is its busiest engine, its processes summed
 //! per engine; a card's is the busiest engine summed over every process, as Task Manager has it.
 //!
@@ -28,6 +29,8 @@ pub struct Adapter {
     pub name: Option<String>,
     /// Its own memory, in bytes; a carve-out of RAM on an integrated GPU.
     pub dedicated: u64,
+    /// Shared system memory limit, in bytes (`DXGI_ADAPTER_DESC1::SharedSystemMemory`).
+    pub shared: u64,
 }
 
 impl Adapter {
@@ -52,6 +55,8 @@ pub struct Counters {
     pub process_shared: Vec<(String, u64)>,
     /// `GPU Adapter Memory(*)\Dedicated Usage`.
     pub adapter_dedicated: Vec<(String, u64)>,
+    /// `GPU Adapter Memory(*)\Shared Usage`.
+    pub adapter_shared: Vec<(String, u64)>,
 }
 
 /// One card's use.
@@ -62,6 +67,9 @@ pub struct Card {
     pub busy_percent: f64,
     /// Its dedicated memory in use, by every process and the driver.
     pub dedicated_used: u64,
+    /// Its shared system memory in use, by every process and the driver; `None` when no
+    /// `GPU Adapter Memory(*)\Shared Usage` instance matched this card.
+    pub shared_used: Option<u64>,
     pub apps: BTreeMap<GroupKey, AppUse>,
 }
 
@@ -171,6 +179,12 @@ pub fn cards(
             *used.entry(i.luid).or_default() += bytes;
         }
     }
+    let mut shared_used: HashMap<u64, u64> = HashMap::new();
+    for (name, bytes) in &counters.adapter_shared {
+        if let Some(i) = parse(name) {
+            *shared_used.entry(i.luid).or_default() += bytes;
+        }
+    }
     adapters
         .iter()
         .map(|adapter| {
@@ -191,6 +205,7 @@ pub fn cards(
                 adapter: adapter.clone(),
                 busy_percent: busiest(device.get(&adapter.luid)),
                 dedicated_used: used.get(&adapter.luid).copied().unwrap_or(0),
+                shared_used: shared_used.get(&adapter.luid).copied(),
                 apps: card_apps,
             }
         })
@@ -218,11 +233,12 @@ mod native {
     use super::{Adapter, Counters};
     use crate::windows::pdh::{PDH_FMT_DOUBLE, PDH_FMT_LARGE, Query};
 
-    const PATHS: [&str; 4] = [
+    const PATHS: [&str; 5] = [
         r"\GPU Engine(*)\Utilization Percentage",
         r"\GPU Process Memory(*)\Dedicated Usage",
         r"\GPU Process Memory(*)\Shared Usage",
         r"\GPU Adapter Memory(*)\Dedicated Usage",
+        r"\GPU Adapter Memory(*)\Shared Usage",
     ];
 
     /// The GPU counters' query. PDH expands the wildcards again at each collect, so processes
@@ -256,6 +272,7 @@ mod native {
                 process_dedicated: large(1)?,
                 process_shared: large(2)?,
                 adapter_dedicated: large(3)?,
+                adapter_shared: large(4)?,
             })
         }
     }
@@ -337,6 +354,7 @@ mod native {
                 vendor: d.vendor_id,
                 name: super::adapter_name_from_wide(&d.description),
                 dedicated: d.dedicated_video_memory as u64,
+                shared: d.shared_system_memory as u64,
             });
         }
         // SAFETY: created above, released once.
@@ -381,12 +399,14 @@ mod tests {
                 vendor: NVIDIA,
                 name: Some("NVIDIA GeForce RTX 4060 Laptop GPU".into()),
                 dedicated: 6 << 30,
+                shared: 8 << 30,
             },
             Adapter {
                 luid: intel,
                 vendor: 0x8086,
                 name: Some("Intel Iris Xe Graphics".into()),
                 dedicated: 128 << 20,
+                shared: 8 << 30,
             },
         ];
         let engine = |pid, luid: u64, eng, percent| {
@@ -422,6 +442,7 @@ mod tests {
                 (format!("luid_0x00000000_0x{nvidia:08X}_phys_0"), 900),
                 (format!("luid_0x00000000_0x{intel:08X}_phys_0"), 20),
             ],
+            adapter_shared: vec![(format!("luid_0x00000000_0x{intel:08X}_phys_0"), 150)],
         };
         let (game, dwm) = (
             GroupKey::from("exe:game.exe"),
@@ -434,6 +455,7 @@ mod tests {
         // 3D: 30 + 20 for the game, + 5 for the card; video decode 40.
         assert_eq!(n.busy_percent, 55.0);
         assert_eq!(n.dedicated_used, 900);
+        assert_eq!(n.shared_used, None);
         assert_eq!(
             n.apps[&game],
             AppUse {
@@ -446,6 +468,12 @@ mod tests {
 
         let i = &cards[1];
         assert_eq!(i.busy_percent, 7.0);
+        assert_eq!(i.dedicated_used, 20);
+        assert_eq!(i.shared_used, Some(150));
+        assert_eq!(
+            i.adapter.dedicated + i.adapter.shared,
+            (128 << 20) + (8 << 30)
+        );
         assert_eq!(
             i.apps[&dwm],
             AppUse {
