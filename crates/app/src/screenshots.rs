@@ -2474,6 +2474,92 @@ fn disk_picker_and_unscanned_layout() {
         at.render();
     }
 
+    // Clicking a drive row selects that drive AND closes the popup.
+    ui.on_drive_chosen({
+        let weak = ui.as_weak();
+        move |i| {
+            let ui = weak.unwrap();
+            if let Some(d) = ui.get_disk().drives.row_data(i as usize) {
+                let path = std::path::PathBuf::from(d.path.as_str());
+                crate::DISK.with_borrow_mut(|disk| disk.choose(&path));
+                crate::show_disk(&ui);
+            }
+        }
+    });
+    ui.global::<Theme>().set_choice(ThemeChoice::Light);
+    shot.window.set_size(PhysicalSize::new(1000, 844));
+    shot.render();
+    let picker = ElementHandle::find_by_accessible_label(&ui, "Drive")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+        .expect("the Drive picker");
+    let (p_pos, p_size) = (picker.absolute_position(), picker.size());
+    let (px, py) = middle(&picker);
+    shot.pointer(px, py, true);
+    let open = shot.render();
+    // Click the second row (y = picker bottom + 2px gap + 4px pad + 28px + 14px).
+    shot.pointer(
+        p_pos.x + 40.0,
+        p_pos.y + p_size.height + 2.0 + 4.0 + 42.0,
+        true,
+    );
+    let after_pick = shot.render();
+    assert_eq!(ui.get_disk().drive, 1, "clicking row 1 switches to drive 1");
+    // Popup closed: pixels differ from open state and Escape changes nothing.
+    assert_ne!(open, after_pick);
+    shot.tap(Key::Escape);
+    assert_eq!(
+        after_pick,
+        shot.render(),
+        "picking a drive row closes the DrivePicker popup"
+    );
+
+    // Long drive list in a short 480px window clamps height and top y cleanly inside the viewport.
+    let many: Vec<Mount> = (0..20)
+        .map(|i| Mount {
+            path: format!("/mnt/disk-{i}").into(),
+            label: format!("Drive Model {i}"),
+            used: 100 * g,
+            total: 500 * g,
+            id: 100 + i as u64,
+        })
+        .collect();
+    crate::DISK.with_borrow_mut(|d| d.set_drives(many));
+    crate::show_disk(&ui);
+    let short = Shot {
+        width: 760,
+        height: 480,
+        now: shot.now.clone(),
+        window: shot.window.clone(),
+    };
+    short.window.set_size(PhysicalSize::new(760, 480));
+    let closed_short = short.render();
+    let picker = ElementHandle::find_by_accessible_label(&ui, "Drive")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+        .expect("the Drive picker");
+    let (px, py) = middle(&picker);
+    short.pointer(px, py, true);
+    let open_short = short.render();
+    let changed_ys: Vec<u32> = (0..open_short.len())
+        .filter(|&i| open_short[i] != closed_short[i])
+        .map(|i| i as u32 / short.width)
+        .collect();
+    assert!(!changed_ys.is_empty(), "tall drive list popup opened");
+    let min_y = *changed_ys.iter().min().unwrap();
+    let max_y = *changed_ys.iter().max().unwrap();
+    assert!(
+        min_y >= 1 && max_y < short.height,
+        "tall DrivePicker popup stayed inside 480px viewport (y={min_y}..={max_y})"
+    );
+    short.tap(Key::Escape);
+    short.render();
+
+    // Restore original drives cleanly for the scanning state check.
+    crate::DISK.set(Default::default());
+    crate::DISK.with_borrow_mut(|d| d.set_drives(drives));
+    crate::show_disk(&ui);
+    shot.window.set_size(PhysicalSize::new(1000, 844));
+    shot.render();
+
     // Scanning state: Cancel button and live progress bar/text, keeping Used + Free rows.
     crate::DISK.with_borrow_mut(|d| {
         if let Some(job) = d.start(crate::disk::Ask::IfOld, std::time::SystemTime::now()) {

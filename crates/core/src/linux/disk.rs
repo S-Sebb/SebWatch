@@ -1,6 +1,6 @@
 //! The disk filesystems mounted, from `/proc/self/mounts`, and the scan of one of them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -29,25 +29,108 @@ struct BtrfsFsInfoArgs {
 
 const _: () = assert!(std::mem::size_of::<BtrfsFsInfoArgs>() == 1024);
 
+/// One line parsed from `/proc/self/mounts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountEntry {
+    device: String,
+    path: PathBuf,
+    fs_type: String,
+    subvol: Option<String>,
+    subvolid: Option<u64>,
+}
+
+/// True for a Btrfs top-level root tree mount (`subvolid=5` or `subvol=/`).
+fn is_top_level_subvol(entry: &MountEntry) -> bool {
+    entry.subvolid == Some(5) || entry.subvol.as_deref() == Some("/")
+}
+
+/// Parses every mount line in `/proc/self/mounts` (including virtual/non-disk filesystems, needed
+/// to detect intervening mounts between a Btrfs parent and a child subvolume mount).
+fn parse_all_mounts(text: &str) -> Vec<MountEntry> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (device, path, fs_type, opts) = (
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            );
+            let mut subvol = None;
+            let mut subvolid = None;
+            for opt in opts.split(',') {
+                if let Some(v) = opt.strip_prefix("subvol=") {
+                    subvol = Some(v.to_string());
+                } else if let Some(v) = opt.strip_prefix("subvolid=") {
+                    subvolid = v.parse().ok();
+                }
+            }
+            // Spaces in mount points are written as \040.
+            let path = path.replace("\\040", " ");
+            Some(MountEntry {
+                device: device.into(),
+                path: PathBuf::from(path),
+                fs_type: fs_type.into(),
+                subvol,
+                subvolid,
+            })
+        })
+        .collect()
+}
+
+/// Disk mounts from `all_mounts`: on a block device, not a loop device (snaps), each
+/// `(device, subvol)` once at its first mount point (bind mounts share it).
+fn disk_mounts(all_mounts: &[MountEntry]) -> Vec<MountEntry> {
+    let mut seen = HashSet::new();
+    all_mounts
+        .iter()
+        .filter(|m| {
+            let disk = m.device.starts_with("/dev/") && !m.device.starts_with("/dev/loop");
+            disk && seen.insert((m.device.as_str(), m.subvol.as_deref()))
+        })
+        .cloned()
+        .collect()
+}
+
+/// True when `path` sits strictly under `ancestor` (component-wise).
+fn is_strict_child(path: &Path, ancestor: &Path) -> bool {
+    path != ancestor && path.starts_with(ancestor)
+}
+
+/// True when some mount in `all_mounts` sits strictly between `ancestor` and `child` and is not
+/// accepted by `same_fs` (e.g. an ext4 `/srv` between Btrfs `/` and Btrfs `/srv/work`).
+fn has_intervening_mount(
+    child: &Path,
+    ancestor: &Path,
+    all_mounts: &[MountEntry],
+    mut same_fs: impl FnMut(&MountEntry) -> bool,
+) -> bool {
+    all_mounts.iter().any(|mid| {
+        is_strict_child(&mid.path, ancestor) && is_strict_child(child, &mid.path) && !same_fs(mid)
+    })
+}
+
 /// Disk filesystems in `/proc/self/mounts`: on a block device, not a loop device (snaps), each
 /// device and btrfs subvolume once, at its first mount point (bind mounts share it), collapsing
-/// child btrfs subvolumes mounted strictly under another mount of the same btrfs filesystem.
+/// child btrfs subvolumes mounted strictly under another mount of the same btrfs filesystem when
+/// no intervening mount of another filesystem sits between them.
 pub fn mounts() -> Vec<Mount> {
     let text = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    let entries: Vec<(Mount, Option<[u8; 16]>)> = parse_mounts(&text)
+    let all_mounts = parse_all_mounts(&text);
+    let entries: Vec<(Mount, Option<[u8; 16]>)> = disk_mounts(&all_mounts)
         .into_iter()
-        .filter_map(|(device, path, fs_type)| {
-            let Space { used, total, id } = space(&path)?;
+        .filter_map(|entry| {
+            let Space { used, total, id } = space(&entry.path)?;
             if total < SMALLEST {
                 return None;
             }
-            let fsid = (fs_type == "btrfs")
-                .then(|| open(&path).and_then(|fd| btrfs_fsid(fd.as_raw_fd())))
+            let fsid = (entry.fs_type == "btrfs")
+                .then(|| open(&entry.path).and_then(|fd| btrfs_fsid(fd.as_raw_fd())))
                 .flatten();
             Some((
                 Mount {
-                    label: model(&device).unwrap_or(fs_type),
-                    path,
+                    label: model(&entry.device).unwrap_or(entry.fs_type),
+                    path: entry.path,
                     used,
                     total,
                     id,
@@ -56,17 +139,26 @@ pub fn mounts() -> Vec<Mount> {
             ))
         })
         .collect();
-    collapse_btrfs_mounts(entries)
-}
-
-/// True when `path` sits strictly under `ancestor` (component-wise).
-fn is_strict_child(path: &Path, ancestor: &Path) -> bool {
-    path != ancestor && path.starts_with(ancestor)
+    let known: HashMap<PathBuf, [u8; 16]> = entries
+        .iter()
+        .filter_map(|(m, fsid)| fsid.map(|id| (m.path.clone(), id)))
+        .collect();
+    collapse_btrfs_mounts(entries, &all_mounts, |mid, id| {
+        mid.fs_type == "btrfs"
+            && !is_top_level_subvol(mid)
+            && (known.get(&mid.path) == Some(&id)
+                || open(&mid.path).and_then(|fd| btrfs_fsid(fd.as_raw_fd())) == Some(id))
+    })
 }
 
 /// Drops any btrfs mount whose path is strictly under another mount with the same 16-byte btrfs
-/// filesystem UUID (handles multi-device btrfs or device path aliases in `/proc/self/mounts`).
-fn collapse_btrfs_mounts(entries: Vec<(Mount, Option<[u8; 16]>)>) -> Vec<Mount> {
+/// filesystem UUID (both confirmed via `Some(fsid)`), provided no intervening mount of a different
+/// filesystem sits between them in `all_mounts`.
+fn collapse_btrfs_mounts(
+    entries: Vec<(Mount, Option<[u8; 16]>)>,
+    all_mounts: &[MountEntry],
+    mut mid_same_fs: impl FnMut(&MountEntry, [u8; 16]) -> bool,
+) -> Vec<Mount> {
     let btrfs_paths: Vec<(&Path, [u8; 16])> = entries
         .iter()
         .filter_map(|(m, fsid)| fsid.map(|id| (m.path.as_path(), id)))
@@ -75,45 +167,92 @@ fn collapse_btrfs_mounts(entries: Vec<(Mount, Option<[u8; 16]>)>) -> Vec<Mount> 
         .iter()
         .filter(|(m, fsid)| {
             !fsid.is_some_and(|id| {
-                btrfs_paths
-                    .iter()
-                    .any(|&(other, other_id)| other_id == id && is_strict_child(&m.path, other))
+                btrfs_paths.iter().any(|&(anc, anc_id)| {
+                    anc_id == id
+                        && is_strict_child(&m.path, anc)
+                        && !has_intervening_mount(&m.path, anc, all_mounts, |mid| {
+                            mid_same_fs(mid, id)
+                        })
+                })
             })
         })
         .map(|(m, _)| m.clone())
         .collect()
 }
 
-/// (device, mount point, type) of each disk filesystem, each device and subvolume once, omitting
-/// btrfs subvolumes mounted strictly under another mount of the same btrfs device.
+/// Pure-string mount parsing (for tests): `(device, mount point, type)` of each disk filesystem,
+/// each device and subvolume once, omitting btrfs subvolumes mounted strictly under another mount
+/// of the same btrfs device when no intervening mount of another filesystem sits between them.
+#[cfg(test)]
 fn parse_mounts(text: &str) -> Vec<(String, PathBuf, String)> {
-    let mut seen = HashSet::new();
-    let mounts: Vec<(String, PathBuf, String)> = text
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let (device, path, fs_type) = (fields.next()?, fields.next()?, fields.next()?);
-            let subvol = fields.next()?.split(',').find(|o| o.starts_with("subvol="));
-            let disk = device.starts_with("/dev/") && !device.starts_with("/dev/loop");
-            (disk && seen.insert((device, subvol))).then(|| {
-                // Spaces in mount points are written as \040.
-                let path = path.replace("\\040", " ");
-                (device.into(), PathBuf::from(path), fs_type.into())
-            })
-        })
-        .collect();
+    let all_mounts = parse_all_mounts(text);
+    let mounts = disk_mounts(&all_mounts);
     mounts
         .iter()
-        .filter(|(device, path, fs_type)| {
-            if fs_type != "btrfs" {
+        .filter(|m| {
+            if m.fs_type != "btrfs" {
                 return true;
             }
-            !mounts.iter().any(|(other_dev, other_path, other_fs)| {
-                other_fs == "btrfs" && other_dev == device && is_strict_child(path, other_path)
+            !mounts.iter().any(|anc| {
+                anc.fs_type == "btrfs"
+                    && anc.device == m.device
+                    && is_strict_child(&m.path, &anc.path)
+                    && !has_intervening_mount(&m.path, &anc.path, &all_mounts, |mid| {
+                        mid.fs_type == "btrfs"
+                            && mid.device == anc.device
+                            && !is_top_level_subvol(mid)
+                    })
             })
         })
-        .cloned()
+        .map(|m| (m.device.clone(), m.path.clone(), m.fs_type.clone()))
         .collect()
+}
+
+/// Candidate mounted Btrfs child subvolume paths strictly under `root` in `all_mounts`: skips
+/// `subvol=/` / `subvolid=5` top-level re-mounts (which would loop or double-count) and skips any
+/// child mount blocked by an intervening non-Btrfs or top-level mount.
+fn candidate_btrfs_children<'a>(root: &Path, all_mounts: &'a [MountEntry]) -> Vec<&'a MountEntry> {
+    all_mounts
+        .iter()
+        .filter(|m| {
+            m.fs_type == "btrfs"
+                && is_strict_child(&m.path, root)
+                && !is_top_level_subvol(m)
+                && !has_intervening_mount(&m.path, root, all_mounts, |mid| {
+                    mid.fs_type == "btrfs" && !is_top_level_subvol(mid)
+                })
+        })
+        .collect()
+}
+
+/// Collects the `st_dev` values of currently mounted Btrfs child subvolumes strictly under `root`
+/// that belong to `root_fsid` and are reachable without crossing another filesystem.
+/// Unmounted nested subvolumes (snapper snapshots, Docker btrfs subvolumes), automounts, and
+/// top-level `subvolid=5` re-mounts are excluded, so `walk` never calls `openat` on them.
+fn mounted_btrfs_subvol_devs(root: &Path, root_fsid: [u8; 16]) -> HashSet<u64> {
+    let text = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    let all_mounts = parse_all_mounts(&text);
+    let mut devs = HashSet::new();
+    for m in candidate_btrfs_children(root, &all_mounts) {
+        // Also ensure every intervening Btrfs mount between `root` and `m` belongs to `root_fsid`.
+        if has_intervening_mount(&m.path, root, &all_mounts, |mid| {
+            mid.fs_type == "btrfs"
+                && !is_top_level_subvol(mid)
+                && open(&mid.path).and_then(|fd| btrfs_fsid(fd.as_raw_fd())) == Some(root_fsid)
+        }) {
+            continue;
+        }
+        let Some(fd) = open(&m.path) else {
+            continue;
+        };
+        if btrfs_fsid(fd.as_raw_fd()) != Some(root_fsid) {
+            continue;
+        }
+        if let Some(st) = stat(fd.as_raw_fd(), None) {
+            devs.insert(st.st_dev);
+        }
+    }
+    devs
 }
 
 /// The model of the drive holding `device` (`/dev/nvme0n1p2`), from sysfs; None for a device
@@ -192,10 +331,14 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<(Folder, Space)> {
     let fd = dir.as_raw_fd();
     let root_st = stat(fd, None)?;
     let btrfs = btrfs_fsid(fd);
+    let allowed_subvols = btrfs
+        .map(|fsid| mounted_btrfs_subvol_devs(root, fsid))
+        .unwrap_or_default();
     // Kept open past the walk, which takes over `dir`, for the space at the end.
     let held = dir.try_clone().ok()?;
     let mut ctx = WalkContext {
         btrfs,
+        allowed_subvols,
         linked: HashSet::new(),
         visited: HashSet::from([(root_st.st_dev, root_st.st_ino)]),
         progress,
@@ -206,14 +349,17 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<(Folder, Space)> {
 }
 
 struct WalkContext<'a> {
-    /// For a Btrfs root, its 16-byte filesystem UUID so child subvolumes of the same filesystem
-    /// are scanned despite having distinct synthetic `st_dev` values.
+    /// For a Btrfs root, its 16-byte filesystem UUID for open-fd TOCTOU verification when crossing
+    /// into a mounted child subvolume.
     btrfs: Option<[u8; 16]>,
+    /// `st_dev` values of currently mounted child Btrfs subvolumes of the same filesystem
+    /// reachable under the scan root without crossing another filesystem.
+    allowed_subvols: HashSet<u64>,
     /// Hard-linked files already counted, keyed by `(st_dev, st_ino)` because inode numbers
     /// restart per Btrfs subvolume.
     linked: HashSet<(u64, u64)>,
-    /// Directories already visited, keyed by `(st_dev, st_ino)`, guarding against bind-mount
-    /// loops and duplicate subvolume mounts.
+    /// Root and crossed subvolume roots already visited, keyed by `(st_dev, st_ino)`, guarding
+    /// against bind-mount loops and duplicate subvolume mounts without storing every directory.
     visited: HashSet<(u64, u64)>,
     progress: &'a Progress,
 }
@@ -287,7 +433,7 @@ fn walk(dir: OwnedFd, device: u64, ctx: &mut WalkContext<'_>) -> Option<Folder> 
             continue;
         };
         let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
-        if st.st_dev != device && !(is_dir && ctx.btrfs.is_some()) {
+        if st.st_dev != device && !(is_dir && ctx.allowed_subvols.contains(&st.st_dev)) {
             continue;
         }
         if is_dir {
@@ -302,11 +448,15 @@ fn walk(dir: OwnedFd, device: u64, ctx: &mut WalkContext<'_>) -> Option<Folder> 
             let Some(sub_st) = stat(sub.as_raw_fd(), None) else {
                 continue;
             };
-            let same_fs = sub_st.st_dev == device
-                || ctx
-                    .btrfs
-                    .is_some_and(|fsid| btrfs_fsid(sub.as_raw_fd()) == Some(fsid));
-            if !same_fs || !ctx.visited.insert((sub_st.st_dev, sub_st.st_ino)) {
+            if sub_st.st_dev != device {
+                let allowed = ctx.allowed_subvols.contains(&sub_st.st_dev)
+                    && ctx
+                        .btrfs
+                        .is_some_and(|fsid| btrfs_fsid(sub.as_raw_fd()) == Some(fsid));
+                if !allowed || !ctx.visited.insert((sub_st.st_dev, sub_st.st_ino)) {
+                    continue;
+                }
+            } else if ctx.visited.contains(&(sub_st.st_dev, sub_st.st_ino)) {
                 continue;
             }
             let mut sub = walk(sub, sub_st.st_dev, ctx)?;
@@ -314,6 +464,8 @@ fn walk(dir: OwnedFd, device: u64, ctx: &mut WalkContext<'_>) -> Option<Folder> 
             if sub.size >= KEPT {
                 sub.name = String::from_utf8_lossy(name.to_bytes()).into();
                 folder.folders.push(sub);
+            } else if sub.size > 0 {
+                folder.small_folders = true;
             }
         } else if should_count_file(&mut ctx.linked, st.st_dev, st.st_ino, st.st_nlink) {
             let size = st.st_blocks as u64 * 512;
@@ -402,10 +554,27 @@ mod tests {
                 ("/dev/nvme0n1p4".into(), "/home".into(), "ext4".into()),
             ]
         );
+
+        // An intervening mount of a different filesystem (ext4 /srv or tmpfs /run) blocks
+        // collapsing a Btrfs subvolume mounted underneath it.
+        let intervening = "/dev/nvme0n1p3 / btrfs rw,subvol=/@ 0 0\n\
+                           /dev/sdb1 /srv ext4 rw 0 0\n\
+                           /dev/nvme0n1p3 /srv/work btrfs rw,subvol=/@work 0 0\n\
+                           tmpfs /run tmpfs rw 0 0\n\
+                           /dev/nvme0n1p3 /run/sub btrfs rw,subvol=/@run 0 0\n";
+        assert_eq!(
+            parse_mounts(intervening),
+            [
+                ("/dev/nvme0n1p3".into(), "/".into(), "btrfs".into()),
+                ("/dev/sdb1".into(), "/srv".into(), "ext4".into()),
+                ("/dev/nvme0n1p3".into(), "/srv/work".into(), "btrfs".into()),
+                ("/dev/nvme0n1p3".into(), "/run/sub".into(), "btrfs".into()),
+            ]
+        );
     }
 
     #[test]
-    fn collapse_btrfs_mounts_handles_shared_fsid_across_devices() {
+    fn collapse_btrfs_mounts_checks_shared_fsid_and_intervening_mounts() {
         let fsid_a = [1u8; 16];
         let fsid_b = [2u8; 16];
         let mount = |path: &str, id: u64| Mount {
@@ -415,20 +584,69 @@ mod tests {
             total: 1000,
             id,
         };
-        let collapsed = collapse_btrfs_mounts(vec![
-            (mount("/", 1), Some(fsid_a)),
-            (mount("/home", 2), Some(fsid_a)),
-            (mount("/mnt/Storage", 3), Some(fsid_b)),
-            (mount("/boot", 4), None),
-        ]);
+        let all = parse_all_mounts(
+            "/dev/sda1 / btrfs rw,subvol=/@ 0 0\n\
+             /dev/sdb1 /home btrfs rw,subvol=/@home 0 0\n\
+             /dev/sdc1 /srv ext4 rw 0 0\n\
+             /dev/sda1 /srv/work btrfs rw,subvol=/@work 0 0\n\
+             /dev/sdd1 /mnt/Storage btrfs rw,subvol=/ 0 0\n\
+             /dev/sda2 /boot ext4 rw 0 0\n",
+        );
+        let collapsed = collapse_btrfs_mounts(
+            vec![
+                (mount("/", 1), Some(fsid_a)),
+                (mount("/home", 2), Some(fsid_a)),
+                (mount("/srv", 3), None),
+                (mount("/srv/work", 4), Some(fsid_a)),
+                (mount("/mnt/Storage", 5), Some(fsid_b)),
+                (mount("/boot", 6), None),
+            ],
+            &all,
+            |mid, id| mid.fs_type == "btrfs" && mid.path == Path::new("/home") && id == fsid_a,
+        );
         let paths: Vec<&Path> = collapsed.iter().map(|m| m.path.as_path()).collect();
+        // /home collapses under /, while /srv/work is kept because ext4 /srv sits between them.
         assert_eq!(
             paths,
             [
                 Path::new("/"),
+                Path::new("/srv"),
+                Path::new("/srv/work"),
                 Path::new("/mnt/Storage"),
                 Path::new("/boot")
             ]
+        );
+
+        // If the parent's fsid couldn't be identified (None), children are NOT collapsed.
+        let unidentifiable = collapse_btrfs_mounts(
+            vec![(mount("/", 1), None), (mount("/home", 2), Some(fsid_a))],
+            &all,
+            |_, _| false,
+        );
+        let paths: Vec<&Path> = unidentifiable.iter().map(|m| m.path.as_path()).collect();
+        assert_eq!(paths, [Path::new("/"), Path::new("/home")]);
+    }
+
+    #[test]
+    fn candidate_btrfs_children_skips_top_level_and_intervening_mounts() {
+        let all = parse_all_mounts(
+            "/dev/nvme0n1p3 / btrfs rw,subvolid=256,subvol=/@ 0 0\n\
+             /dev/nvme0n1p3 /home btrfs rw,subvolid=257,subvol=/@home 0 0\n\
+             /dev/nvme0n1p3 /var btrfs rw,subvolid=258,subvol=/@var 0 0\n\
+             /dev/nvme0n1p3 /var/log btrfs rw,subvolid=259,subvol=/@log 0 0\n\
+             /dev/nvme0n1p3 /mnt/btrfs-root btrfs rw,subvolid=5,subvol=/ 0 0\n\
+             /dev/nvme0n1p3 /mnt/top-by-id btrfs rw,subvolid=5 0 0\n\
+             /dev/sdb1 /srv ext4 rw 0 0\n\
+             /dev/nvme0n1p3 /srv/work btrfs rw,subvolid=260,subvol=/@work 0 0\n\
+             systemd-1 /media/NAS autofs rw 0 0\n",
+        );
+        let paths: Vec<&Path> = candidate_btrfs_children(Path::new("/"), &all)
+            .into_iter()
+            .map(|m| m.path.as_path())
+            .collect();
+        assert_eq!(
+            paths,
+            [Path::new("/home"), Path::new("/var"), Path::new("/var/log"),]
         );
     }
 
@@ -465,9 +683,12 @@ mod tests {
         let big = &tree.folders[0];
         assert!(big.size >= 3 << 20 && big.size < 4 << 20, "{}", big.size);
         assert_eq!(big.files, 0);
+        assert!(!big.small_folders);
         assert_eq!(big.folders[0].name, "inner");
         assert!(big.folders[0].files >= 3 << 20 && big.folders[0].files < 4 << 20);
+        assert!(!big.folders[0].small_folders);
         assert_eq!(tree.files, 0);
+        assert!(tree.small_folders);
         assert!(tree.size > big.size && tree.size < big.size + (1 << 20));
         assert_eq!(progress.files.load(Ordering::Relaxed), 2);
 
@@ -498,6 +719,7 @@ mod tests {
         // Only the top level: walking all of `/` would take seconds.
         let mut ctx = WalkContext {
             btrfs,
+            allowed_subvols: HashSet::new(),
             linked: HashSet::new(),
             visited: HashSet::from([(root_st.st_dev, root_st.st_ino)]),
             progress: &progress,

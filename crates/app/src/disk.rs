@@ -53,15 +53,17 @@ pub struct Scan {
 const HEADER: &str = "sebwatch disk scan 3";
 
 impl Scan {
-    /// The scan as text: a header, then each folder in order as `<depth> <size> <files> <name>`.
+    /// The scan as text: a header, then each folder in order as
+    /// `<depth> <size> <files> <small_folders> <name>`.
     fn to_text(&self) -> String {
         fn folder(out: &mut String, f: &Folder, depth: usize) {
             // A line per folder: a newline in a name is kept as a space.
             let _ = writeln!(
                 out,
-                "{depth} {} {} {}",
+                "{depth} {} {} {} {}",
                 f.size,
                 f.files,
+                u8::from(f.small_folders),
                 f.name.replace('\n', " ")
             );
             for sub in &f.folders {
@@ -103,10 +105,15 @@ impl Scan {
             Some(())
         };
         for line in lines {
-            let mut fields = line.splitn(4, ' ');
+            let mut fields = line.splitn(5, ' ');
             let depth: usize = fields.next()?.parse().ok()?;
             let size = fields.next()?.parse().ok()?;
             let files = fields.next()?.parse().ok()?;
+            let small_folders = match fields.next()? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            };
             if depth > open.len() || (depth == 0 && !open.is_empty()) {
                 return None;
             }
@@ -117,6 +124,7 @@ impl Scan {
                 name: fields.next()?.into(),
                 size,
                 files,
+                small_folders,
                 folders: Vec::new(),
             });
         }
@@ -427,6 +435,8 @@ struct Piece {
     folded: Vec<String>,
     /// Whether the parent folder holds direct files (`Folder::files > 0`), for accurate labeling.
     has_files: bool,
+    /// Whether `< KEPT` subfolders were dropped into the parent's `size`.
+    has_small_folders: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,7 +659,11 @@ impl Disk {
             let angle = dx.atan2(-dy).rem_euclid(TAU);
             self.pieces
                 .iter()
-                .position(|p| p.ring == ring && (p.from..p.to).contains(&angle))
+                .position(|p| {
+                    p.ring == ring
+                        && p.to - p.from > min_drawable_span(ring)
+                        && (p.from..p.to).contains(&angle)
+                })
                 .map_or(Hover::None, Hover::Piece)
         };
         self.hover.replace(hover) != Some(hover)
@@ -772,7 +786,6 @@ impl Disk {
         let Some(scan) = scan_of(&self.drives, &self.scans, &drive.path) else {
             view.space = space.into();
             self.pieces = layout_unscanned(&drive);
-            let base = drive.total.max(drive.used).max(1);
             let hovered = match self.hover {
                 Some(Hover::Piece(i)) if i < self.pieces.len() => Some(i),
                 _ => None,
@@ -793,7 +806,7 @@ impl Disk {
                     .map(|p| DiskRow {
                         name: name(p).into(),
                         size: bytes(p.size).into(),
-                        share: share(p.size, base).into(),
+                        share: share_angle(p.to - p.from).into(),
                         series: series(p),
                         kind: segment_kind(p),
                         admin: false,
@@ -821,8 +834,6 @@ impl Disk {
         let centre = descend(tree, &self.zoom).expect("the zoom is a path in the tree");
         let top = self.zoom.is_empty().then_some(scan);
         self.pieces = layout(centre, top);
-        // Shares of the circle: the whole drive at the top, the folder zoomed into below it.
-        let base = top.map_or(centre.size, |s| s.total.max(centre.size)).max(1);
 
         // Where it is: the drive, then each folder zoomed into.
         let mut names = vec![drive.path.display().to_string()];
@@ -878,7 +889,7 @@ impl Disk {
                         _ => name(p).into(),
                     },
                     size: bytes(p.size).into(),
-                    share: share(p.size, base).into(),
+                    share: share_angle(p.to - p.from).into(),
                     series: series(p),
                     kind: segment_kind(p),
                     admin: p.kind == Kind::Uncounted
@@ -926,6 +937,12 @@ fn ring_width() -> f64 {
     (SIDE / 2.0 - HOLE) / RINGS as f64
 }
 
+/// Minimum angular span an arc on `ring` needs to be drawn past its radial gap.
+fn min_drawable_span(ring: usize) -> f64 {
+    let r0 = HOLE + (ring - 1) as f64 * ring_width() + GAP / 2.0;
+    GAP / r0
+}
+
 fn descend<'a>(tree: &'a Folder, trail: &[usize]) -> Option<&'a Folder> {
     trail.iter().try_fold(tree, |f, &i| f.folders.get(i))
 }
@@ -960,6 +977,7 @@ fn layout_unscanned(drive: &Mount) -> Vec<Piece> {
                 sibling: 0,
                 folded: Vec::new(),
                 has_files: false,
+                has_small_folders: false,
             });
         }
         at = to;
@@ -969,41 +987,54 @@ fn layout_unscanned(drive: &Mount) -> Vec<Piece> {
 
 /// The rings around `centre`. At the drive's top (`drive`, its space at the scan), the first ring
 /// also holds the used space no folder counted and the free space, so the circle is the whole
-/// drive; zoomed in, it is the centre folder.
+/// drive; zoomed in, it is the centre folder. When scanned bytes exceed `d.used` (e.g. Btrfs
+/// compression or reflinks), `Free` keeps its exact `d.total - d.used` share and the scanned
+/// folders scale proportionally into `d.used`'s portion of the circle.
 fn layout(centre: &Folder, drive: Option<&Scan>) -> Vec<Piece> {
-    let circle = match drive {
-        Some(d) => d.total.max(centre.size),
-        None => centre.size,
-    };
     let mut pieces = Vec::new();
-    if circle == 0 {
-        return pieces;
-    }
-    let per_byte = TAU / circle as f64;
-    let end = place(&mut pieces, centre, &[], 1, 0.0, per_byte, circle, None);
-    if let Some(d) = drive {
-        let mut at = end;
-        for (kind, size) in [
-            (Kind::Uncounted, d.used.saturating_sub(centre.size)),
-            // Files that grew during the scan can count past the drive's used space.
-            (Kind::Free, d.total.saturating_sub(d.used.max(centre.size))),
-        ] {
-            let to = at + size as f64 * per_byte;
-            if size > 0 {
-                pieces.push(Piece {
-                    kind,
-                    ring: 1,
-                    from: at,
-                    to,
-                    size,
-                    trail: Vec::new(),
-                    row: pieces.iter().filter(|p| p.ring == 1).count(),
-                    sibling: 0,
-                    folded: Vec::new(),
-                    has_files: false,
-                });
+    match drive {
+        Some(d) => {
+            let total = d.total.max(d.used);
+            if total == 0 {
+                return pieces;
             }
-            at = to;
+            let per_byte_disk = TAU / total as f64;
+            let per_byte_scanned = if centre.size > d.used && centre.size > 0 {
+                (TAU * d.used as f64 / total as f64) / centre.size as f64
+            } else {
+                per_byte_disk
+            };
+            let end = place(&mut pieces, centre, &[], 1, 0.0, per_byte_scanned, None);
+            let mut at = end;
+            for (kind, size) in [
+                (Kind::Uncounted, d.used.saturating_sub(centre.size)),
+                (Kind::Free, total.saturating_sub(d.used)),
+            ] {
+                let to = at + size as f64 * per_byte_disk;
+                if size > 0 {
+                    pieces.push(Piece {
+                        kind,
+                        ring: 1,
+                        from: at,
+                        to,
+                        size,
+                        trail: Vec::new(),
+                        row: pieces.iter().filter(|p| p.ring == 1).count(),
+                        sibling: 0,
+                        folded: Vec::new(),
+                        has_files: false,
+                        has_small_folders: false,
+                    });
+                }
+                at = to;
+            }
+        }
+        None => {
+            if centre.size == 0 {
+                return pieces;
+            }
+            let per_byte = TAU / centre.size as f64;
+            place(&mut pieces, centre, &[], 1, 0.0, per_byte, None);
         }
     }
     pieces
@@ -1011,7 +1042,6 @@ fn layout(centre: &Folder, drive: Option<&Scan>) -> Vec<Piece> {
 
 /// Places `folder`'s folders in `ring` from angle `from`, and their folders further out;
 /// returns where they end. `row` is the ring-1 arc they sit under, None for ring 1 itself.
-#[allow(clippy::too_many_arguments)]
 fn place(
     pieces: &mut Vec<Piece>,
     folder: &Folder,
@@ -1019,16 +1049,20 @@ fn place(
     ring: usize,
     from: f64,
     per_byte: f64,
-    circle: u64,
     row: Option<usize>,
 ) -> f64 {
+    let min_span = if ring == 1 {
+        min_drawable_span(1)
+    } else {
+        FOLDED_OUTER * TAU
+    };
     let (threshold, max_shown) = if ring == 1 {
         let base = FOLDED_INNER * folder.size as f64;
         let sub_total: u64 = folder.folders.iter().map(|s| s.size).sum();
         if folder
             .folders
             .first()
-            .is_some_and(|f| (f.size as f64) < base)
+            .is_some_and(|f| (f.size as f64) < base && (f.size as f64) * per_byte > min_span)
             && (sub_total as f64) >= base
         {
             // Don't collapse every real folder into "Other" when many small folders share ring 1.
@@ -1037,21 +1071,27 @@ fn place(
             (base, usize::MAX)
         }
     } else {
-        (FOLDED_OUTER * circle as f64, usize::MAX)
+        (0.0, usize::MAX)
     };
     let mut at = from;
     let mut shown = 0u64;
     let mut shown_count = 0usize;
     let mut folded = Vec::new();
     for (i, sub) in folder.folders.iter().enumerate() {
-        if shown_count >= max_shown || (sub.size as f64) < threshold {
+        let span = sub.size as f64 * per_byte;
+        let fits = if ring == 1 {
+            span > min_span && (sub.size as f64) >= threshold
+        } else {
+            span >= min_span
+        };
+        if shown_count >= max_shown || !fits {
             folded.push(sub.name.clone());
             continue;
         }
         let row = row.unwrap_or_else(|| pieces.iter().filter(|p| p.ring == 1).count());
         let mut sub_trail = trail.to_vec();
         sub_trail.push(i);
-        let to = at + sub.size as f64 * per_byte;
+        let to = at + span;
         pieces.push(Piece {
             kind: Kind::Folder,
             ring,
@@ -1063,18 +1103,10 @@ fn place(
             sibling: shown_count,
             folded: Vec::new(),
             has_files: false,
+            has_small_folders: false,
         });
         if ring < RINGS {
-            place(
-                pieces,
-                sub,
-                &sub_trail,
-                ring + 1,
-                at,
-                per_byte,
-                circle,
-                Some(row),
-            );
+            place(pieces, sub, &sub_trail, ring + 1, at, per_byte, Some(row));
         }
         shown += sub.size;
         shown_count += 1;
@@ -1097,6 +1129,7 @@ fn place(
             sibling: shown_count,
             folded,
             has_files: folder.files > 0,
+            has_small_folders: folder.small_folders,
         });
         at = to;
     }
@@ -1126,7 +1159,7 @@ fn arc(p: &Piece, hovered: bool) -> DiskArc {
     // The same gap between arcs at both radii; arcs too thin for it aren't drawn.
     let (inner, outer) = (GAP / 2.0 / r0, GAP / 2.0 / r1);
     let span = (p.to - p.from).min(TAU - 0.002);
-    let commands = if span > 2.0 * inner {
+    let commands = if span > min_drawable_span(p.ring) {
         let point = |r: f64, a: f64| {
             let (x, y) = (SIDE / 2.0 + r * a.sin(), SIDE / 2.0 - r * a.cos());
             format!("{x:.1} {y:.1}")
@@ -1181,11 +1214,14 @@ fn segment_kind(p: &Piece) -> SegmentKind {
 fn name(p: &Piece) -> &'static str {
     match p.kind {
         Kind::Folder => "",
-        Kind::Other => match (p.folded.is_empty(), p.has_files) {
-            (true, true) => "Files",
-            (false, true) => "Other folders & files",
-            (_, false) => "Other folders",
-        },
+        Kind::Other => {
+            let has_folders = !p.folded.is_empty() || p.has_small_folders;
+            match (has_folders, p.has_files) {
+                (false, true) => "Files",
+                (true, true) => "Other folders & files",
+                (_, false) => "Other folders",
+            }
+        }
         Kind::Used => "Used",
         Kind::Uncounted => "Other used space",
         Kind::Free => "Free",
@@ -1203,8 +1239,8 @@ fn folded_detail(names: &[String], has_files: bool) -> String {
     }
 }
 
-fn share(part: u64, whole: u64) -> String {
-    let p = part as f64 / whole as f64 * 100.0;
+fn share_angle(span: f64) -> String {
+    let p = span / TAU * 100.0;
     if p < 1.0 {
         "<1%".into()
     } else {
@@ -1250,6 +1286,7 @@ pub mod tests {
             name: name.into(),
             size,
             files: 0,
+            small_folders: false,
             folders,
         }
     }
@@ -1259,6 +1296,7 @@ pub mod tests {
             name: name.into(),
             size,
             files,
+            small_folders: false,
             folders,
         }
     }
@@ -1668,6 +1706,105 @@ pub mod tests {
                 "a + 1 more + files".into()
             )
         );
+
+        // 4. Dropped < KEPT subfolders plus a small direct file: "Other folders & files", NOT "Files".
+        let mut dropped_and_file =
+            folder_with_files("/data", 100 * G, 4096, vec![folder("big", 60 * G, vec![])]);
+        dropped_and_file.small_folders = true;
+        assert_eq!(
+            render_other(dropped_and_file),
+            (
+                "Other folders & files".into(),
+                "Other folders & files in /data · 40.0 GB".into(),
+                String::new()
+            )
+        );
+    }
+
+    #[test]
+    fn scanned_larger_than_used_preserves_true_free_space() {
+        // 100 GiB total, 40 GiB used (statvfs), 70 GiB scanned (e.g. Btrfs compression/reflinks).
+        let tree = folder(
+            "/",
+            70 * G,
+            vec![folder("a", 42 * G, vec![]), folder("b", 28 * G, vec![])],
+        );
+        let mount = Mount {
+            path: "/".into(),
+            label: "Btrfs SSD".into(),
+            used: 40 * G,
+            total: 100 * G,
+            id: 9,
+        };
+        let scan = Scan {
+            tree,
+            at: SystemTime::now(),
+            used: mount.used,
+            total: mount.total,
+            id: mount.id,
+            admin: false,
+        };
+        let mut disk = Disk::default();
+        disk.set_drives(vec![mount]);
+        disk.add("/".into(), scan);
+        let view = disk.render(SystemTime::now());
+        // Free keeps its exact 60 GiB (60% of the circle); Uncounted is absent.
+        assert_eq!(names(&view), ["a", "b", "Free"]);
+        let rows: Vec<DiskRow> = slint::Model::iter(&view.rows).collect();
+        let free = rows.iter().find(|r| r.name == "Free").unwrap();
+        assert_eq!(free.size, "60.0 GB");
+        assert_eq!(free.share, "60%");
+        let free_piece = disk.pieces.iter().find(|p| p.kind == Kind::Free).unwrap();
+        assert_eq!(free_piece.size, 60 * G);
+        let free_frac = (free_piece.to - free_piece.from) / TAU;
+        assert!((free_frac - 0.6).abs() < 1e-6, "free fraction {free_frac}");
+        // All ring-1 arcs sum to the full circle (TAU).
+        let total_angle: f64 = disk
+            .pieces
+            .iter()
+            .filter(|p| p.ring == 1)
+            .map(|p| p.to - p.from)
+            .sum();
+        assert!(
+            (total_angle - TAU).abs() < 1e-6,
+            "total angle {total_angle}"
+        );
+    }
+
+    #[test]
+    fn invisible_ring_one_slivers_fold_and_are_not_hoverable() {
+        // 1000 GiB drive with only 5 GiB scanned (0.5% of circle < min_drawable_span(1)):
+        // individual folders too thin to draw fold into Other, and pointing at an invisible
+        // sliver never produces a phantom hover.
+        let tree = folder(
+            "/",
+            5 * G,
+            vec![folder("a", 3 * G, vec![]), folder("b", 2 * G, vec![])],
+        );
+        let mount = Mount {
+            path: "/".into(),
+            label: "NVMe".into(),
+            used: 800 * G,
+            total: 1000 * G,
+            id: 3,
+        };
+        let scan = Scan {
+            tree,
+            at: SystemTime::now(),
+            used: mount.used,
+            total: mount.total,
+            id: mount.id,
+            admin: false,
+        };
+        let mut disk = Disk::default();
+        disk.set_drives(vec![mount]);
+        disk.add("/".into(), scan);
+        let view = disk.render(SystemTime::now());
+        // Neither a (0.3%) nor b (0.2%) is drawable on ring 1, so both fold into Other folders.
+        assert_eq!(names(&view), ["Other folders", "Other used space", "Free"]);
+        // Pointing at angle 0 (inside the 0.5% invisible Other folders sliver) must not hover it.
+        disk.point(0.5, 0.5 - 0.17);
+        assert_eq!(disk.hover, Some(Hover::None));
     }
 
     #[test]
@@ -1784,17 +1921,18 @@ pub mod tests {
         let (_, mut scan) = sample();
         scan.at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
         scan.tree.folders[0].name = "two words".into();
+        scan.tree.small_folders = true;
         let text = scan.to_text();
         assert!(text.starts_with("sebwatch disk scan 3\n1790000000 "));
         assert_eq!(Scan::from_text(&text), Some(scan.clone()));
         // A folder two deeper than its parent, or a time past what the clock holds: none.
         let bad = |head: &str, folders: &str| format!("sebwatch disk scan 3\n{head}\n{folders}");
         assert_eq!(
-            Scan::from_text(&bad("1 2 3 0 9", "0 5 0 /\n2 1 0 deep\n")),
+            Scan::from_text(&bad("1 2 3 0 9", "0 5 0 0 /\n2 1 0 0 deep\n")),
             None
         );
         assert_eq!(
-            Scan::from_text(&bad("18446744073709551615 2 3 0 9", "0 5 0 /\n")),
+            Scan::from_text(&bad("18446744073709551615 2 3 0 9", "0 5 0 0 /\n")),
             None
         );
 
