@@ -1274,11 +1274,12 @@ export global NetHelper {
     callback enable();
 }
 
-// SebWatch's own global shortcut, on Windows (#120): the menu's Shortcut section. Linux binds
-// Win+Esc through KDE instead and shows no section.
+// SebWatch's global shortcut (#120, #182): the menu's Shortcut section, on Windows and KDE Plasma.
 export global Shortcut {
     in property <bool> shown;
-    // As Windows names them: "Win+Esc".
+    // Why global shortcuts aren't available here (e.g. non-KDE Linux); empty when available.
+    in property <string> unavailable;
+    // As the menu names them: "Win+Esc".
     in property <string> keys;
     in property <bool> on: true;
     // The keys asked for are another app's; empty for none.
@@ -1286,8 +1287,8 @@ export global Shortcut {
     // Waiting for the new keys; `held` shows the modifiers pressed so far ("Ctrl+Alt+…").
     in-out property <bool> recording;
     in-out property <string> held;
-    // Recording starts or stops: Windows polls the keys held meanwhile, as keys another app holds
-    // never reach the window.
+    // Recording starts or stops: Windows polls the keys held meanwhile, and Linux blocks global
+    // shortcuts in KGlobalAccel so chords reach the menu.
     callback record(bool);
     // A key pressed while recording, with Ctrl, Alt, Shift and Win.
     callback pressed(string, bool, bool, bool, bool);
@@ -1465,7 +1466,8 @@ component MenuButton {
     // button's place when it comes or goes.
     property <string> net-label: NetHelper.bundled == "" ? "" : NetHelper.error != "" ? "Try again" : NetHelper.running == "" ? "Enable…" : NetHelper.outdated ? "Update to " + NetHelper.bundled : "";
     // The Shortcut section's items, after the themes: Change shortcut… and its switch.
-    property <int> shortcut-count: Shortcut.shown ? 2 : 0;
+    property <bool> shortcut-controls: Shortcut.shown && Shortcut.unavailable == "";
+    property <int> shortcut-count: self.shortcut-controls ? 2 : 0;
     property <int> first-action: self.choices.length + self.shortcut-count;
     // Where the switch and the Network button are among the menu's items.
     property <int> auto-index: self.first-action + self.actions.length;
@@ -1552,10 +1554,21 @@ component MenuButton {
         if event.text == Key.Escape && !m.control && !m.alt && !m.meta {
             root.stop-recording();
         } else if event.text == Key.Control || event.text == Key.ControlR || event.text == Key.Alt || event.text == Key.AltGr || event.text == Key.Shift || event.text == Key.ShiftR || event.text == Key.Meta || event.text == Key.MetaR {
-            Shortcut.held = (m.meta ? "Win+" : "") + (m.control ? "Ctrl+" : "") + (m.alt ? "Alt+" : "") + (m.shift ? "Shift+" : "") + "…";
+            let prefix = (m.meta ? "Win+" : "") + (m.control ? "Ctrl+" : "") + (m.alt ? "Alt+" : "") + (m.shift ? "Shift+" : "");
+            Shortcut.held = prefix != "" ? prefix + "…" : "";
         } else {
             Shortcut.pressed(event.text, m.control, m.alt, m.shift, m.meta);
         }
+        accept
+    }
+
+    function record-released(event: KeyEvent) -> EventResult {
+        if !Shortcut.recording {
+            return reject;
+        }
+        let m = event.modifiers;
+        let prefix = (m.meta ? "Win+" : "") + (m.control ? "Ctrl+" : "") + (m.alt ? "Alt+" : "") + (m.shift ? "Shift+" : "");
+        Shortcut.held = prefix != "" ? prefix + "…" : "";
         accept
     }
 
@@ -1680,6 +1693,8 @@ component MenuButton {
         // Checking and updating keep it open, to show how they went.
         close-policy: close-on-click-outside;
         box := Rectangle {
+            y: 0;
+            height: self.preferred-height;
             // Up and Down across both sections, skipping greyed items; Home, End, Enter, Space and
             // Escape.
             function key(event: KeyEvent) -> EventResult {
@@ -1702,7 +1717,7 @@ component MenuButton {
                     root.keyboard = true;
                     if root.current < root.choices.length {
                         root.choose(root.choices[root.current].choice);
-                    } else if root.current == root.choices.length && Shortcut.shown {
+                    } else if root.current == root.choices.length && root.shortcut-controls {
                         root.start-recording();
                     } else if root.current < root.first-action {
                         root.switch-shortcut();
@@ -1769,6 +1784,9 @@ component MenuButton {
                     key-pressed(event) => {
                         box.key(event)
                     }
+                    key-released(event) => {
+                        root.record-released(event)
+                    }
                     VerticalLayout {
                         for c[i] in root.choices: Rectangle {
                             height: 26px;
@@ -1830,8 +1848,20 @@ component MenuButton {
                         font-weight: Theme.picnic ? 800 : 400;
                     }
                 }
+                if Shortcut.shown && Shortcut.unavailable != "": VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 2px;
+                    padding-bottom: 5px;
+                    Paragraph {
+                        color: Theme.muted;
+                        text: Shortcut.unavailable;
+                        font-size: Theme.small;
+                        wrap: word-wrap;
+                    }
+                }
                 // The keys, and while recording the ones held so far, in a key cap.
-                if Shortcut.shown: VerticalLayout {
+                if root.shortcut-controls: VerticalLayout {
                     padding-left: 10px;
                     padding-right: 8px;
                     padding-bottom: 4px;
@@ -1879,9 +1909,12 @@ component MenuButton {
                     key-pressed(event) => {
                         box.key(event)
                     }
+                    key-released(event) => {
+                        root.record-released(event)
+                    }
                     // A layout, so the popup grows to fit the section.
                     VerticalLayout {
-                        if Shortcut.shown: VerticalLayout {
+                        if root.shortcut-controls: VerticalLayout {
                             VerticalLayout {
                                 padding-left: 8px;
                                 padding-right: 8px;
@@ -1894,6 +1927,8 @@ component MenuButton {
                                     accessible-item-index: 0;
                                     clicked => {
                                         root.keyboard = false;
+                                        root.current = root.choices.length;
+                                        shortcut.focus();
                                         root.start-recording();
                                     }
                                 }
@@ -1983,6 +2018,9 @@ component MenuButton {
                     key-pressed(event) => {
                         box.key(event)
                     }
+                    key-released(event) => {
+                        root.record-released(event)
+                    }
                     VerticalLayout {
                         VerticalLayout {
                             padding-left: 8px;
@@ -2066,6 +2104,9 @@ component MenuButton {
                     accessible-item-count: root.net-label != "" ? 1 : 0;
                     key-pressed(event) => {
                         box.key(event)
+                    }
+                    key-released(event) => {
+                        root.record-released(event)
                     }
                     // A layout, so the popup grows to fit the button.
                     VerticalLayout {

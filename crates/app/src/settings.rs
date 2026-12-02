@@ -1,5 +1,5 @@
-//! The chosen theme, table order, window size, update check, bars card page, Disk page drive and,
-//! on Windows, global shortcut, kept in `sebwatch/settings` in the user's settings folder
+//! The chosen theme, table order, window size, update check, bars card page, Disk page drive,
+//! and global shortcut, kept in `sebwatch/settings` in the user's settings folder
 //! (`$XDG_CONFIG_HOME`, `%APPDATA%`) as `theme=<name>`, `sort=<column>[ ascending]`,
 //! `size=<width>x<height>` (logical pixels), `update-check=off`, `page=<ram|gpu|disk>`,
 //! `drive=<mount point>`, `shortcut=<keys>` (`Win+Esc`) and `use-shortcut=off` lines.
@@ -155,24 +155,39 @@ fn parse_update_check(text: &str) -> bool {
     get(text, "update-check") != "off"
 }
 
-/// The global shortcut's keys as the menu names them; None when nothing is saved yet.
-#[cfg(windows)]
-pub fn shortcut() -> Option<String> {
-    Some(get(&read(), "shortcut").to_string()).filter(|keys| !keys.is_empty())
+fn parse_shortcut(text: &str) -> Option<String> {
+    Some(get(text, "shortcut").to_string()).filter(|keys| !keys.is_empty())
 }
 
-#[cfg(windows)]
+/// The global shortcut's keys as the menu names them; None when nothing is saved yet.
+pub fn shortcut() -> Option<String> {
+    parse_shortcut(&read())
+}
+
 pub fn save_shortcut(keys: &str) {
     save("shortcut", keys);
+}
+
+fn parse_shortcut_on_saved(text: &str) -> Option<bool> {
+    match get(text, "use-shortcut") {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Explicitly saved shortcut toggle (`use-shortcut=on|off`), or None when unset.
+#[cfg(target_os = "linux")]
+pub fn shortcut_on_saved() -> Option<bool> {
+    parse_shortcut_on_saved(&read())
 }
 
 /// On unless turned off.
 #[cfg(windows)]
 pub fn shortcut_on() -> bool {
-    get(&read(), "use-shortcut") != "off"
+    parse_shortcut_on_saved(&read()).unwrap_or(true)
 }
 
-#[cfg(windows)]
 pub fn save_shortcut_on(on: bool) {
     save("use-shortcut", if on { "on" } else { "off" });
 }
@@ -281,5 +296,18 @@ mod tests {
         }
         assert_eq!(parse_page(""), 0);
         assert_eq!(parse_page("page=net\n"), 0);
+    }
+
+    #[test]
+    fn shortcut_settings_round_trip() {
+        assert_eq!(parse_shortcut(""), None);
+        assert_eq!(parse_shortcut_on_saved(""), None);
+        let text = set("theme=dark\n", "shortcut", "Ctrl+Alt+M");
+        assert_eq!(parse_shortcut(&text).as_deref(), Some("Ctrl+Alt+M"));
+        let text = set(&text, "use-shortcut", "off");
+        assert_eq!(parse_shortcut_on_saved(&text), Some(false));
+        let text = set(&text, "use-shortcut", "on");
+        assert_eq!(parse_shortcut_on_saved(&text), Some(true));
+        assert_eq!(parse_shortcut(&text).as_deref(), Some("Ctrl+Alt+M"));
     }
 }
