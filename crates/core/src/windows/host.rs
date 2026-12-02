@@ -329,7 +329,7 @@ impl Host for Windows {
     const LABELS: Labels = Labels {
         swap: "Page file",
         compressed: "Compressed memory",
-        file_cache: "File cache",
+        file_cache: "File cache/available",
         kernel: "Kernel, drivers and unattributed",
         closed_apps: CLOSED_APPS,
     };

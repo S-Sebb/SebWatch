@@ -1333,7 +1333,11 @@ fn bar_section_hover_and_click() {
                 name: "node".into(),
                 detail: pid.to_string(),
                 start: 0,
-                about: format!("started 09:12 · node worker.js --id {pid}"),
+                about: crate::model::ProcessAbout {
+                    owner: None,
+                    started: Some("09:12".into()),
+                    args: Some(format!("node worker.js --id {pid}")),
+                },
                 ram: Some(1 << 20),
                 swap: Some(0),
                 cpu: 0.0,
@@ -1368,7 +1372,10 @@ fn bar_section_hover_and_click() {
     toggle(&ui, "Claude agents");
     let mut plain = crate::sample::snapshot();
     plain.apps[0].parts = processes();
-    plain.apps[0].parts.iter_mut().for_each(|p| p.about.clear());
+    plain.apps[0]
+        .parts
+        .iter_mut()
+        .for_each(|p| p.about = crate::model::ProcessAbout::default());
     plain.apps[1].parts = processes();
     crate::present(&ui, plain);
     let rows = ui.get_rows().row_count();
@@ -1391,7 +1398,10 @@ fn bar_section_hover_and_click() {
     assert!(text(&shot.render()) > 200, "rows in view before");
     let mut moved = crate::sample::snapshot();
     moved.apps[0].parts = processes();
-    moved.apps[0].parts.iter_mut().for_each(|p| p.about.clear());
+    moved.apps[0]
+        .parts
+        .iter_mut()
+        .for_each(|p| p.about = crate::model::ProcessAbout::default());
     moved.apps[1].parts = processes();
     moved.apps[1].ram = 40 << 30;
     crate::present(&ui, moved);
@@ -2723,9 +2733,13 @@ fn cyclic_slot_recycling_and_custom_scrollbars() {
             detail: format!("{}", 1000 + i),
             start: 0,
             about: if i % 2 == 0 {
-                format!("tony · 09:00 · /usr/bin/worker --id {i}")
+                crate::model::ProcessAbout {
+                    owner: Some("tony".into()),
+                    started: Some("09:00".into()),
+                    args: Some(format!("/usr/bin/worker --id {i}")),
+                }
             } else {
-                String::new()
+                crate::model::ProcessAbout::default()
             },
             ram: Some((50 - (i % 40) as u64) << 20),
             swap: Some(0),
@@ -3048,6 +3062,81 @@ fn language_switcher_live_update_and_short_menu_fit() {
             max_y < 480,
             "{choice:?}: menu overflowed 480 px window (max_y={max_y})"
         );
+        // Navigate down with arrow keys across Shortcut, Version, and Network so `reveal-item`
+        // scrolls lower sections into the clamped popup viewport, then Home back to the top.
+        let scroll = ElementHandle::find_by_element_id(&ui, "MenuButton::menu-scroll")
+            .next()
+            .expect("menu-scroll Flickable");
+        let (view_top, view_bottom) = (
+            scroll.absolute_position().y,
+            scroll.absolute_position().y + scroll.size().height,
+        );
+        let try_item = |label: &str| {
+            scroll
+                .query_descendants()
+                .find_all()
+                .into_iter()
+                .find(|e| e.accessible_label().as_deref() == Some(label))
+        };
+        let in_viewport = |label: &str| {
+            let Some(el) = try_item(label) else {
+                return (false, 0.0, 0.0);
+            };
+            let top = el.absolute_position().y;
+            let bottom = top + el.size().height;
+            (
+                top >= view_top - 1.0 && bottom <= view_bottom + 1.0,
+                top,
+                bottom,
+            )
+        };
+        // Start from index 0: Network's "Enable…" starts clipped below the short popup's viewport.
+        short.tap(Key::Home);
+        short.render();
+        let (vis_before, _, enable_bottom_before) = in_viewport("Enable…");
+        assert!(
+            !vis_before,
+            "{choice:?}: Enable… should start clipped below short menu (bottom={enable_bottom_before}, view_bottom={view_bottom})"
+        );
+        // 7 Down arrows reach Shortcut's "Change shortcut…"; keep stepping into Version and
+        // Network (4 Theme + 3 Language + 2 Shortcut + 4 Version + 1 Network = 14 items).
+        for _ in 0..7 {
+            short.tap(Key::DownArrow);
+        }
+        short.render();
+        let (vis_shortcut, top, bottom) = in_viewport("Change shortcut…");
+        assert!(
+            vis_shortcut,
+            "{choice:?}: Change shortcut… should scroll into view ({top}..{bottom} vs {view_top}..{view_bottom})"
+        );
+        for _ in 0..5 {
+            short.tap(Key::DownArrow);
+        }
+        short.render();
+        let (vis_version, top, bottom) = in_viewport("Check automatically");
+        assert!(
+            vis_version,
+            "{choice:?}: Check automatically should scroll into view ({top}..{bottom} vs {view_top}..{view_bottom})"
+        );
+        short.tap(Key::DownArrow);
+        let scrolled = short.render();
+        let (vis_network, top, bottom) = in_viewport("Enable…");
+        assert!(
+            vis_network,
+            "{choice:?}: Enable… should scroll into view ({top}..{bottom} vs {view_top}..{view_bottom})"
+        );
+        assert_ne!(
+            open, scrolled,
+            "{choice:?}: scrolling into Network must update rendered popup pixels"
+        );
+        // Home scrolls back to the top (Theme's first item visible again).
+        short.tap(Key::Home);
+        short.render();
+        let (vis_top, top, bottom) = in_viewport("System");
+        assert!(
+            vis_top,
+            "{choice:?}: Home should scroll System back into view ({top}..{bottom} vs {view_top}..{view_bottom})"
+        );
         short.tap(Key::Escape);
         short.render();
     }
@@ -3160,11 +3249,11 @@ fn language_screenshots() {
     shot.tap(Key::Escape);
     shot.render();
 
-    // 7. en-menu-sebchat.png (English menu showing the new Language section)
+    // 7. en-overview-sebchat.png & en-menu-sebchat.png (English overview + menu)
     crate::apply_language(&ui, LanguageChoice::English);
     let shot = resize(ThemeChoice::Sebchat);
     ui.set_page(0);
-    shot.render();
+    shot.save(&shot.render(), &dir.join("en-overview-sebchat.png"));
     click_menu(&shot, "Menu");
     shot.save(&shot.render(), &dir.join("en-menu-sebchat.png"));
     shot.tap(Key::Escape);

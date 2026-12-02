@@ -53,6 +53,7 @@ thread_local! {
     static ENDING: RefCell<Ending> = RefCell::new(Ending {
         system: ending::System::new(),
         last: None,
+        strip: None,
         watch: slint::Timer::default(),
     });
 }
@@ -61,7 +62,26 @@ thread_local! {
 struct Ending {
     system: ending::System,
     last: Option<Ended>,
+    strip: Option<StripState>,
     watch: slint::Timer,
+}
+
+enum StripState {
+    StillRunning,
+    Failed {
+        kill: bool,
+        name: String,
+        why: ending::EndError,
+    },
+}
+
+impl StripState {
+    fn text(&self) -> String {
+        match self {
+            StripState::StillRunning => i18n::still_running_after_end(END_GRACE.as_secs()),
+            StripState::Failed { kill, name, why } => i18n::end_failed(*kill, name, &why.message()),
+        }
+    }
 }
 
 struct Ended {
@@ -86,12 +106,13 @@ fn offer(window: &MainWindow, selected: Option<model::Selected>) {
         _ => "".into(),
     });
     window.set_nothing(match plan {
-        Some(Err(why)) => why.into(),
+        Some(Err(why)) => why.message().into(),
         _ => "".into(),
     });
     // The news is about one row: it goes when the selection moves on.
     if window.get_strip_key() != key.as_str() {
         window.set_strip("".into());
+        ENDING.with_borrow_mut(|e| e.strip = None);
     }
 }
 
@@ -112,6 +133,7 @@ fn end(window: &MainWindow, kill: bool) {
     match done {
         Ok(plan) => {
             window.set_strip("".into());
+            ENDING.with_borrow_mut(|e| e.strip = None);
             VIEW.with_borrow_mut(|view| {
                 view.note(&selected.key, model::Note::Ending);
                 show(window, view.render());
@@ -136,8 +158,14 @@ fn end(window: &MainWindow, kill: bool) {
             });
         }
         Err(why) => {
-            window.set_strip(i18n::end_failed(kill, &selected.name, &why).into());
+            let strip = StripState::Failed {
+                kill,
+                name: selected.name,
+                why,
+            };
+            window.set_strip(strip.text().into());
             window.set_strip_error(true);
+            ENDING.with_borrow_mut(|e| e.strip = Some(strip));
         }
     }
 }
@@ -164,11 +192,15 @@ fn watch(window: &MainWindow) {
         VIEW.with_borrow_mut(|view| view.note(&key, note));
     }
     if window.get_strip_key() == key.text().as_str() {
-        window.set_strip(match gone {
-            true => "".into(),
-            false => i18n::still_running_after_end(END_GRACE.as_secs()).into(),
-        });
+        let strip = (!gone).then_some(StripState::StillRunning);
+        window.set_strip(
+            strip
+                .as_ref()
+                .map_or(String::new(), StripState::text)
+                .into(),
+        );
         window.set_strip_error(false);
+        ENDING.with_borrow_mut(|e| e.strip = strip);
     }
     VIEW.with_borrow_mut(|view| show(window, view.render()));
 }
@@ -361,6 +393,7 @@ fn setup(
     ENDING.with_borrow_mut(|e| {
         e.system = system;
         e.last = None;
+        e.strip = None;
         e.watch.stop();
     });
     VIEW.with_borrow_mut(|view| view.sort = sort);
@@ -525,10 +558,7 @@ fn launch(window: &MainWindow, job: disk::Job) {
             window,
             path_of_failed,
             id,
-            disk::Ended::Failed(match i18n::current() {
-                i18n::Language::En => format!("Can't start the scan: {error}."),
-                i18n::Language::ZhCn => format!("无法开始扫描：{error}。"),
-            }),
+            disk::Ended::Failed(disk::ScanError::StartScan(error.to_string())),
         ),
     }
 }
@@ -717,9 +747,13 @@ fn main() {
 /// Applies a newly selected language across the entire live UI immediately without restarting.
 fn apply_language(window: &MainWindow, choice: LanguageChoice) {
     i18n::apply(window, choice);
-    if !window.get_strip().is_empty() && !window.get_strip_error() {
-        window.set_strip(i18n::still_running_after_end(END_GRACE.as_secs()).into());
-    }
+    ENDING.with_borrow(|e| {
+        if let Some(strip) = &e.strip
+            && !window.get_strip().is_empty()
+        {
+            window.set_strip(strip.text().into());
+        }
+    });
     VIEW.with_borrow_mut(|view| {
         if view.has_snapshot() {
             show(window, view.render());

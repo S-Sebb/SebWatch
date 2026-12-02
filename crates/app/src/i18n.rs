@@ -85,19 +85,50 @@ pub fn resolve(choice: LanguageChoice) -> Language {
     }
 }
 
+/// Matches a single locale/language tag against SebWatch's supported languages.
+/// Returns `Some(Language::ZhCn)` for `zh*` tags, `Some(Language::En)` for `en*` tags,
+/// and `None` for unsupported or empty tags so preference lists can inspect the next entry.
+pub fn supported_language_from_tag(tag: &str) -> Option<Language> {
+    let tag = tag.trim();
+    let has_prefix = |prefix: &[u8; 2]| {
+        tag.len() >= 2
+            && tag.as_bytes()[..2].eq_ignore_ascii_case(prefix)
+            && (tag.len() == 2 || matches!(tag.as_bytes()[2], b'_' | b'-' | b'.' | b'@'))
+    };
+    if has_prefix(b"zh") {
+        Some(Language::ZhCn)
+    } else if has_prefix(b"en") {
+        Some(Language::En)
+    } else {
+        None
+    }
+}
+
 /// Maps a single locale/language tag (e.g. `"zh_CN.UTF-8"`, `"zh-Hans"`, `"en_US"`, `"C"`) to a
 /// supported [`Language`]. Tags starting with `zh` (case-insensitive) resolve to Simplified
 /// Chinese; everything else resolves to English.
+#[cfg(any(not(windows), test))]
 pub fn language_from_tag(tag: &str) -> Language {
-    let tag = tag.trim();
-    let is_zh = tag.len() >= 2
-        && tag.as_bytes()[..2].eq_ignore_ascii_case(b"zh")
-        && (tag.len() == 2 || matches!(tag.as_bytes()[2], b'_' | b'-' | b'.' | b'@'));
-    if is_zh { Language::ZhCn } else { Language::En }
+    supported_language_from_tag(tag).unwrap_or(Language::En)
 }
 
-/// Resolves POSIX locale environment variables in precedence order:
-/// `LC_ALL`, `LC_MESSAGES`, `LANG`, then the first non-empty colon-separated entry of `LANGUAGE`.
+#[cfg(any(not(windows), test))]
+fn is_c_or_posix(locale: &str) -> bool {
+    let locale = locale.trim();
+    locale.eq_ignore_ascii_case("C")
+        || locale.eq_ignore_ascii_case("POSIX")
+        || (locale.len() >= 2
+            && locale.as_bytes()[0].eq_ignore_ascii_case(&b'C')
+            && matches!(locale.as_bytes()[1], b'.' | b'@'))
+}
+
+/// Resolves Linux/Unix locale environment variables following GNU gettext / KDE Plasma precedence:
+/// 1. Resolve the POSIX message locale from the first non-empty `LC_ALL` → `LC_MESSAGES` → `LANG`.
+/// 2. If that message locale is `"C"`, `"POSIX"`, or `"C.*"`, return English immediately.
+/// 3. Otherwise, if `LANGUAGE` is non-empty, inspect its colon-separated entries in order and
+///    return the first supported language (`zh*` → Chinese, `en*`/`C`/`POSIX` → English;
+///    unsupported entries like `fr` are skipped).
+/// 4. If `LANGUAGE` had no supported match, fall back to the resolved message locale.
 #[cfg(any(not(windows), test))]
 pub fn language_from_env(
     lc_all: Option<&str>,
@@ -105,16 +136,38 @@ pub fn language_from_env(
     lang: Option<&str>,
     language: Option<&str>,
 ) -> Language {
-    let first = [lc_all, lc_messages, lang]
+    let message_locale = [lc_all, lc_messages, lang]
         .into_iter()
         .flatten()
         .map(str::trim)
-        .find(|s| !s.is_empty())
-        .or_else(|| language?.split(':').map(str::trim).find(|s| !s.is_empty()));
-    first.map_or(Language::En, language_from_tag)
+        .find(|s| !s.is_empty());
+
+    if let Some(locale) = message_locale
+        && is_c_or_posix(locale)
+    {
+        return Language::En;
+    }
+
+    if let Some(list) = language
+        && let Some(found) = list
+            .split(':')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .find_map(|tag| {
+                if is_c_or_posix(tag) {
+                    Some(Language::En)
+                } else {
+                    supported_language_from_tag(tag)
+                }
+            })
+    {
+        return found;
+    }
+
+    message_locale.map_or(Language::En, language_from_tag)
 }
 
-/// Detects the system UI language from POSIX locale environment variables on Linux/Unix.
+/// Detects the system UI language from POSIX/gettext locale environment variables on Linux/Unix.
 #[cfg(not(windows))]
 pub fn detect_system_language() -> Language {
     let get = |name: &str| std::env::var(name).ok();
@@ -126,21 +179,51 @@ pub fn detect_system_language() -> Language {
     )
 }
 
-/// Detects the user's Windows UI locale via `GetUserDefaultLocaleName`.
+/// Parses a Windows `GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, ...)` UTF-16 double-NUL
+/// terminated language list, returning the first supported [`Language`] (`zh*` or `en*`),
+/// or [`Language::En`] if none match.
+#[cfg(any(windows, test))]
+pub fn language_from_utf16_multi_sz(buf: &[u16]) -> Language {
+    for entry in buf.split(|&u| u == 0) {
+        if entry.is_empty() {
+            break;
+        }
+        let tag = String::from_utf16_lossy(entry);
+        if let Some(lang) = supported_language_from_tag(&tag) {
+            return lang;
+        }
+    }
+    Language::En
+}
+
+/// Detects the user's Windows Display Language via `GetUserPreferredUILanguages`.
 #[cfg(windows)]
 pub fn detect_system_language() -> Language {
-    use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+    use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
 
-    // Win32 `LOCALE_NAME_MAX_LENGTH` is 85 UTF-16 code units (including NUL).
-    const LOCALE_NAME_MAX_LENGTH: usize = 85;
-    let mut buf = [0u16; LOCALE_NAME_MAX_LENGTH];
-    // SAFETY: `buf` holds `LOCALE_NAME_MAX_LENGTH` UTF-16 code units as required by the API.
-    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
-    if len <= 1 {
+    let mut count: u32 = 0;
+    let mut len: u32 = 0;
+    // SAFETY: Passing NULL queries the required UTF-16 buffer length in code units.
+    let ok = unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            std::ptr::null_mut(),
+            &mut len,
+        )
+    };
+    if ok == 0 || len == 0 {
         return Language::En;
     }
-    let tag = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
-    language_from_tag(&tag)
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: `buf` holds `len` UTF-16 code units as requested by the size query above.
+    let ok = unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buf.as_mut_ptr(), &mut len)
+    };
+    if ok == 0 {
+        return Language::En;
+    }
+    language_from_utf16_multi_sz(&buf[..buf.len().min(len as usize)])
 }
 
 /// Applies `choice` to `window` (`L10n` global and active language) and returns the resolved
@@ -261,6 +344,9 @@ pub fn populate_slint(l10n: &L10n<'_>, lang: Language) {
             l10n.set_apps_label("Apps".into());
             l10n.set_row_expanded("expanded, ".into());
             l10n.set_row_collapsed("collapsed, ".into());
+            l10n.set_row_igpu_suffix(" GPU ".into());
+            l10n.set_row_gpu_prefix("GPU ".into());
+            l10n.set_row_nvidia_gpu_prefix("NVIDIA GPU ".into());
 
             l10n.set_search_placeholder("Search apps, groups or PIDs".into());
             l10n.set_clear_search("Clear search".into());
@@ -395,6 +481,9 @@ pub fn populate_slint(l10n: &L10n<'_>, lang: Language) {
             l10n.set_apps_label("应用".into());
             l10n.set_row_expanded("已展开，".into());
             l10n.set_row_collapsed("已折叠，".into());
+            l10n.set_row_igpu_suffix(" 显卡 ".into());
+            l10n.set_row_gpu_prefix("显卡 ".into());
+            l10n.set_row_nvidia_gpu_prefix("NVIDIA 显卡 ".into());
 
             l10n.set_search_placeholder("搜索应用 / 分组 / PID".into());
             l10n.set_clear_search("清除搜索".into());
@@ -448,6 +537,7 @@ pub fn platform_label(en: &'static str) -> &'static str {
             "Page file" => "页面文件",
             "Zswap pool" => "zswap 压缩池",
             "Compressed memory" => "压缩内存",
+            "File cache/available" => "文件缓存/可用",
             "File cache" => "文件缓存",
             "Kernel, drivers and unattributed" => "内核 / 驱动及未归类",
             "Left by closed apps" => "已关闭应用残留",
@@ -490,19 +580,23 @@ pub fn app_detail(detail: &str) -> String {
     detail.to_string()
 }
 
-/// Translates the `"started <when>"` portion of a process `about` line at render time.
-pub fn process_about(about: &str) -> String {
-    if current() == Language::En || about.is_empty() {
-        return about.to_string();
+/// Formats a process's structured details line (`owner`, `started`, `args`) in the active
+/// language without modifying command-line arguments.
+pub fn process_about(owner: Option<&str>, started: Option<&str>, args: Option<&str>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(owner) = owner.filter(|s| !s.is_empty()) {
+        parts.push(owner.into());
     }
-    about
-        .split(" · ")
-        .map(|part| match part.strip_prefix("started ") {
-            Some(when) => format!("启动于 {}", localize_started_when(when)),
-            None => part.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
+    if let Some(when) = started.filter(|s| !s.is_empty()) {
+        parts.push(match current() {
+            Language::En => format!("started {when}"),
+            Language::ZhCn => format!("启动于 {}", localize_started_when(when)),
+        });
+    }
+    if let Some(args) = args.filter(|s| !s.is_empty()) {
+        parts.push(args.into());
+    }
+    parts.join(" · ")
 }
 
 fn localize_started_when(when: &str) -> String {
@@ -906,47 +1000,22 @@ mod tests {
 
     #[test]
     fn posix_env_precedence_and_language_colon_list() {
-        // LC_ALL wins over everything.
+        // GNU gettext / KDE Plasma: LANGUAGE overrides non-C/POSIX message locales.
         assert_eq!(
-            language_from_env(
-                Some("zh_CN.UTF-8"),
-                Some("en_US.UTF-8"),
-                Some("en_US.UTF-8"),
-                Some("en_US:en")
-            ),
+            language_from_env(None, None, Some("en_US.UTF-8"), Some("zh_CN:en_US")),
             Language::ZhCn
         );
         assert_eq!(
-            language_from_env(
-                Some("en_US.UTF-8"),
-                Some("zh_CN.UTF-8"),
-                Some("zh_CN.UTF-8"),
-                Some("zh_CN:en")
-            ),
+            language_from_env(None, None, Some("zh_CN.UTF-8"), Some("en:zh_CN")),
             Language::En
         );
+        // Unsupported entries in LANGUAGE are skipped until a supported language is found.
         assert_eq!(
-            language_from_env(Some("C"), None, Some("zh_CN.UTF-8"), Some("zh_CN")),
-            Language::En
-        );
-        // Empty LC_ALL falls through to LC_MESSAGES.
-        assert_eq!(
-            language_from_env(
-                Some(""),
-                Some("zh_CN.UTF-8"),
-                Some("en_US.UTF-8"),
-                Some("en")
-            ),
+            language_from_env(None, None, None, Some("fr:zh_CN")),
             Language::ZhCn
         );
-        // Empty LC_ALL and LC_MESSAGES fall through to LANG.
         assert_eq!(
-            language_from_env(None, Some("  "), Some("zh-Hans"), Some("en_US")),
-            Language::ZhCn
-        );
-        // Only LANGUAGE set: first non-empty colon-separated entry wins.
-        assert_eq!(
-            language_from_env(None, None, None, Some("zh_CN:en_US")),
+            language_from_env(None, None, Some("en_US.UTF-8"), Some("ja_JP:fr:zh-Hans")),
             Language::ZhCn
         );
         assert_eq!(
@@ -957,8 +1026,90 @@ mod tests {
             language_from_env(None, None, None, Some("en_US:zh_CN")),
             Language::En
         );
+        // C / POSIX / C.* message locales bypass LANGUAGE and return English immediately.
+        assert_eq!(
+            language_from_env(Some("C"), None, Some("zh_CN.UTF-8"), Some("zh_CN")),
+            Language::En
+        );
+        assert_eq!(
+            language_from_env(Some("C.UTF-8"), None, None, Some("zh_CN:en")),
+            Language::En
+        );
+        assert_eq!(
+            language_from_env(None, Some("POSIX"), Some("zh_CN.UTF-8"), Some("zh_CN")),
+            Language::En
+        );
+        assert_eq!(
+            language_from_env(None, None, Some("C"), Some("zh_CN")),
+            Language::En
+        );
+        // When LANGUAGE has no supported match (or is unset), fall back to LC_ALL > LC_MESSAGES > LANG.
+        assert_eq!(
+            language_from_env(
+                Some("zh_CN.UTF-8"),
+                Some("en_US.UTF-8"),
+                Some("en_US.UTF-8"),
+                Some("fr:de")
+            ),
+            Language::ZhCn
+        );
+        assert_eq!(
+            language_from_env(
+                Some("en_US.UTF-8"),
+                Some("zh_CN.UTF-8"),
+                Some("zh_CN.UTF-8"),
+                None
+            ),
+            Language::En
+        );
+        assert_eq!(
+            language_from_env(Some(""), Some("zh_CN.UTF-8"), Some("en_US.UTF-8"), None),
+            Language::ZhCn
+        );
+        assert_eq!(
+            language_from_env(None, Some("  "), Some("zh-Hans"), None),
+            Language::ZhCn
+        );
         // Nothing set defaults to English.
         assert_eq!(language_from_env(None, None, None, None), Language::En);
+    }
+
+    #[test]
+    fn windows_preferred_ui_languages_multi_sz_parsing() {
+        let multi_sz = |entries: &[&str]| -> Vec<u16> {
+            let mut out = Vec::new();
+            for e in entries {
+                out.extend(e.encode_utf16());
+                out.push(0);
+            }
+            out.push(0);
+            out
+        };
+        assert_eq!(
+            language_from_utf16_multi_sz(&multi_sz(&["zh-Hans-CN", "en-US"])),
+            Language::ZhCn
+        );
+        assert_eq!(
+            language_from_utf16_multi_sz(&multi_sz(&["en-US", "zh-CN"])),
+            Language::En
+        );
+        // Skips unsupported display languages until hitting a supported one.
+        assert_eq!(
+            language_from_utf16_multi_sz(&multi_sz(&["fr-FR", "ja-JP", "zh-CN"])),
+            Language::ZhCn
+        );
+        assert_eq!(
+            language_from_utf16_multi_sz(&multi_sz(&["de-DE", "en-GB", "zh-CN"])),
+            Language::En
+        );
+        // Stops at double-NUL even if trailing garbage follows.
+        let mut with_trailing = multi_sz(&["fr-FR"]);
+        with_trailing.extend("zh-CN".encode_utf16());
+        with_trailing.push(0);
+        assert_eq!(language_from_utf16_multi_sz(&with_trailing), Language::En);
+        // Empty buffer defaults to English.
+        assert_eq!(language_from_utf16_multi_sz(&[0, 0]), Language::En);
+        assert_eq!(language_from_utf16_multi_sz(&[]), Language::En);
     }
 
     #[test]
@@ -1009,6 +1160,197 @@ mod tests {
         assert_eq!(ui.global::<L10n>().get_language_heading(), "Language");
     }
 
+    /// Reads every string property on `L10n` so tests can verify `l10n.slint` defaults never
+    /// drift from `populate_slint(..., Language::En)`.
+    fn l10n_snapshot(l10n: &L10n<'_>) -> Vec<(&'static str, String)> {
+        vec![
+            ("win_minimise", l10n.get_win_minimise().into()),
+            ("win_maximise", l10n.get_win_maximise().into()),
+            ("win_restore", l10n.get_win_restore().into()),
+            ("win_close", l10n.get_win_close().into()),
+            ("tab_ram", l10n.get_tab_ram().into()),
+            ("tab_vram", l10n.get_tab_vram().into()),
+            ("tab_disk", l10n.get_tab_disk().into()),
+            ("no_gpu", l10n.get_no_gpu().into()),
+            ("totals_label", l10n.get_totals_label().into()),
+            ("pressure_high", l10n.get_pressure_high().into()),
+            ("most_in_swap", l10n.get_most_in_swap().into()),
+            ("swap_col_ram", l10n.get_swap_col_ram().into()),
+            ("swap_col_swap", l10n.get_swap_col_swap().into()),
+            ("menu_label", l10n.get_menu_label().into()),
+            ("theme_heading", l10n.get_theme_heading().into()),
+            ("theme_system", l10n.get_theme_system().into()),
+            (
+                "theme_system_note_desktop",
+                l10n.get_theme_system_note_desktop().into(),
+            ),
+            (
+                "theme_system_note_windows",
+                l10n.get_theme_system_note_windows().into(),
+            ),
+            ("theme_light", l10n.get_theme_light().into()),
+            ("theme_light_windows", l10n.get_theme_light_windows().into()),
+            ("theme_dark", l10n.get_theme_dark().into()),
+            ("theme_dark_windows", l10n.get_theme_dark_windows().into()),
+            ("theme_sebchat", l10n.get_theme_sebchat().into()),
+            ("language_heading", l10n.get_language_heading().into()),
+            ("language_system", l10n.get_language_system().into()),
+            (
+                "language_system_note_desktop",
+                l10n.get_language_system_note_desktop().into(),
+            ),
+            (
+                "language_system_note_windows",
+                l10n.get_language_system_note_windows().into(),
+            ),
+            ("shortcut_heading", l10n.get_shortcut_heading().into()),
+            ("shortcut_open_with", l10n.get_shortcut_open_with().into()),
+            ("shortcut_change", l10n.get_shortcut_change().into()),
+            ("shortcut_press", l10n.get_shortcut_press().into()),
+            ("shortcut_use", l10n.get_shortcut_use().into()),
+            ("version_heading", l10n.get_version_heading().into()),
+            (
+                "version_updating_prefix",
+                l10n.get_version_updating_prefix().into(),
+            ),
+            ("version_try_again", l10n.get_version_try_again().into()),
+            (
+                "version_release_page",
+                l10n.get_version_release_page().into(),
+            ),
+            (
+                "version_update_prefix",
+                l10n.get_version_update_prefix().into(),
+            ),
+            ("version_patch_notes", l10n.get_version_patch_notes().into()),
+            ("version_check", l10n.get_version_check().into()),
+            ("version_auto_check", l10n.get_version_auto_check().into()),
+            (
+                "version_auto_check_desc",
+                l10n.get_version_auto_check_desc().into(),
+            ),
+            ("network_heading", l10n.get_network_heading().into()),
+            ("network_helper", l10n.get_network_helper().into()),
+            ("network_enabling", l10n.get_network_enabling().into()),
+            ("network_updating", l10n.get_network_updating().into()),
+            (
+                "network_not_installed",
+                l10n.get_network_not_installed().into(),
+            ),
+            ("network_out_of_date", l10n.get_network_out_of_date().into()),
+            ("network_running", l10n.get_network_running().into()),
+            ("network_enable", l10n.get_network_enable().into()),
+            ("menu_desc_theme", l10n.get_menu_desc_theme().into()),
+            ("menu_desc_language", l10n.get_menu_desc_language().into()),
+            ("menu_desc_shortcut", l10n.get_menu_desc_shortcut().into()),
+            (
+                "menu_desc_version_net",
+                l10n.get_menu_desc_version_net().into(),
+            ),
+            ("menu_desc_version", l10n.get_menu_desc_version().into()),
+            (
+                "menu_desc_update_prefix",
+                l10n.get_menu_desc_update_prefix().into(),
+            ),
+            (
+                "menu_desc_update_suffix",
+                l10n.get_menu_desc_update_suffix().into(),
+            ),
+            ("patch_notes_title", l10n.get_patch_notes_title().into()),
+            (
+                "patch_notes_new_suffix",
+                l10n.get_patch_notes_new_suffix().into(),
+            ),
+            (
+                "patch_notes_running_suffix",
+                l10n.get_patch_notes_running_suffix().into(),
+            ),
+            ("patch_notes_empty", l10n.get_patch_notes_empty().into()),
+            ("close", l10n.get_close().into()),
+            ("drive_label", l10n.get_drive_label().into()),
+            (
+                "disk_space_by_folder",
+                l10n.get_disk_space_by_folder().into(),
+            ),
+            ("disk_scan", l10n.get_disk_scan().into()),
+            ("disk_rescan", l10n.get_disk_rescan().into()),
+            ("disk_cancel", l10n.get_disk_cancel().into()),
+            ("disk_scan_as_admin", l10n.get_disk_scan_as_admin().into()),
+            (
+                "disk_not_scanned_yet",
+                l10n.get_disk_not_scanned_yet().into(),
+            ),
+            ("col_name", l10n.get_col_name().into()),
+            ("col_ram", l10n.get_col_ram().into()),
+            ("col_swap", l10n.get_col_swap().into()),
+            ("col_cache", l10n.get_col_cache().into()),
+            ("col_cpu", l10n.get_col_cpu().into()),
+            ("col_disk", l10n.get_col_disk().into()),
+            ("col_down", l10n.get_col_down().into()),
+            ("col_up", l10n.get_col_up().into()),
+            ("col_gpu", l10n.get_col_gpu().into()),
+            ("col_nvidia", l10n.get_col_nvidia().into()),
+            ("col_vram", l10n.get_col_vram().into()),
+            ("col_ram_about", l10n.get_col_ram_about().into()),
+            ("col_cpu_about", l10n.get_col_cpu_about().into()),
+            ("columns_label", l10n.get_columns_label().into()),
+            ("apps_label", l10n.get_apps_label().into()),
+            ("row_expanded", l10n.get_row_expanded().into()),
+            ("row_collapsed", l10n.get_row_collapsed().into()),
+            ("row_igpu_suffix", l10n.get_row_igpu_suffix().into()),
+            ("row_gpu_prefix", l10n.get_row_gpu_prefix().into()),
+            (
+                "row_nvidia_gpu_prefix",
+                l10n.get_row_nvidia_gpu_prefix().into(),
+            ),
+            ("search_placeholder", l10n.get_search_placeholder().into()),
+            ("clear_search", l10n.get_clear_search().into()),
+            ("end_prefix", l10n.get_end_prefix().into()),
+            ("kill_prefix", l10n.get_kill_prefix().into()),
+            ("end_tip_note", l10n.get_end_tip_note().into()),
+            ("kill_tip_note", l10n.get_kill_tip_note().into()),
+            ("pause", l10n.get_pause().into()),
+            ("resume", l10n.get_resume().into()),
+            ("pause_note", l10n.get_pause_note().into()),
+            ("resume_note", l10n.get_resume_note().into()),
+            ("paused_at_prefix", l10n.get_paused_at_prefix().into()),
+            ("paused_at_suffix", l10n.get_paused_at_suffix().into()),
+            ("kill_refused_prefix", l10n.get_kill_refused_prefix().into()),
+            ("unsplit_title", l10n.get_unsplit_title().into()),
+            ("unsplit_body", l10n.get_unsplit_body().into()),
+            ("warning_label", l10n.get_warning_label().into()),
+            ("confirm_end_prefix", l10n.get_confirm_end_prefix().into()),
+            ("confirm_kill_prefix", l10n.get_confirm_kill_prefix().into()),
+            (
+                "confirm_question_suffix",
+                l10n.get_confirm_question_suffix().into(),
+            ),
+            ("confirm_kill_body", l10n.get_confirm_kill_body().into()),
+            ("confirm_end_body", l10n.get_confirm_end_body().into()),
+            ("confirm_end_btn", l10n.get_confirm_end_btn().into()),
+            ("confirm_kill_btn", l10n.get_confirm_kill_btn().into()),
+            ("cancel", l10n.get_cancel().into()),
+        ]
+    }
+
+    #[test]
+    fn l10n_slint_defaults_match_english_population() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let l10n = ui.global::<L10n>();
+        assert!(!l10n.get_cjk(), "default L10n.cjk should be false");
+        let defaults = l10n_snapshot(&l10n);
+        populate_slint(&l10n, Language::En);
+        assert!(!l10n.get_cjk(), "English L10n.cjk should be false");
+        let populated = l10n_snapshot(&l10n);
+        for ((name, def), (_, pop)) in defaults.iter().zip(populated.iter()) {
+            assert_eq!(
+                def, pop,
+                "l10n.slint default for `{name}` drifted from populate_slint(Language::En)"
+            );
+        }
+    }
+
     #[test]
     fn detail_and_about_helpers_translate_in_chinese() {
         set(Language::En);
@@ -1016,7 +1358,7 @@ mod tests {
         assert_eq!(app_detail("2 groups"), "2 groups");
         assert_eq!(app_detail("· guide35"), "· guide35");
         assert_eq!(
-            process_about("shell · started Nov 29 18:40 · adb"),
+            process_about(Some("shell"), Some("Nov 29 18:40"), Some("adb")),
             "shell · started Nov 29 18:40 · adb"
         );
 
@@ -1025,16 +1367,25 @@ mod tests {
         assert_eq!(app_detail("2 groups"), "2 个分组");
         assert_eq!(app_detail("· guide35"), "· guide35");
         assert_eq!(
-            process_about("started 09:12 · ~/app"),
+            process_about(None, Some("09:12"), Some("~/app")),
             "启动于 09:12 · ~/app"
         );
         assert_eq!(
-            process_about("shell · started Nov 29 18:40 · adb"),
+            process_about(Some("shell"), Some("Nov 29 18:40"), Some("adb")),
             "shell · 启动于 11月29日 18:40 · adb"
         );
         assert_eq!(
-            process_about("started Dec 31 2026 23:58 · prog"),
+            process_about(None, Some("Dec 31 2026 23:58"), Some("prog")),
             "启动于 2026年12月31日 23:58 · prog"
+        );
+        // Command-line args containing literal " · started " are never rewritten.
+        assert_eq!(
+            process_about(
+                None,
+                Some("09:12"),
+                Some("echo 'foo · started Nov 29 18:40 · bar'")
+            ),
+            "启动于 09:12 · echo 'foo · started Nov 29 18:40 · bar'"
         );
         set(Language::En);
     }

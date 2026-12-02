@@ -3,6 +3,7 @@
 //! every package is checked against the release's SHA256SUMS before it replaces anything.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,7 +11,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::i18n;
+use crate::i18n::{self, Language};
 
 /// GitHub's API for the repository's releases.
 pub const API: &str = "https://api.github.com/repos/S-Sebb/SebWatch";
@@ -238,12 +239,10 @@ struct Asset {
 }
 
 impl Release {
-    fn parse(json: &str) -> Result<Release, String> {
-        let value: serde_json::Value = serde_json::from_str(json)
-            .map_err(|e| format!("GitHub's answer is unreadable: {e}"))?;
-        let tag = value["tag_name"]
-            .as_str()
-            .ok_or("GitHub's answer names no version")?;
+    fn parse(json: &str) -> Result<Release, Error> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| Error::UnreadableAnswer(Some(e.to_string())))?;
+        let tag = value["tag_name"].as_str().ok_or(Error::NoVersion)?;
         let assets = value["assets"]
             .as_array()
             .map(|assets| {
@@ -269,11 +268,11 @@ impl Release {
         })
     }
 
-    fn asset(&self, name: &str) -> Result<&Asset, String> {
+    fn asset(&self, name: &str) -> Result<&Asset, Error> {
         self.assets
             .iter()
             .find(|a| a.name == name)
-            .ok_or_else(|| format!("The release has no {name}."))
+            .ok_or_else(|| Error::MissingAsset(name.into()))
     }
 
     /// The package for `install`, by the names `scripts/package` gives them.
@@ -290,12 +289,12 @@ impl Release {
 }
 
 /// The latest published release, from `api` (`API`, or a folder of files in tests).
-pub fn latest(api: &str) -> Result<Release, String> {
+pub fn latest(api: &str) -> Result<Release, Error> {
     Release::parse(&fetch(&format!("{api}/releases/latest"))?)
 }
 
 /// The release of `version`, for the running version's patch notes.
-pub fn tagged(api: &str, version: &str) -> Result<Release, String> {
+pub fn tagged(api: &str, version: &str) -> Result<Release, Error> {
     Release::parse(&fetch(&format!("{api}/releases/tags/v{version}"))?)
 }
 
@@ -340,25 +339,15 @@ fn curl_reason(stderr: &[u8]) -> String {
     line.trim().to_string()
 }
 
-fn fetch(url: &str) -> Result<String, String> {
+fn fetch(url: &str) -> Result<String, Error> {
     let output = curl()
         .args(["--max-time", "30", url])
         .output()
-        .map_err(|e| format!("Can't run curl: {e}."))?;
+        .map_err(|e| Error::CurlStart(e.to_string()))?;
     if !output.status.success() {
-        let reason = curl_reason(&output.stderr);
-        return Err(match i18n::current() {
-            i18n::Language::En => format!("Can't reach GitHub ({reason})."),
-            i18n::Language::ZhCn => format!("无法连接 GitHub（{reason}）。"),
-        });
+        return Err(Error::ReachGitHub(curl_reason(&output.stderr)));
     }
-    String::from_utf8(output.stdout).map_err(|_| {
-        i18n::pick(
-            "GitHub's answer is unreadable.",
-            "无法解析 GitHub 返回的数据。",
-        )
-        .into()
-    })
+    String::from_utf8(output.stdout).map_err(|_| Error::UnreadableAnswer(None))
 }
 
 /// Reads `pipe` to its end on a thread of its own, so a full pipe never stalls the child.
@@ -378,14 +367,14 @@ fn download(
     asset: &Asset,
     file: &mut std::fs::File,
     progress: &dyn Fn(f32),
-) -> Result<String, String> {
+) -> Result<String, Error> {
     use std::io::Write;
     let mut child = curl()
         .arg(&asset.url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Can't run curl: {e}."))?;
+        .map_err(|e| Error::CurlStart(e.to_string()))?;
     let stderr = drain(child.stderr.take());
     let mut stdout = child.stdout.take().expect("piped");
     let mut hasher = Sha256::new();
@@ -412,18 +401,11 @@ fn download(
         let _ = child.kill();
     }
     drop(stdout);
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = child.wait().map_err(|e| Error::Raw(e.to_string()))?;
     let stderr = stderr.join().unwrap_or_default();
-    written.map_err(|e| match i18n::current() {
-        i18n::Language::En => format!("The download failed ({e})."),
-        i18n::Language::ZhCn => format!("下载失败（{e}）。"),
-    })?;
+    written.map_err(|e| Error::DownloadFailed(e.to_string()))?;
     if !status.success() {
-        let reason = curl_reason(&stderr);
-        return Err(match i18n::current() {
-            i18n::Language::En => format!("The download failed ({reason})."),
-            i18n::Language::ZhCn => format!("下载失败（{reason}）。"),
-        });
+        return Err(Error::DownloadFailed(curl_reason(&stderr)));
     }
     Ok(hex(&hasher.finalize()))
 }
@@ -441,16 +423,11 @@ fn listed(sums: &str, name: &str) -> Option<String> {
 }
 
 /// Whether `sha256` is the one the sums list for `name`.
-fn verify(sha256: &str, sums: &str, name: &str) -> Result<(), String> {
-    let expected =
-        listed(sums, name).ok_or_else(|| format!("The release's checksums don't list {name}."))?;
+fn verify(sha256: &str, sums: &str, name: &str) -> Result<(), Error> {
+    let expected = listed(sums, name).ok_or_else(|| Error::MissingChecksum(name.into()))?;
     match sha256 == expected {
         true => Ok(()),
-        false => Err(i18n::pick(
-            "The download didn't match its checksum, so nothing was changed.",
-            "下载文件的校验和不匹配，未作任何更改。",
-        )
-        .into()),
+        false => Err(Error::ChecksumMismatch),
     }
 }
 
@@ -465,18 +442,24 @@ fn unique(stem: &str) -> String {
 }
 
 /// A file only this process made: fails if `path` exists, so nobody else's file or link is used.
-fn create_new(path: &Path) -> Result<std::fs::File, String> {
+fn create_new(path: &Path) -> Result<std::fs::File, Error> {
     crate::platform::files::private_file(std::fs::OpenOptions::new().write(true).create_new(true))
         .open(path)
-        .map_err(|e| format!("Can't create {}: {e}.", path.display()))
+        .map_err(|e| Error::CreatePath {
+            path: path.to_path_buf(),
+            error: e.to_string(),
+        })
 }
 
 /// A folder only this user can enter, made new: fails if `path` exists, so a folder another user
 /// made first is never used to hold what root installs.
-fn create_private(path: &Path) -> Result<(), String> {
+fn create_private(path: &Path) -> Result<(), Error> {
     crate::platform::files::private_dir(&mut std::fs::DirBuilder::new())
         .create(path)
-        .map_err(|e| format!("Can't create {}: {e}.", path.display()))
+        .map_err(|e| Error::CreatePath {
+            path: path.to_path_buf(),
+            error: e.to_string(),
+        })
 }
 
 /// Where staged downloads wait, without creating it: on Linux the user's runtime folder or cache
@@ -499,10 +482,246 @@ fn staging_dir() -> Option<PathBuf> {
 }
 
 /// Where staged downloads wait, made if missing (a fresh user cache has no folder yet).
-fn staging_root() -> Result<PathBuf, String> {
-    let root = staging_dir().ok_or("No runtime or cache folder to download into.")?;
-    std::fs::create_dir_all(&root).map_err(|e| format!("Can't create {}: {e}.", root.display()))?;
+fn staging_root() -> Result<PathBuf, Error> {
+    let root = staging_dir().ok_or(Error::NoStagingDir)?;
+    std::fs::create_dir_all(&root).map_err(|e| Error::CreatePath {
+        path: root.clone(),
+        error: e.to_string(),
+    })?;
     Ok(root)
+}
+
+/// Structured update / release-check error so the Version section and Patch Notes dialog re-render
+/// cleanly in the active language without restarting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    CurlStart(String),
+    ReachGitHub(String),
+    UnreadableAnswer(Option<String>),
+    NoVersion,
+    MissingAsset(String),
+    DownloadFailed(String),
+    MissingChecksum(String),
+    ChecksumMismatch,
+    CreatePath {
+        path: PathBuf,
+        error: String,
+    },
+    NoStagingDir,
+    BuiltFromSource,
+    ReplacePath {
+        path: PathBuf,
+        error: String,
+    },
+    OpenPath {
+        path: PathBuf,
+        error: String,
+    },
+    ArchiveUnreadable(String),
+    ArchiveDuplicateEntries,
+    ArchiveDuplicateExe,
+    ArchiveInvalidExe,
+    ArchiveUnexpectedExe(String),
+    ArchiveMissingExe,
+    ArchiveExeTooLarge,
+    UnpackExe(String),
+    FinishWritingExe(String),
+    RemovePath {
+        path: PathBuf,
+        error: String,
+    },
+    MoveAside {
+        path: PathBuf,
+        error: String,
+    },
+    RestoreFailed {
+        path: PathBuf,
+        replace: String,
+        rollback: String,
+        old: PathBuf,
+    },
+    RunCommand {
+        program: String,
+        error: String,
+    },
+    PasswordRejected,
+    DnfFailed(String),
+    Raw(String),
+}
+
+impl Error {
+    pub fn message(&self) -> String {
+        match (self, i18n::current()) {
+            (Error::CurlStart(e), Language::En) => format!("Can't run curl: {e}."),
+            (Error::CurlStart(e), Language::ZhCn) => format!("无法运行 curl：{e}。"),
+            (Error::ReachGitHub(reason), Language::En) => format!("Can't reach GitHub ({reason})."),
+            (Error::ReachGitHub(reason), Language::ZhCn) => {
+                format!("无法连接 GitHub（{reason}）。")
+            }
+            (Error::UnreadableAnswer(None), Language::En) => {
+                "GitHub's answer is unreadable.".into()
+            }
+            (Error::UnreadableAnswer(None), Language::ZhCn) => {
+                "无法解析 GitHub 返回的数据。".into()
+            }
+            (Error::UnreadableAnswer(Some(e)), Language::En) => {
+                format!("GitHub's answer is unreadable: {e}")
+            }
+            (Error::UnreadableAnswer(Some(e)), Language::ZhCn) => {
+                format!("无法解析 GitHub 返回的数据：{e}")
+            }
+            (Error::NoVersion, Language::En) => "GitHub's answer names no version".into(),
+            (Error::NoVersion, Language::ZhCn) => "GitHub 返回的数据中未包含版本号".into(),
+            (Error::MissingAsset(name), Language::En) => format!("The release has no {name}."),
+            (Error::MissingAsset(name), Language::ZhCn) => format!("此版本中不包含 {name}。"),
+            (Error::DownloadFailed(reason), Language::En) => {
+                format!("The download failed ({reason}).")
+            }
+            (Error::DownloadFailed(reason), Language::ZhCn) => format!("下载失败（{reason}）。"),
+            (Error::MissingChecksum(name), Language::En) => {
+                format!("The release's checksums don't list {name}.")
+            }
+            (Error::MissingChecksum(name), Language::ZhCn) => {
+                format!("此版本的校验和列表中不包含 {name}。")
+            }
+            (Error::ChecksumMismatch, Language::En) => {
+                "The download didn't match its checksum, so nothing was changed.".into()
+            }
+            (Error::ChecksumMismatch, Language::ZhCn) => {
+                "下载文件的校验和不匹配，未作任何更改。".into()
+            }
+            (Error::CreatePath { path, error }, Language::En) => {
+                format!("Can't create {}: {error}.", path.display())
+            }
+            (Error::CreatePath { path, error }, Language::ZhCn) => {
+                format!("无法创建 {}：{error}。", path.display())
+            }
+            (Error::NoStagingDir, Language::En) => {
+                "No runtime or cache folder to download into.".into()
+            }
+            (Error::NoStagingDir, Language::ZhCn) => "找不到用于下载的运行时或缓存目录。".into(),
+            (Error::BuiltFromSource, Language::En) => "This copy was built from source.".into(),
+            (Error::BuiltFromSource, Language::ZhCn) => {
+                "当前版本由源代码构建，不支持自动更新。".into()
+            }
+            (Error::ReplacePath { path, error }, Language::En) => {
+                format!("Can't replace {}: {error}.", path.display())
+            }
+            (Error::ReplacePath { path, error }, Language::ZhCn) => {
+                format!("无法替换 {}：{error}。", path.display())
+            }
+            (Error::OpenPath { path, error }, Language::En) => {
+                format!("Can't open {}: {error}.", path.display())
+            }
+            (Error::OpenPath { path, error }, Language::ZhCn) => {
+                format!("无法打开 {}：{error}。", path.display())
+            }
+            (Error::ArchiveUnreadable(e), Language::En) => {
+                format!("The update archive is unreadable: {e}.")
+            }
+            (Error::ArchiveUnreadable(e), Language::ZhCn) => format!("无法读取更新压缩包：{e}。"),
+            (Error::ArchiveDuplicateEntries, Language::En) => {
+                "The update archive has duplicate entries.".into()
+            }
+            (Error::ArchiveDuplicateEntries, Language::ZhCn) => "更新压缩包包含重复条目。".into(),
+            (Error::ArchiveDuplicateExe, Language::En) => {
+                format!("The update archive has duplicate {PORTABLE_EXE} entries.")
+            }
+            (Error::ArchiveDuplicateExe, Language::ZhCn) => {
+                format!("更新压缩包包含重复的 {PORTABLE_EXE} 条目。")
+            }
+            (Error::ArchiveInvalidExe, Language::En) => {
+                format!("The update archive has an invalid {PORTABLE_EXE}.")
+            }
+            (Error::ArchiveInvalidExe, Language::ZhCn) => {
+                format!("更新压缩包中的 {PORTABLE_EXE} 无效。")
+            }
+            (Error::ArchiveUnexpectedExe(name), Language::En) => {
+                format!("The update archive has an unexpected executable: {name}.")
+            }
+            (Error::ArchiveUnexpectedExe(name), Language::ZhCn) => {
+                format!("更新压缩包包含意外的可执行文件：{name}。")
+            }
+            (Error::ArchiveMissingExe, Language::En) => {
+                format!("The update archive has no {PORTABLE_EXE}.")
+            }
+            (Error::ArchiveMissingExe, Language::ZhCn) => {
+                format!("更新压缩包中缺少 {PORTABLE_EXE}。")
+            }
+            (Error::ArchiveExeTooLarge, Language::En) => {
+                format!("{PORTABLE_EXE} in the update archive is too large.")
+            }
+            (Error::ArchiveExeTooLarge, Language::ZhCn) => {
+                format!("更新压缩包中的 {PORTABLE_EXE} 体积过大。")
+            }
+            (Error::UnpackExe(e), Language::En) => format!("Can't unpack {PORTABLE_EXE}: {e}."),
+            (Error::UnpackExe(e), Language::ZhCn) => format!("无法解压 {PORTABLE_EXE}：{e}。"),
+            (Error::FinishWritingExe(e), Language::En) => {
+                format!("Can't finish writing {PORTABLE_EXE}: {e}.")
+            }
+            (Error::FinishWritingExe(e), Language::ZhCn) => {
+                format!("无法完成写入 {PORTABLE_EXE}：{e}。")
+            }
+            (Error::RemovePath { path, error }, Language::En) => {
+                format!("Can't remove {}: {error}.", path.display())
+            }
+            (Error::RemovePath { path, error }, Language::ZhCn) => {
+                format!("无法删除 {}：{error}。", path.display())
+            }
+            (Error::MoveAside { path, error }, Language::En) => {
+                format!("Can't move {} aside: {error}.", path.display())
+            }
+            (Error::MoveAside { path, error }, Language::ZhCn) => {
+                format!("无法移开 {}：{error}。", path.display())
+            }
+            (
+                Error::RestoreFailed {
+                    path,
+                    replace,
+                    rollback,
+                    old,
+                },
+                Language::En,
+            ) => format!(
+                "Can't replace {} ({replace}) and couldn't restore it ({rollback}); \
+                 the previous copy is at {}.",
+                path.display(),
+                old.display()
+            ),
+            (
+                Error::RestoreFailed {
+                    path,
+                    replace,
+                    rollback,
+                    old,
+                },
+                Language::ZhCn,
+            ) => format!(
+                "无法替换 {}（{replace}），且未能恢复原文件（{rollback}）；旧版本位于 {}。",
+                path.display(),
+                old.display()
+            ),
+            (Error::RunCommand { program, error }, Language::En) => {
+                format!("Can't run {program}: {error}.")
+            }
+            (Error::RunCommand { program, error }, Language::ZhCn) => {
+                format!("无法运行 {program}：{error}。")
+            }
+            (Error::PasswordRejected, Language::En) => {
+                "The password wasn't accepted, so nothing was changed.".into()
+            }
+            (Error::PasswordRejected, Language::ZhCn) => "密码未通过验证，未作任何更改。".into(),
+            (Error::DnfFailed(line), Language::En) => format!("dnf couldn't install it: {line}."),
+            (Error::DnfFailed(line), Language::ZhCn) => format!("dnf 无法安装更新：{line}。"),
+            (Error::Raw(raw), _) => raw.clone(),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
 }
 
 /// Where an update is.
@@ -519,11 +738,11 @@ pub enum Step {
 pub enum Failure {
     /// The password prompt was dismissed: nothing to report.
     Cancelled,
-    Failed(String),
+    Failed(Error),
 }
 
-impl From<String> for Failure {
-    fn from(why: String) -> Failure {
+impl From<Error> for Failure {
+    fn from(why: Error) -> Failure {
         Failure::Failed(why)
     }
 }
@@ -579,9 +798,7 @@ pub fn install(
     pkexec: &[&str],
     progress: &dyn Fn(Step),
 ) -> Result<After, Failure> {
-    let name = release
-        .package(install)
-        .ok_or_else(|| "This copy was built from source.".to_string())?;
+    let name = release.package(install).ok_or(Error::BuiltFromSource)?;
     let asset = release.asset(&name)?;
     let sums = fetch(&release.asset(SUMS)?.url)?;
     let downloading = |done| progress(Step::Downloading(done));
@@ -596,7 +813,10 @@ pub fn install(
                 .and_then(|()| {
                     crate::platform::files::make_executable(&file)
                         .and_then(|()| std::fs::rename(&part, running))
-                        .map_err(|e| format!("Can't replace {}: {e}.", running.display()))
+                        .map_err(|e| Error::ReplacePath {
+                            path: running.clone(),
+                            error: e.to_string(),
+                        })
                 });
             if swapped.is_err() {
                 let _ = std::fs::remove_file(&part);
@@ -657,73 +877,63 @@ fn install_portable(
 /// Extracts top-level `sebwatch.exe` from the verified zip into a new file at `dest`. Rejects any
 /// archive missing that exact entry, containing duplicate or unexpected `.exe` entries, or
 /// exceeding [`MAX_EXE_BYTES`].
-fn extract_portable_exe(zip_path: &Path, dest: &Path) -> Result<(), String> {
+fn extract_portable_exe(zip_path: &Path, dest: &Path) -> Result<(), Error> {
     extract_portable_exe_limited(zip_path, dest, MAX_EXE_BYTES)
 }
 
-fn extract_portable_exe_limited(
-    zip_path: &Path,
-    dest: &Path,
-    max_bytes: u64,
-) -> Result<(), String> {
-    let file = std::fs::File::open(zip_path)
-        .map_err(|e| format!("Can't open {}: {e}.", zip_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| format!("The update archive is unreadable: {e}."))?;
+fn extract_portable_exe_limited(zip_path: &Path, dest: &Path, max_bytes: u64) -> Result<(), Error> {
+    let file = std::fs::File::open(zip_path).map_err(|e| Error::OpenPath {
+        path: zip_path.to_path_buf(),
+        error: e.to_string(),
+    })?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| Error::ArchiveUnreadable(e.to_string()))?;
     if archive.has_duplicate_names() {
-        return Err("The update archive has duplicate entries.".into());
+        return Err(Error::ArchiveDuplicateEntries);
     }
     let mut found = None;
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
-            .map_err(|e| format!("The update archive is unreadable: {e}."))?;
+            .map_err(|e| Error::ArchiveUnreadable(e.to_string()))?;
         let name = entry
             .name()
-            .map_err(|e| format!("The update archive is unreadable: {e}."))?;
+            .map_err(|e| Error::ArchiveUnreadable(e.to_string()))?;
         if name.eq_ignore_ascii_case(PORTABLE_EXE) {
             if found.is_some() {
-                return Err(format!(
-                    "The update archive has duplicate {PORTABLE_EXE} entries."
-                ));
+                return Err(Error::ArchiveDuplicateExe);
             }
             if name != PORTABLE_EXE
                 || !entry.is_file()
                 || entry.enclosed_name().as_deref() != Some(Path::new(PORTABLE_EXE))
             {
-                return Err(format!("The update archive has an invalid {PORTABLE_EXE}."));
+                return Err(Error::ArchiveInvalidExe);
             }
             found = Some(i);
         } else if name.to_ascii_lowercase().ends_with(".exe") {
-            return Err(format!(
-                "The update archive has an unexpected executable: {name}."
-            ));
+            return Err(Error::ArchiveUnexpectedExe(name.into()));
         }
     }
     let Some(index) = found else {
-        return Err(format!("The update archive has no {PORTABLE_EXE}."));
+        return Err(Error::ArchiveMissingExe);
     };
     let entry = archive
         .by_index(index)
-        .map_err(|e| format!("The update archive is unreadable: {e}."))?;
+        .map_err(|e| Error::ArchiveUnreadable(e.to_string()))?;
     if entry.size() > max_bytes {
-        return Err(format!(
-            "{PORTABLE_EXE} in the update archive is too large."
-        ));
+        return Err(Error::ArchiveExeTooLarge);
     }
-    let written = (|| -> Result<(), String> {
+    let written = (|| -> Result<(), Error> {
         let mut out = create_new(dest)?;
         let copied = std::io::copy(&mut entry.take(max_bytes.saturating_add(1)), &mut out)
-            .map_err(|e| format!("Can't unpack {PORTABLE_EXE}: {e}."))?;
+            .map_err(|e| Error::UnpackExe(e.to_string()))?;
         if copied > max_bytes {
-            return Err(format!(
-                "{PORTABLE_EXE} in the update archive is too large."
-            ));
+            return Err(Error::ArchiveExeTooLarge);
         }
         crate::platform::files::make_executable(&out)
-            .map_err(|e| format!("Can't unpack {PORTABLE_EXE}: {e}."))?;
+            .map_err(|e| Error::UnpackExe(e.to_string()))?;
         out.sync_all()
-            .map_err(|e| format!("Can't finish writing {PORTABLE_EXE}: {e}."))?;
+            .map_err(|e| Error::FinishWritingExe(e.to_string()))?;
         Ok(())
     })();
     if written.is_err() {
@@ -735,27 +945,32 @@ fn extract_portable_exe_limited(
 /// Replaces `running` with `staged` on the same filesystem: moves `running` to
 /// `<running>.sebwatch-old` first (Windows allows renaming a running exe, not overwriting it),
 /// then moves `staged` into place, rolling back if the second rename fails.
-fn swap_portable(running: &Path, staged: &Path) -> Result<(), String> {
+fn swap_portable(running: &Path, staged: &Path) -> Result<(), Error> {
     let old = old_path(running);
     if let Err(e) = std::fs::remove_file(&old)
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        return Err(format!("Can't remove {}: {e}.", old.display()));
+        return Err(Error::RemovePath {
+            path: old,
+            error: e.to_string(),
+        });
     }
-    std::fs::rename(running, &old)
-        .map_err(|e| format!("Can't move {} aside: {e}.", running.display()))?;
+    std::fs::rename(running, &old).map_err(|e| Error::MoveAside {
+        path: running.to_path_buf(),
+        error: e.to_string(),
+    })?;
     if let Err(replace_err) = std::fs::rename(staged, running) {
         return match std::fs::rename(&old, running) {
-            Ok(()) => Err(format!(
-                "Can't replace {}: {replace_err}.",
-                running.display()
-            )),
-            Err(rollback_err) => Err(format!(
-                "Can't replace {} ({replace_err}) and couldn't restore it ({rollback_err}); \
-                 the previous copy is at {}.",
-                running.display(),
-                old.display()
-            )),
+            Ok(()) => Err(Error::ReplacePath {
+                path: running.to_path_buf(),
+                error: replace_err.to_string(),
+            }),
+            Err(rollback_err) => Err(Error::RestoreFailed {
+                path: running.to_path_buf(),
+                replace: replace_err.to_string(),
+                rollback: rollback_err.to_string(),
+                old,
+            }),
         };
     }
     Ok(())
@@ -812,7 +1027,10 @@ fn dnf(file: &Path, pkexec: &[&str], progress: &dyn Fn(Step)) -> Result<(), Fail
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Can't run {}: {e}.", pkexec[0]))?;
+        .map_err(|e| Error::RunCommand {
+            program: pkexec[0].into(),
+            error: e.to_string(),
+        })?;
     let stderr = drain(child.stderr.take());
     // dnf's first line comes once the password is in.
     let mut stdout = child.stdout.take().expect("piped");
@@ -821,7 +1039,7 @@ fn dnf(file: &Path, pkexec: &[&str], progress: &dyn Fn(Step)) -> Result<(), Fail
         progress(Step::Installing);
     }
     let _ = std::io::copy(&mut stdout, &mut std::io::sink());
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = child.wait().map_err(|e| Error::Raw(e.to_string()))?;
     let stderr = stderr.join().unwrap_or_default();
     let err = String::from_utf8_lossy(&stderr);
     match status.code() {
@@ -829,18 +1047,17 @@ fn dnf(file: &Path, pkexec: &[&str], progress: &dyn Fn(Step)) -> Result<(), Fail
         // pkexec: 126 when the prompt was dismissed.
         Some(126) => Err(Failure::Cancelled),
         // pkexec's 127, not dnf's own: not authorised, or no prompt to ask with.
-        Some(127) if err.contains("Not authorized") => Err(Failure::Failed(
-            "The password wasn't accepted, so nothing was changed.".into(),
-        )),
+        Some(127) if err.contains("Not authorized") => {
+            Err(Failure::Failed(Error::PasswordRejected))
+        }
         _ => {
             let line = err
                 .lines()
                 .rev()
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("dnf failed");
-            Err(Failure::Failed(format!(
-                "dnf couldn't install it: {}.",
-                line.trim().trim_end_matches('.')
+            Err(Failure::Failed(Error::DnfFailed(
+                line.trim().trim_end_matches('.').into(),
             )))
         }
     }
@@ -1456,12 +1673,7 @@ mod tests {
             PKEXEC,
             &|_| {},
         );
-        assert_eq!(
-            err,
-            Err(Failure::Failed(
-                "The download didn't match its checksum, so nothing was changed.".into()
-            ))
-        );
+        assert_eq!(err, Err(Failure::Failed(Error::ChecksumMismatch)));
         assert_eq!(std::fs::read(&running).unwrap(), b"MZ-orig");
         assert!(!old_path(&running).exists());
         assert_eq!(std::fs::read_dir(&app_dir).unwrap().count(), 1);
@@ -1516,10 +1728,13 @@ mod tests {
                 &|_| {},
             );
             match err {
-                Err(Failure::Failed(msg)) => assert!(
-                    msg.contains(expected_sub),
-                    "{tag}: expected '{expected_sub}' in '{msg}'"
-                ),
+                Err(Failure::Failed(why)) => {
+                    let msg = why.message();
+                    assert!(
+                        msg.contains(expected_sub),
+                        "{tag}: expected '{expected_sub}' in '{msg}'"
+                    );
+                }
                 other => panic!("{tag}: expected Failed, got {other:?}"),
             }
             assert_eq!(std::fs::read(&running).unwrap(), b"MZ-orig", "{tag}");
@@ -1538,7 +1753,7 @@ mod tests {
         std::fs::write(&zip_path, archive).unwrap();
 
         let err = extract_portable_exe_limited(&zip_path, &dest, 32).unwrap_err();
-        assert!(err.contains("too large"), "{err}");
+        assert!(err.message().contains("too large"), "{err}");
         assert!(!dest.exists());
 
         // Exact cap succeeds.
@@ -1640,24 +1855,14 @@ mod tests {
             PKEXEC,
             &|_| {},
         );
-        assert_eq!(
-            err,
-            Err(Failure::Failed(
-                "The download didn't match its checksum, so nothing was changed.".into()
-            ))
-        );
+        assert_eq!(err, Err(Failure::Failed(Error::ChecksumMismatch)));
         // Dedicated staging root check (immune to concurrent tests touching the shared root).
         let isolated_stage = fake_bad.dir.join("stage");
         std::fs::create_dir_all(&isolated_stage).unwrap();
         let asset = release_bad.asset(name).unwrap();
         let bad_sums = fetch(&release_bad.asset(SUMS).unwrap().url).unwrap();
         let err = stage_msi_in(&installed, asset, name, &bad_sums, &|_| {}, &isolated_stage);
-        assert_eq!(
-            err,
-            Err(Failure::Failed(
-                "The download didn't match its checksum, so nothing was changed.".into()
-            ))
-        );
+        assert_eq!(err, Err(Failure::Failed(Error::ChecksumMismatch)));
         assert_eq!(std::fs::read_dir(&isolated_stage).unwrap().count(), 0);
     }
 
@@ -1803,12 +2008,7 @@ mod tests {
             let release = latest(&fake.api()).unwrap();
             let file = running(&fake);
             let failed = install(&release, &Install::AppImage(file.clone()), PKEXEC, &|_| {});
-            assert_eq!(
-                failed,
-                Err(Failure::Failed(
-                    "The download didn't match its checksum, so nothing was changed.".into()
-                ))
-            );
+            assert_eq!(failed, Err(Failure::Failed(Error::ChecksumMismatch)));
             assert_eq!(std::fs::read(&file).unwrap(), b"#!/bin/sh\necho 0.2.1\n");
             assert_eq!(
                 std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
@@ -1878,14 +2078,12 @@ mod tests {
             std::fs::write(fake.dir.join("pkexec"), pkexec).unwrap();
             assert_eq!(
                 install(&release, &Install::Rpm, &stub, &|_| {}),
-                Err(Failure::Failed(
-                    "The password wasn't accepted, so nothing was changed.".into()
-                ))
+                Err(Failure::Failed(Error::PasswordRejected))
             );
             std::fs::write(fake.dir.join("pkexec"), "echo 'No match' >&2\nexit 127").unwrap();
             assert_eq!(
                 install(&release, &Install::Rpm, &stub, &|_| {}),
-                Err(Failure::Failed("dnf couldn't install it: No match.".into()))
+                Err(Failure::Failed(Error::DnfFailed("No match".into())))
             );
         }
 
@@ -1926,7 +2124,7 @@ mod tests {
                 .expect("dnf stalled");
             assert_eq!(
                 result,
-                Err(Failure::Failed("dnf couldn't install it: done.".into()))
+                Err(Failure::Failed(Error::DnfFailed("done".into())))
             );
             std::fs::remove_dir_all(&dir).unwrap();
         }

@@ -153,7 +153,7 @@ def actions(node):
         return node.queryAction().nActions
     except (GLib.Error, NotImplementedError):
         return 0
-inert = {"Free", "Free swap", "File cache", "Zswap pool", "Closed apps (cache)",
+inert = {"Free", "Free swap", "File cache/available", "Zswap pool", "Closed apps (cache)",
          "Kernel, drivers and unattributed", "Driver and other", "Used swap"}
 acting = {s["name"] for s in segments if actions(s["node"])}
 check("only bar sections a click acts on offer an action", acting and not acting & inert,
@@ -314,15 +314,37 @@ time.sleep(1)
 dump()
 check("Resume", "Pause" in buttons(), f"buttons {sorted(buttons())}")
 
-# The menu opened through AT-SPI: its items are radio buttons, the current theme checked.
+# The menu opened through AT-SPI: Theme and Language are separate radio groups, one checked each.
 button[0]["node"].queryAction().doAction(0)
 time.sleep(1)
 dump()
-items = [n for n in nodes if n["role"] == "radio button"]
-names = [i["name"] for i in items]
-checked = [i["name"] for i in items if "checked" in i["states"]]
-check("menu items", names == ["System", "Light", "Dark", "SebChat"] and len(checked) == 1,
-      f"items {names}, checked {checked}")
+def radios_in(group_name):
+    group = next((n["node"] for n in nodes if n["role"] == "panel" and n["name"] == group_name), None)
+    if group is None:
+        return []
+    found = []
+    def collect(node):
+        for child in node:
+            try:
+                if child.getRoleName() == "radio button":
+                    states = child.getState()
+                    found.append(dict(name=child.name, checked=states.contains(pyatspi.STATE_CHECKED)))
+                else:
+                    collect(child)
+            except GLib.Error:
+                pass
+    collect(group)
+    return found
+theme_items = radios_in("Theme")
+theme_names = [i["name"] for i in theme_items]
+theme_checked = [i["name"] for i in theme_items if i["checked"]]
+check("menu Theme items", theme_names == ["System", "Light", "Dark", "SebChat"] and len(theme_checked) == 1,
+      f"items {theme_names}, checked {theme_checked}")
+lang_items = radios_in("Language")
+lang_names = [i["name"] for i in lang_items]
+lang_checked = [i["name"] for i in lang_items if i["checked"]]
+check("menu Language items", lang_names == ["System", "English", "简体中文"] and len(lang_checked) == 1,
+      f"items {lang_names}, checked {lang_checked}")
 # #97: the Version section's items, whether or not an update is out, and its switch.
 version = {n["name"] for n in nodes if n["role"] == "button"}
 switch = [n for n in nodes if n["name"] == "Check automatically"]

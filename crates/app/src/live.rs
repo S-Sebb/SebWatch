@@ -438,18 +438,17 @@ impl Reader {
         (rates, cpu.map(|c| c as f32), disk)
     }
 
-    /// A process's details line: "<user> · started <when> · <command line>", the user only when
-    /// not this one, the home folder as `~`. A kernel thread has no command line.
-    fn about(&mut self, p: &ProcessRow) -> String {
-        let mut parts = Vec::new();
-        parts.extend(self.host.owner(p));
-        if let Some(at) = self.host.started_at(p) {
-            parts.push(format!("started {}", crate::clock::started(at as i64)));
+    /// A process's structured details: its user when not this one, its start time and its command
+    /// line with the home folder as `~`. A kernel thread has no command line.
+    fn about(&mut self, p: &ProcessRow) -> crate::model::ProcessAbout {
+        crate::model::ProcessAbout {
+            owner: self.host.owner(p),
+            started: self
+                .host
+                .started_at(p)
+                .map(|at| crate::clock::started(at as i64)),
+            args: (!p.args.is_empty()).then(|| home_as_tilde(&p.args, &self.home)),
         }
-        if !p.args.is_empty() {
-            parts.push(home_as_tilde(&p.args, &self.home));
-        }
-        parts.join(" · ")
     }
 
     /// First startup reading: defers slow optional counter/device initializations (Windows PDH
@@ -584,7 +583,7 @@ impl Reader {
                             name: group.group.name().into(),
                             detail: String::new(),
                             start: 0,
-                            about: String::new(),
+                            about: crate::model::ProcessAbout::default(),
                             ram: Some(group.ram),
                             swap: Some(group.swap),
                             cpu: group.cpu_cores as f32,

@@ -36,8 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
-use crate::ending::Endable;
-use crate::i18n;
+use crate::ending::{EndError, Endable};
 
 #[cfg(test)]
 const SYSTEM_PROCESS: &str = "System process";
@@ -45,29 +44,6 @@ const SYSTEM_PROCESS: &str = "System process";
 const OTHER_USER: &str = "Another user's";
 #[cfg(test)]
 const EXITED: &str = "Nothing to end: it has exited.";
-
-fn system_process() -> &'static str {
-    i18n::pick("System process", "系统进程")
-}
-fn other_user() -> &'static str {
-    i18n::pick("Another user's", "属于其他用户")
-}
-fn needs_admin() -> &'static str {
-    i18n::pick("Needs admin", "需要管理员权限")
-}
-fn no_window() -> &'static str {
-    i18n::pick("No window", "没有窗口")
-}
-// Shared with Linux, so both say the same.
-fn exited() -> &'static str {
-    i18n::pick("Nothing to end: it has exited.", "无法结束：进程已退出。")
-}
-fn empty() -> &'static str {
-    i18n::pick(
-        "Nothing to end: no process runs in it.",
-        "无法结束：其中没有运行中的进程。",
-    )
-}
 
 /// Refused: Windows can't run without them (ending one stops the PC with a blue screen), or,
 /// for the window manager, restarts it at once under an account of its own.
@@ -103,7 +79,7 @@ pub struct Plan {
     /// What Kill terminated beyond `processes`, held until they have gone.
     chased: RefCell<Vec<Process>>,
     /// Why Kill can't where End can: a service's process is the system's.
-    kill_refused: Option<&'static str>,
+    kill_refused: Option<EndError>,
     /// Part of the desktop (Explorer, the shell host): End asks first.
     pub desktop: bool,
 }
@@ -116,8 +92,8 @@ struct Process {
 
 impl Plan {
     /// Why Kill can't where End can, for the menu.
-    pub fn kill_refused(&self) -> Option<&str> {
-        self.kill_refused
+    pub fn kill_refused(&self) -> Option<String> {
+        self.kill_refused.as_ref().map(EndError::message)
     }
 }
 
@@ -148,9 +124,9 @@ impl System {
     }
 
     /// What End and Kill would act on, or why there is nothing to.
-    pub fn plan(&self, what: &Endable) -> Result<Plan, String> {
+    pub fn plan(&self, what: &Endable) -> Result<Plan, EndError> {
         if let Endable::Nothing(why) = what {
-            return Err(why.clone());
+            return Err(EndError::Other(why.clone()));
         }
         self.refresh();
         let host = self.host.borrow();
@@ -162,7 +138,7 @@ impl System {
                 let p = table
                     .iter()
                     .find(|p| p.pid == *pid && p.create_time == *start);
-                (vec![p.ok_or_else(exited)?], &[])
+                (vec![p.ok_or(EndError::Exited)?], &[])
             }
             Endable::Groups(groups) => {
                 let pids: HashSet<u32> = groups.iter().flat_map(|g| host.pids(g)).collect();
@@ -172,7 +148,7 @@ impl System {
             Endable::Nothing(_) => unreachable!(),
         };
         if members.iter().any(|p| critical(p)) {
-            return Err(system_process().into());
+            return Err(EndError::SystemProcess);
         }
         members.sort_by_key(|p| std::cmp::Reverse(p.create_time));
 
@@ -198,22 +174,22 @@ impl System {
                 for service in running.get(&p.pid).into_iter().flatten() {
                     match service_handle(&service.name, SERVICE_STOP) {
                         Some(_) => services.push(service.name.clone()),
-                        None => refusal = Some(needs_admin()),
+                        None => refusal = Some(EndError::NeedsAdmin),
                     }
                 }
             }
         }
         if processes.is_empty() && services.is_empty() {
             return Err(match (refusal, what) {
-                (Some(why), _) => why.into(),
-                (None, Endable::Process { .. }) => exited().into(),
-                _ => empty().into(),
+                (Some(why), _) => why,
+                (None, Endable::Process { .. }) => EndError::Exited,
+                _ => EndError::Empty,
             });
         }
         Ok(Plan {
             chase: !groups.is_empty(),
             existed: table.iter().map(|p| (p.pid, p.create_time)).collect(),
-            kill_refused: processes.is_empty().then(other_user),
+            kill_refused: processes.is_empty().then_some(EndError::OtherUser),
             services,
             processes,
             chased: RefCell::new(Vec::new()),
@@ -225,7 +201,7 @@ impl System {
 
     /// Asks it to stop: its services stopped, its windows closed. "No window" when neither
     /// was asked.
-    pub fn end(&self, plan: &Plan) -> Result<(), String> {
+    pub fn end(&self, plan: &Plan) -> Result<(), EndError> {
         let mut failed = None;
         let mut asked = false;
         for name in &plan.services {
@@ -242,15 +218,15 @@ impl System {
         match (failed, asked) {
             (Some(why), _) => Err(why),
             (None, true) => Ok(()),
-            (None, false) => Err(no_window().into()),
+            (None, false) => Err(EndError::NoWindow),
         }
     }
 
     /// Stops it at once: every process terminated, then for an app the children they start
     /// meanwhile, for up to [`KILL_CHASE`].
-    pub fn kill(&self, plan: &Plan) -> Result<(), String> {
-        if let Some(why) = plan.kill_refused {
-            return Err(why.into());
+    pub fn kill(&self, plan: &Plan) -> Result<(), EndError> {
+        if let Some(why) = &plan.kill_refused {
+            return Err(why.clone());
         }
         let mut failed = None;
         for p in &plan.processes {
@@ -319,7 +295,7 @@ impl System {
 
     /// A handle to end `p` with, or why it isn't ours to end. `session` is ours, to tell an
     /// elevated process of ours from another user's where its token can't be read.
-    fn open(&self, p: &NtProcess, session: Option<u32>) -> Result<OwnedHandle, &'static str> {
+    fn open(&self, p: &NtProcess, session: Option<u32>) -> Result<OwnedHandle, EndError> {
         let query = open(p.pid, PROCESS_QUERY_LIMITED_INFORMATION);
         let owner = query.as_ref().and_then(|h| token_user(h.as_raw_handle()));
         let mine = match (&owner, &self.user) {
@@ -329,13 +305,13 @@ impl System {
         // A token this user can't read is an elevated process's in this session, another
         // user's elsewhere.
         if !mine.unwrap_or(p.session != 0 && Some(p.session) == session) {
-            return Err(other_user());
+            return Err(EndError::OtherUser);
         }
         let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
-        let handle = open(p.pid, access).ok_or_else(needs_admin)?;
+        let handle = open(p.pid, access).ok_or(EndError::NeedsAdmin)?;
         // The PID may have been reused since the table was read.
         if created(&handle) != Some(p.create_time) {
-            return Err(exited());
+            return Err(EndError::Exited);
         }
         Ok(handle)
     }
@@ -503,7 +479,7 @@ fn class_name(window: HWND) -> String {
     String::from_utf16_lossy(&class[..len.max(0) as usize])
 }
 
-fn terminate(process: &OwnedHandle) -> Result<(), String> {
+fn terminate(process: &OwnedHandle) -> Result<(), EndError> {
     // SAFETY: a handle opened with PROCESS_TERMINATE.
     if unsafe { TerminateProcess(process.as_raw_handle(), 1) } != 0 {
         return Ok(());
@@ -542,8 +518,8 @@ fn service_handle(name: &str, access: u32) -> Option<Service> {
 }
 
 /// Asks the service to stop; one stopped already is fine.
-fn stop_service(name: &str) -> Result<(), String> {
-    let service = service_handle(name, SERVICE_STOP).ok_or_else(needs_admin)?;
+fn stop_service(name: &str) -> Result<(), EndError> {
+    let service = service_handle(name, SERVICE_STOP).ok_or(EndError::NeedsAdmin)?;
     // SAFETY: plain data, filled by the call.
     let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
     // SAFETY: an open service handle and a status to fill.
@@ -569,15 +545,13 @@ fn service_running(name: &str) -> bool {
 }
 
 /// A failure in a few words.
-fn reason(error: &io::Error) -> String {
+fn reason(error: &io::Error) -> EndError {
     let code = error.raw_os_error().unwrap_or_default() as u32;
     match code {
-        ERROR_ACCESS_DENIED => i18n::pick("Access denied", "拒绝访问").into(),
-        ERROR_DEPENDENT_SERVICES_RUNNING => {
-            i18n::pick("Other services need it", "其他服务依赖此项").into()
-        }
-        ERROR_SERVICE_CANNOT_ACCEPT_CTRL => i18n::pick("Busy", "正忙").into(),
-        _ => i18n::win_error_code(code),
+        ERROR_ACCESS_DENIED => EndError::AccessDenied,
+        ERROR_DEPENDENT_SERVICES_RUNNING => EndError::DependentServices,
+        ERROR_SERVICE_CANNOT_ACCEPT_CTRL => EndError::Busy,
+        _ => EndError::WinError(code),
     }
 }
 
@@ -766,7 +740,7 @@ mod tests {
 
     #[test]
     fn failures_read_in_a_few_words() {
-        let error = |code: u32| reason(&io::Error::from_raw_os_error(code as i32));
+        let error = |code: u32| reason(&io::Error::from_raw_os_error(code as i32)).message();
         assert_eq!(error(ERROR_ACCESS_DENIED), "Access denied");
         assert_eq!(
             error(ERROR_DEPENDENT_SERVICES_RUNNING),
@@ -779,7 +753,7 @@ mod tests {
     #[test]
     fn refuses_system_and_other_users_processes() {
         let system = System::new();
-        let refused = |what| system.plan(&what).err();
+        let refused = |what| system.plan(&what).err().map(|e| e.message());
         let table = ntprocess::read().unwrap();
         let named = |name: &str| table.iter().find(|p| p.name.eq_ignore_ascii_case(name));
         let process = |p: &NtProcess| Endable::Process {
@@ -846,7 +820,7 @@ mod tests {
             })
             .unwrap();
         assert!(!plan.desktop);
-        assert_eq!(system.end(&plan).unwrap_err(), no_window());
+        assert_eq!(system.end(&plan).unwrap_err(), EndError::NoWindow);
         system.kill(&plan).unwrap();
         assert!(gone(&system, &plan), "the child survived Kill");
 
@@ -882,7 +856,7 @@ mod tests {
         let pid = app.launch("spawner");
         let group = group(&system, &app, pid, 3);
         let plan = system.plan(&Endable::Groups(vec![group])).unwrap();
-        assert_eq!(system.end(&plan).unwrap_err(), no_window());
+        assert_eq!(system.end(&plan).unwrap_err(), EndError::NoWindow);
         // Children it starts after the plan, which only the chase finds.
         std::thread::sleep(Duration::from_millis(200));
         system.kill(&plan).unwrap();

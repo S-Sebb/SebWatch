@@ -9,8 +9,7 @@ use std::path::{Path, PathBuf};
 
 use sebwatch_core::linux::{CGROUP_ROOT, PROC_ROOT};
 
-use crate::ending::Endable;
-use crate::i18n;
+use crate::ending::{EndError, Endable};
 
 #[derive(Debug, PartialEq)]
 pub enum Target {
@@ -31,7 +30,7 @@ pub struct Plan {
 
 impl Plan {
     /// Why Kill can't where End can: never on Linux.
-    pub fn kill_refused(&self) -> Option<&str> {
+    pub fn kill_refused(&self) -> Option<String> {
         None
     }
 }
@@ -54,14 +53,11 @@ impl System {
     }
 
     /// What End and Kill would act on, or why there is nothing to.
-    pub fn plan(&self, what: &Endable) -> Result<Plan, String> {
+    pub fn plan(&self, what: &Endable) -> Result<Plan, EndError> {
         match what {
-            Endable::Nothing(why) => Err(why.clone()),
+            Endable::Nothing(why) => Err(EndError::Other(why.clone())),
             Endable::Process { pid, .. } => {
-                let owner = self.owner(*pid).ok_or_else(|| {
-                    i18n::pick("Nothing to end: it has exited.", "无法结束：进程已退出。")
-                        .to_string()
-                })?;
+                let owner = self.owner(*pid).ok_or(EndError::Exited)?;
                 if owner != self.uid {
                     return Err(refusal(owner));
                 }
@@ -75,11 +71,7 @@ impl System {
                 let mut others = None;
                 for group in groups.iter().map(|g| Path::new(g.as_os_str())) {
                     if group.ends_with(format!("{}/init.scope", self.manager())) {
-                        return Err(i18n::pick(
-                            "Nothing to end: this is the systemd that runs your session.",
-                            "无法结束：这是运行当前会话的 systemd 进程。",
-                        )
-                        .into());
+                        return Err(EndError::SessionSystemd);
                     }
                     if let Some(name) = self.unit(group) {
                         targets.push(Target::Unit {
@@ -99,11 +91,7 @@ impl System {
                 if targets.is_empty() {
                     return Err(match others {
                         Some(owner) => refusal(owner),
-                        None => i18n::pick(
-                            "Nothing to end: no process runs in it.",
-                            "无法结束：其中没有运行中的进程。",
-                        )
-                        .into(),
+                        None => EndError::Empty,
                     });
                 }
                 Ok(Plan {
@@ -117,10 +105,12 @@ impl System {
     }
 
     /// Asks it to stop: the unit stopped, or SIGTERM.
-    pub fn end(&self, plan: &Plan) -> Result<(), String> {
+    pub fn end(&self, plan: &Plan) -> Result<(), EndError> {
         for target in &plan.targets {
             match target {
-                Target::Unit { name, .. } => stop_unit(name).map_err(|e| e.to_string())?,
+                Target::Unit { name, .. } => {
+                    stop_unit(name).map_err(|e| EndError::Other(e.to_string()))?
+                }
                 Target::Process(pid) => signal(*pid, libc::SIGTERM)?,
             }
         }
@@ -128,12 +118,12 @@ impl System {
     }
 
     /// Stops it at once: every process in the unit's cgroup, or SIGKILL.
-    pub fn kill(&self, plan: &Plan) -> Result<(), String> {
+    pub fn kill(&self, plan: &Plan) -> Result<(), EndError> {
         for target in &plan.targets {
             match target {
                 Target::Unit { cgroup, .. } => {
                     fs::write(self.cgroup_root.join(cgroup).join("cgroup.kill"), "1")
-                        .map_err(|e| reason(&e))?
+                        .map_err(|e| EndError::Other(reason(&e)))?
                 }
                 Target::Process(pid) => signal(*pid, libc::SIGKILL)?,
             }
@@ -193,21 +183,21 @@ impl System {
     }
 }
 
-fn refusal(owner: u32) -> String {
-    i18n::owned_by(&user_name(owner))
+fn refusal(owner: u32) -> EndError {
+    EndError::OwnedBy {
+        uid: owner,
+        name: user_name(owner),
+    }
 }
 
-fn user_name(uid: u32) -> String {
-    fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|passwd| {
-            passwd.lines().find_map(|line| {
-                let mut fields = line.split(':');
-                let name = fields.next()?;
-                (fields.nth(1)? == uid.to_string()).then(|| name.to_string())
-            })
+fn user_name(uid: u32) -> Option<String> {
+    fs::read_to_string("/etc/passwd").ok().and_then(|passwd| {
+        passwd.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            (fields.nth(1)? == uid.to_string()).then(|| name.to_string())
         })
-        .unwrap_or_else(|| i18n::user_uid(uid))
+    })
 }
 
 /// The group's processes; none once it has gone.
@@ -228,12 +218,12 @@ fn reason(error: &io::Error) -> String {
     }
 }
 
-fn signal(pid: u32, signal: i32) -> Result<(), String> {
+fn signal(pid: u32, signal: i32) -> Result<(), EndError> {
     // SAFETY: kill only sends a signal; a bad PID is an error, not undefined behaviour.
     if unsafe { libc::kill(pid as i32, signal) } == 0 {
         Ok(())
     } else {
-        Err(reason(&io::Error::last_os_error()))
+        Err(EndError::Other(reason(&io::Error::last_os_error())))
     }
 }
 
@@ -389,10 +379,10 @@ mod tests {
         // The fake /proc is owned by the test's user; SebWatch here runs as someone else.
         let other = me() + 1;
         let system = system("refuse", other, &[("system.slice/sshd.service", &[40])]);
-        let refused = |what| system.plan(&what).unwrap_err();
+        let refused = |what| system.plan(&what).unwrap_err().message();
         let owned = format!(
             "Owned by {}: SebWatch can only end your own processes.",
-            super::user_name(me())
+            super::user_name(me()).unwrap_or_else(|| format!("user {}", me()))
         );
         assert_eq!(
             refused(Endable::Groups(vec!["system.slice/sshd.service".into()])),

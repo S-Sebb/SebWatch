@@ -197,6 +197,15 @@ pub struct Exited {
     pub file_cache: u64,
 }
 
+/// Structured details line for a process, formatted in the active language at render time so
+/// literal text in command-line arguments is never rewritten.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessAbout {
+    pub owner: Option<String>,
+    pub started: Option<String>,
+    pub args: Option<String>,
+}
+
 /// A row under an expanded app: one of its groups (when it has several), or a process.
 pub struct Part {
     /// Some for one of the app's groups: its key, for End and Kill. None for a process.
@@ -207,9 +216,9 @@ pub struct Part {
     /// A process's start, in the platform's units ([`sebwatch_core::model::ProcessRow::start`]);
     /// 0 for a group.
     pub start: u64,
-    /// A process's details line: its user when not this one, its start and its command line.
+    /// A process's details: its user when not this one, its start and its command line.
     /// Empty for a group.
-    pub about: String,
+    pub about: ProcessAbout,
     /// None where the process's memory can't be read (another user's process).
     pub ram: Option<u64>,
     pub swap: Option<u64>,
@@ -1110,7 +1119,12 @@ impl View {
                 },
                 name: part.name.as_str().into(),
                 detail: part.detail.as_str().into(),
-                about: i18n::process_about(&part.about).into(),
+                about: i18n::process_about(
+                    part.about.owner.as_deref(),
+                    part.about.started.as_deref(),
+                    part.about.args.as_deref(),
+                )
+                .into(),
                 ram: part.ram.map_or(NONE.into(), bytes).into(),
                 swap: part.swap.map_or(NONE.into(), bytes).into(),
                 cpu: cores(part.cpu).into(),
@@ -2773,7 +2787,7 @@ mod tests {
             name: key.name().into(),
             detail: String::new(),
             start: 0,
-            about: String::new(),
+            about: ProcessAbout::default(),
             ram: Some(1),
             swap: Some(0),
             cpu: 0.0,
@@ -3071,7 +3085,7 @@ mod tests {
                 name: "zen".into(),
                 detail: "100".into(),
                 start: 0,
-                about: String::new(),
+                about: ProcessAbout::default(),
                 ram: Some(1),
                 swap: Some(0),
                 cpu: 0.0,
@@ -3146,7 +3160,7 @@ mod tests {
                 name: "app-guide35.scope".into(),
                 detail: String::new(),
                 start: 0,
-                about: String::new(),
+                about: ProcessAbout::default(),
                 ram: Some(1),
                 swap: Some(1),
                 cpu: 0.0,

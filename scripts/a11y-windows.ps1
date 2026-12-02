@@ -454,6 +454,12 @@ function Get-ListItems([string]$listName) {
     @((Get-Descendants $list) | Where-Object { $_.ControlType -eq 'ListItem' })
 }
 
+function Get-GroupRadios([string]$groupName) {
+    $group = $script:nodes | Where-Object { $_.ControlType -eq 'Group' -and $_.Name -eq $groupName } | Select-Object -First 1
+    if (-not $group) { return @() }
+    @((Get-Descendants $group) | Where-Object { $_.ControlType -eq 'RadioButton' })
+}
+
 function Get-BarSegments([string]$title) {
     $list = $script:nodes | Where-Object {
         $_.ControlType -eq 'List' -and ($_.Name -eq $title -or $_.Name -like "$title,*")
@@ -637,7 +643,7 @@ try {
     Check 'memory bar segments have names and descriptions' $segOk "count=$($memSegments.Count)"
 
     $inert = @(
-        'Free', 'Free swap', 'File cache', 'Zswap pool', 'Compressed memory',
+        'Free', 'Free swap', 'File cache/available', 'Zswap pool', 'Compressed memory',
         'Closed apps (cache)', 'Kernel, drivers and unattributed',
         'Used, not split by app', 'Driver and other', 'Used swap', 'In use'
     )
@@ -783,17 +789,25 @@ try {
     $pausedAfter = @($script:nodes | Where-Object { $_.Name -like 'Paused at *' })
     Check 'Resume returns to Pause and clears paused banner' ($invokedResume -and $btns.ContainsKey('Pause') -and $pausedAfter.Count -eq 0) "invoked=$invokedResume, hasPause=$($btns.ContainsKey('Pause')), stripCount=$($pausedAfter.Count)"
 
-    # 9. Menu: Theme radio buttons, Windows Shortcut section, Version section.
+    # 9. Menu: Theme and Language radio groups, Windows Shortcut section, Version section.
     $invokedMenu = Invoke-Button $hwnd 'Menu'
     Start-Sleep -Milliseconds 800
     Dump-Tree $hwnd
 
-    $radios = @($script:nodes | Where-Object { $_.ControlType -eq 'RadioButton' })
-    $radioNames = @($radios | ForEach-Object { $_.Name })
-    $radioSelected = @($radios | Where-Object { $_.IsSelected } | ForEach-Object { $_.Name })
+    $themeRadios = Get-GroupRadios 'Theme'
+    $themeNames = @($themeRadios | ForEach-Object { $_.Name })
+    $themeSelected = @($themeRadios | Where-Object { $_.IsSelected } | ForEach-Object { $_.Name })
     $wantThemes = @('System', 'Windows Light', 'Windows Dark', 'SebChat')
-    $themesOk = $invokedMenu -and (($radioNames -join '|') -eq ($wantThemes -join '|')) -and ($radioSelected.Count -eq 1)
-    Check 'menu Theme items are Windows radio buttons with one selected' $themesOk "items=$($radioNames -join ', '); selected=$($radioSelected -join ', ')"
+    $themesOk = $invokedMenu -and (($themeNames -join '|') -eq ($wantThemes -join '|')) -and ($themeSelected.Count -eq 1)
+    Check 'menu Theme items are Windows radio buttons with one selected' $themesOk "items=$($themeNames -join ', '); selected=$($themeSelected -join ', ')"
+
+    $langRadios = Get-GroupRadios 'Language'
+    $langNames = @($langRadios | ForEach-Object { $_.Name })
+    $langSelected = @($langRadios | Where-Object { $_.IsSelected } | ForEach-Object { $_.Name })
+    $zhCn = "$([char]0x7B80)$([char]0x4F53)$([char]0x4E2D)$([char]0x6587)"
+    $wantLanguages = @('System', 'English', $zhCn)
+    $languagesOk = $invokedMenu -and (($langNames -join '|') -eq ($wantLanguages -join '|')) -and ($langSelected.Count -eq 1)
+    Check 'menu Language items are radio buttons with one selected' $languagesOk "items=$($langNames -join ', '); selected=$($langSelected -join ', ')"
 
     $btns = Get-Buttons
     $changeShortcutName = "Change shortcut$ellipsis"

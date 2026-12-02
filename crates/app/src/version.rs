@@ -84,7 +84,7 @@ enum NotesStatus {
     None,
     Loading,
     Empty,
-    Failed(String),
+    Failed(update::Error),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -93,7 +93,7 @@ enum DetailKind {
     None,
     Password,
     Installing,
-    Raw(String),
+    Error(update::Error),
 }
 
 #[derive(Default)]
@@ -167,7 +167,7 @@ fn format_detail(detail: &DetailKind) -> String {
             i18n::pick("Waiting for your password…", "正在等待输入密码…").into()
         }
         DetailKind::Installing => i18n::pick("Installing…", "正在安装…").into(),
-        DetailKind::Raw(text) => text.clone(),
+        DetailKind::Error(err) => err.message(),
     }
 }
 
@@ -178,7 +178,7 @@ fn format_notes_status(status: &NotesStatus) -> String {
         NotesStatus::Empty => {
             i18n::pick("No notes for this release.", "此版本暂无更新日志。").into()
         }
-        NotesStatus::Failed(why) => i18n::notes_load_failed(why),
+        NotesStatus::Failed(why) => i18n::notes_load_failed(&why.message()),
     }
 }
 
@@ -302,7 +302,7 @@ fn check(weak: Weak<MainWindow>, asked: bool) {
                     window,
                     UpdateState::CheckFailed,
                     i18n::pick("Check failed", "检查失败"),
-                    DetailKind::Raw(why),
+                    DetailKind::Error(why),
                 ),
                 Err(why) => eprintln!("sebwatch: the update check failed: {why}"),
             }
@@ -369,7 +369,7 @@ fn start_update(weak: Weak<MainWindow>) {
                     &window,
                     UpdateState::Failed,
                     i18n::pick("Update failed", "更新失败"),
-                    DetailKind::Raw(why),
+                    DetailKind::Error(why),
                 ),
             }
         });
@@ -513,6 +513,15 @@ mod tests {
         assert_eq!(updates.get_status(), "");
         updates.invoke_check();
         assert_eq!(updates.get_state(), UpdateState::CheckFailed);
+        assert_eq!(updates.get_status(), "Check failed");
+        assert!(updates.get_detail().starts_with("Can't reach GitHub"));
+        // Switching languages live re-renders both status and structured error detail.
+        i18n::apply_resolved(&ui, crate::LanguageChoice::ZhCn, i18n::Language::ZhCn);
+        refresh_language(&ui);
+        assert_eq!(updates.get_status(), "检查失败");
+        assert!(updates.get_detail().starts_with("无法连接 GitHub"));
+        i18n::apply_resolved(&ui, crate::LanguageChoice::English, i18n::Language::En);
+        refresh_language(&ui);
         assert_eq!(updates.get_status(), "Check failed");
         assert!(updates.get_detail().starts_with("Can't reach GitHub"));
     }

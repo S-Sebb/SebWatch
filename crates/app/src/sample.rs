@@ -65,19 +65,34 @@ fn unit(leaf: &str) -> sebwatch_core::model::GroupKey {
     format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{leaf}").into()
 }
 
-fn part(name: &str, pid: u32, about: &str, ram: u64, swap: u64, cpu: f32) -> Part {
+fn part(
+    name: &str,
+    pid: u32,
+    about: crate::model::ProcessAbout,
+    ram: u64,
+    swap: u64,
+    cpu: f32,
+) -> Part {
     Part {
         group: None,
         name: name.into(),
         detail: pid.to_string(),
         start: 0,
-        about: about.into(),
+        about,
         ram: Some(ram),
         swap: Some(swap),
         cpu,
         // Known per group only, as in `live`.
         disk_per_s: None,
         net_per_s: Some((0, 0)),
+    }
+}
+
+fn about(owner: Option<&str>, started: &str, args: &str) -> crate::model::ProcessAbout {
+    crate::model::ProcessAbout {
+        owner: owner.map(Into::into),
+        started: Some(started.into()),
+        args: Some(args.into()),
     }
 }
 
@@ -109,8 +124,12 @@ pub fn snapshot() -> Snapshot {
                     ..part(
                         "qemu-system-x86_64",
                         4130176,
-                        "started 09:12 · ~/Android/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 \
+                        about(
+                            None,
+                            "09:12",
+                            "~/Android/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 \
                      -netdelay none -netspeed full -avd guide35 -no-snapshot-load",
+                        ),
                         b(1.5, G),
                         b(2.6, G),
                         0.85,
@@ -121,7 +140,11 @@ pub fn snapshot() -> Snapshot {
                     ..part(
                         "netsimd",
                         4130291,
-                        "started 09:12 · ~/Android/Sdk/emulator/netsimd -s {\"name\":\"guide35\"}",
+                        about(
+                            None,
+                            "09:12",
+                            "~/Android/Sdk/emulator/netsimd -s {\"name\":\"guide35\"}",
+                        ),
                         b(5.8, M),
                         b(4.2, M),
                         0.01,
@@ -130,8 +153,12 @@ pub fn snapshot() -> Snapshot {
                 part(
                     "crashpad_handler",
                     4130195,
-                    "started 09:12 · ~/Android/Sdk/emulator/crashpad_handler \
+                    about(
+                        None,
+                        "09:12",
+                        "~/Android/Sdk/emulator/crashpad_handler \
                      --no-rate-limit --database=/tmp/emu-crash-35.2.10.db",
+                    ),
                     b(102.0, K),
                     b(307.0, K),
                     0.0,
@@ -143,7 +170,11 @@ pub fn snapshot() -> Snapshot {
                     ..part(
                         "adb",
                         4130302,
-                        "shell · started Nov 29 18:40 · adb -L tcp:5037 fork-server server --reply-fd 4",
+                        about(
+                            Some("shell"),
+                            "Nov 29 18:40",
+                            "adb -L tcp:5037 fork-server server --reply-fd 4",
+                        ),
                         0,
                         0,
                         0.0,
