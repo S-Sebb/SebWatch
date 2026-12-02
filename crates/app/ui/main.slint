@@ -3653,11 +3653,14 @@ component SearchField inherits Rectangle {
 
 // Theme-matched scrollbar for a `Flickable`, always visible while its content overflows.
 // Reserves dedicated room beside or below the viewport rather than floating over rows.
+// Takes a one-way `value` + `scrolled` callback so the `Flickable`'s `content-x`/`content-y`
+// keep no binding on them and Slint's built-in bounds clamping stays active.
 component ScrollBar inherits Rectangle {
     in property <bool> horizontal;
     in property <length> maximum;
     in property <length> page-size;
-    in-out property <length> value;
+    in property <length> value;
+    callback scrolled(length);
     // Extra space at the far end along the scroll axis when no perpendicular bar meets it, so the
     // thumb stays clear of the card's outline.
     in property <length> end-inset: 0px;
@@ -3703,6 +3706,10 @@ component ScrollBar inherits Rectangle {
         mouse-cursor: root.on-thumb || self.dragging ? pointer : default;
 
         pointer-event(event) => {
+            if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                self.dragging = false;
+                return;
+            }
             if event.button != PointerEventButton.left {
                 return;
             }
@@ -3714,21 +3721,21 @@ component ScrollBar inherits Rectangle {
                     self.press-value = -root.value;
                 } else if root.maximum > 0 {
                     let step = max(28px, root.page-size * 0.9);
-                    if pos < root.thumb-pos {
-                        root.value = min(0px, root.value + step);
-                    } else {
-                        root.value = max(-root.maximum, root.value - step);
+                    let next = pos < root.thumb-pos ? min(0px, root.value + step) : max(-root.maximum, root.value - step);
+                    if next != root.value {
+                        root.scrolled(next);
                     }
                 }
-            } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
-                self.dragging = false;
             }
         }
 
         moved => {
             if self.pressed && self.dragging && root.travel > 0 && root.maximum > 0 {
                 let delta = (root.horizontal ? self.mouse-x : self.mouse-y) - self.press-pos;
-                root.value = -clamp(self.press-value + delta * (root.maximum / root.travel), 0px, root.maximum);
+                let next = -clamp(self.press-value + delta * (root.maximum / root.travel), 0px, root.maximum);
+                if next != root.value {
+                    root.scrolled(next);
+                }
             }
         }
 
@@ -3736,17 +3743,16 @@ component ScrollBar inherits Rectangle {
             if root.maximum <= 0 {
                 return reject;
             }
-            if root.horizontal {
-                let delta = event.delta-x != 0 ? event.delta-x : event.delta-y;
-                if delta != 0 {
-                    root.value = clamp(root.value + delta, -root.maximum, 0px);
-                    return accept;
-                }
-            } else if event.delta-y != 0 {
-                root.value = clamp(root.value + event.delta-y, -root.maximum, 0px);
-                return accept;
+            let delta = root.horizontal ? (event.delta-x != 0 ? event.delta-x : event.delta-y) : event.delta-y;
+            if delta == 0 {
+                return reject;
             }
-            reject
+            let next = clamp(root.value + delta, -root.maximum, 0px);
+            if next == root.value {
+                return reject;
+            }
+            root.scrolled(next);
+            accept
         }
     }
 }
@@ -4238,7 +4244,8 @@ component Table {
             accessible-role: list;
             accessible-label: "Apps";
             accessible-item-count: root.rows.length;
-            accessible-delegate-focus: root.current;
+            // Resolves to the child index in the cyclic repeater holding `root.current`.
+            accessible-delegate-focus: root.current >= root.first && root.current < root.first + root.slot-count ? Math.mod(root.current, max(1, root.slot-count)) : -1;
             focus-gained(reason) => {
                 if reason == FocusReason.tab-navigation {
                     root.keyboard = true;
@@ -4302,6 +4309,34 @@ component Table {
                 accessible-role: none;
                 content-width: root.content-width;
                 content-height: root.list-height;
+                function clamp-y() {
+                    let lowest = min(0px, self.height - self.content-height);
+                    if self.content-y < lowest {
+                        self.content-y = lowest;
+                    } else if self.content-y > 0px {
+                        self.content-y = 0px;
+                    }
+                }
+                function clamp-x() {
+                    let lowest = min(0px, self.width - self.content-width);
+                    if self.content-x < lowest {
+                        self.content-x = lowest;
+                    } else if self.content-x > 0px {
+                        self.content-x = 0px;
+                    }
+                }
+                changed content-height => {
+                    self.clamp-y();
+                }
+                changed height => {
+                    self.clamp-y();
+                }
+                changed content-width => {
+                    self.clamp-x();
+                }
+                changed width => {
+                    self.clamp-x();
+                }
                 // An `int` model allocates a fresh `Rc` whenever `slot-count` is dirtied (e.g.
                 // when `rows.length` changes on a refresh), rebuilding every `RowView` and breaking
                 // screen-reader identities. `row-slots` resizes one `VecModel` in place instead, and
@@ -4351,7 +4386,10 @@ component Table {
                 end-inset: root.overflows ? 0px : root.bar-inset;
                 maximum: max(0px, view.content-height - view.height);
                 page-size: view.height;
-                value <=> view.content-y;
+                value: view.content-y;
+                scrolled(v) => {
+                    view.content-y = v;
+                }
             }
             // Dedicated bottom bar strip when values overflow horizontally: matching track under
             // the pinned Name column, horizontal scrollbar under the scrolling values columns.
@@ -4383,9 +4421,13 @@ component Table {
                 height: root.hbar-h;
                 horizontal: true;
                 end-inset: root.v-overflow ? 0px : root.bar-inset;
-                maximum: max(0px, view.content-width - view.width);
-                page-size: view.width;
-                value <=> view.content-x;
+                // Thumb proportion and paging reflect the scrolling values columns only.
+                maximum: max(0px, (view.content-width - root.name-width) - max(0px, view.width - root.name-width));
+                page-size: max(0px, view.width - root.name-width);
+                value: view.content-x;
+                scrolled(v) => {
+                    view.content-x = v;
+                }
             }
             // Corner square where vertical and horizontal scrollbars meet.
             if root.v-overflow && root.overflows: Rectangle {
@@ -4516,6 +4558,7 @@ export component MainWindow inherits Window {
     callback cancel-scan();
     in property <[Tile]> tiles;
     in property <[Row]> rows;
+    in-out property <[int]> row-taller;
     in property <int> rows-layout-rev;
     // "Not updating: …" while readings fail, else empty.
     in property <string> warning;
@@ -4634,6 +4677,10 @@ export component MainWindow inherits Window {
     property <length> short-by: Theme.picnic ? body.inner-y + title-bar.height - 40px - (WindowFrame.maximized ? 0 : 1px) : 0;
     property <length> squeeze;
     property <length> gpu-cut;
+    // Set in `fit()` rather than bound to `content.min-height`, so shrinking `page.width` to
+    // reserve dedicated room for the outer scrollbar avoids a layout binding loop.
+    property <bool> page-overflows;
+    property <length> page-bar-w: self.page-overflows ? 13px : 0px;
     property <int> gpu-bars: (root.has-vram ? 1 : 0) + (root.has-igpu ? 1 : 0);
     property <length> gpu-gap: root.has-vram && root.has-igpu ? 18px - root.squeeze : 0;
     function fit() {
@@ -4641,6 +4688,10 @@ export component MainWindow inherits Window {
         root.gpu-cut = 0;
         // What the window still lacks, as far as the GPU page is what makes the card that tall.
         root.gpu-cut = root.squeeze > 0 ? max(0, min(content.min-height - page.height, gpu-page.min-height - max(ram-page.min-height, 270px - root.squeeze), root.gpu-gap + root.gpu-bars * 6px)) : 0;
+        root.page-overflows = content.min-height > page.height;
+    }
+    init => {
+        root.fit();
     }
     changed short-by => {
         root.fit();
@@ -4714,17 +4765,28 @@ export component MainWindow inherits Window {
             }
             // The rest of the window lies below the title bar, in the body's room. A window too short
             // for the bars and about 8 table rows scrolls as one page.
-            property <bool> page-overflows: content.min-height > page.height;
             page := Flickable {
                 x: 0;
                 y: 0;
-                width: 100%;
+                width: max(0px, parent.width - root.page-bar-w);
                 height: 100%;
                 mouse-drag-pan-enabled: false;
                 content-width: self.width;
                 content-height: max(self.height, content.min-height);
+                function clamp-y() {
+                    let lowest = min(0px, self.height - self.content-height);
+                    if self.content-y < lowest {
+                        self.content-y = lowest;
+                    } else if self.content-y > 0px {
+                        self.content-y = 0px;
+                    }
+                }
                 changed height => {
                     root.fit();
+                    self.clamp-y();
+                }
+                changed content-height => {
+                    self.clamp-y();
                 }
                 content := VerticalLayout {
                     changed min-height => {
@@ -4981,15 +5043,18 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if pointer.page-overflows: ScrollBar {
+            if root.page-overflows: ScrollBar {
                 x: parent.width - self.width;
                 y: 0;
-                width: 13px;
+                width: root.page-bar-w;
                 height: parent.height;
                 horizontal: false;
                 maximum: max(0px, page.content-height - page.height);
                 page-size: page.height;
-                value <=> page.content-y;
+                value: page.content-y;
+                scrolled(v) => {
+                    page.content-y = v;
+                }
             }
         }
     }

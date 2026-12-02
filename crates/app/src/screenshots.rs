@@ -2863,6 +2863,50 @@ fn cyclic_slot_recycling_and_custom_scrollbars() {
         paged_top > 0,
         "clicking vertical scrollbar track below thumb should page down (top={paged_top})"
     );
+
+    // Regression: scroll the 220+ row list all the way to the bottom, then collapse and shrink it
+    // down to 5 rows. `view.content-y` must snap back to 0 so all 5 rows are visible inside the
+    // viewport rather than leaving a blank viewport stuck past the new content height.
+    scroll_instant(-100_000.0);
+    let bottom_check = app_items(&ui);
+    assert!(
+        bottom_check.iter().any(|(_, i, _, _, _)| *i == total - 1),
+        "scrolled to bottom before shrinking"
+    );
+    toggle(&ui, "Android emulator");
+    let mut shrunk = crate::sample::snapshot();
+    shrunk.apps.truncate(5);
+    shrunk.closed = Default::default();
+    crate::present(&ui, shrunk);
+    shot.render();
+    let shrunk_count = ui.get_rows().row_count();
+    assert_eq!(shrunk_count, 5, "expected exactly 5 rows after shrink");
+    let after_shrink = app_items(&ui);
+    assert_eq!(
+        after_shrink.len(),
+        5,
+        "all 5 rows must be visible after shrinking from bottom scroll, got {}",
+        after_shrink.len()
+    );
+    let first_y = after_shrink
+        .iter()
+        .find(|(_, i, _, _, _)| *i == 0)
+        .expect("row 0 visible")
+        .3;
+    assert!(
+        (first_y - vpos.y).abs() < 1.0,
+        "viewport must snap back to top (row 0 y={first_y}, view top={})",
+        vpos.y
+    );
+    for (_, idx, _, y, h) in &after_shrink {
+        assert!(
+            *y >= vpos.y - 0.5 && *y + *h <= vpos.y + vsize.height + 0.5,
+            "row {idx} ({y}..{}) outside viewport ({}..{})",
+            y + h,
+            vpos.y,
+            vpos.y + vsize.height
+        );
+    }
 }
 
 /// The sample without the network helper: Download and Upload hidden.
