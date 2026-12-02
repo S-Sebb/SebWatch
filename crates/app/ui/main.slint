@@ -546,6 +546,14 @@ component SegmentBar {
     in property <length> gap: 2px;
     property <length> share: self.width - (self.segments.length - 1) * self.gap;
     property <int> hovered: -1;
+    // Trailing available region (`File cache/available` + `Free`, or whichever sits at the end
+    // of the bar) shares one unified dashed outline.
+    property <int> last-index: self.segments.length - 1;
+    property <bool> last-avail: self.last-index >= 0 && (self.segments[self.last-index].kind == SegmentKind.free || self.segments[self.last-index].kind == SegmentKind.cache);
+    property <int> avail-first: !self.last-avail ? -1 : (self.last-index >= 1 && self.segments[self.last-index - 1].kind == SegmentKind.cache && self.segments[self.last-index].kind == SegmentKind.free) ? self.last-index - 1 : self.last-index;
+    property <length> avail-x: self.avail-first >= 0 ? self.segments[self.avail-first].start * self.share + self.avail-first * self.gap : 0px;
+    property <length> avail-right: self.last-avail ? self.segments[self.last-index].start * self.share + self.last-index * self.gap + self.segments[self.last-index].fraction * self.share : 0px;
+    property <length> dash-inset: Theme.picnic ? 2px : 1px;
     // A section with a key (`Segment.key`) clicked.
     callback picked(string);
     height: 28px;
@@ -570,18 +578,24 @@ component SegmentBar {
             width: s.fraction * root.share;
             border-radius: Theme.radius;
             clip: true;
-            background: SegmentFill.color(s.kind, s.series);
-            if s.kind == SegmentKind.cache: Image {
-                width: 100%;
-                height: 100%;
-                source: Art.hatch;
-                colorize: Theme.hatch;
-                horizontal-tiling: repeat;
-                vertical-tiling: repeat;
-            }
-            if s.kind == SegmentKind.free: Dashed {
-                width: 100%;
-                height: 100%;
+            background: s.kind == SegmentKind.cache ? transparent : SegmentFill.color(s.kind, s.series);
+            if s.kind == SegmentKind.cache: Rectangle {
+                property <length> right-inset: i == root.last-index ? root.dash-inset : 0px;
+                x: root.dash-inset;
+                y: root.dash-inset;
+                width: Math.max(0px, parent.width - root.dash-inset - self.right-inset);
+                height: Math.max(0px, parent.height - 2 * root.dash-inset);
+                border-radius: Theme.picnic ? 0 : Math.max(0px, Theme.radius - root.dash-inset);
+                clip: true;
+                background: SegmentFill.color(s.kind, s.series);
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: Art.hatch;
+                    colorize: Theme.hatch;
+                    horizontal-tiling: repeat;
+                    vertical-tiling: repeat;
+                }
             }
             // Hidden where it doesn't fit, never clipped; the legend then gives the size.
             if s.labelled: Label {
@@ -591,6 +605,19 @@ component SegmentBar {
                 font-size: Theme.small;
                 color: SegmentFill.ink(s.kind, s.series);
             }
+    }
+
+    // Unified dashed outline around the trailing available region (`File cache/available` and/or `Free`).
+    if root.last-avail: Rectangle {
+        x: root.avail-x;
+        width: Math.max(0px, root.avail-right - root.avail-x);
+        height: 100%;
+        border-radius: Theme.radius;
+        clip: true;
+        Dashed {
+            width: 100%;
+            height: 100%;
+        }
     }
 
     // The hover ring and tooltip, laid out over the segments so a ring is drawn above both neighbours.
