@@ -35,34 +35,48 @@ const SEBWATCH: &[&str] = &["sebwatch.desktop", "_launch", "SebWatch", "SebWatch
 /// Marks the launcher entry `--bind-win-esc` / menu binding writes for an AppImage, so unbinding
 /// removes only that one.
 const APPIMAGE_MARK: &str = "X-SebWatch-AppImage=true";
-/// Shown in the menu's Shortcut section on non-KDE desktops.
+/// Shown in the menu's Shortcut section on non-KDE desktops vs when KDE's daemon fails to answer.
 const KDE_REQUIRED: &str = "Global shortcuts require KDE Plasma.";
+const KDE_READ_ERROR: &str = "Could not read KDE shortcuts.";
 
 /// The connection that owns `NAME`, kept open until the app exits.
 static OWNER: OnceLock<Connection> = OnceLock::new();
 
-/// SebWatch's active shortcut temporarily released while the menu records a new chord, so
-/// re-recording the same chord (such as `Win+Esc`) reaches the window instead of KWin.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Suspended {
-    raw: Vec<i32>,
-}
+/// Guard that balances `org.kde.KGlobalAccel.blockGlobalShortcuts(true)` with `(false)` when
+/// dropped (on finish, cancel, focus loss, window close, or thread exit).
+struct BlockGuard;
 
-impl Suspended {
-    fn had_meta_esc(&self) -> bool {
-        self.raw.contains(&META_ESC)
+impl Drop for BlockGuard {
+    fn drop(&mut self) {
+        let result = BUS
+            .try_with(|bus| {
+                let borrow = bus.borrow();
+                if let Some(connection) = borrow.as_ref() {
+                    global_accel(connection)?.block_global_shortcuts(false)
+                } else {
+                    let connection = Connection::session()?;
+                    global_accel(&connection)?.block_global_shortcuts(false)
+                }
+            })
+            .unwrap_or_else(|_| {
+                let connection = Connection::session()?;
+                global_accel(&connection)?.block_global_shortcuts(false)
+            });
+        if let Err(error) = result {
+            eprintln!("sebwatch: cannot unblock global shortcuts after recording: {error}");
+        }
     }
 }
 
 thread_local! {
     /// Session bus connection used on the UI thread for KGlobalAccel calls.
     static BUS: RefCell<Option<Connection>> = const { RefCell::new(None) };
-    /// Active shortcut suspended while recording a new one.
-    static SUSPENDED: RefCell<Option<Suspended>> = const { RefCell::new(None) };
+    /// Active `blockGlobalShortcuts(true)` guard while the menu is recording a new chord.
+    static BLOCK_GUARD: RefCell<Option<BlockGuard>> = const { RefCell::new(None) };
 }
 
-/// Minimal `org.kde.KGlobalAccel` surface, factored behind a trait so conflict, toggle, and
-/// startup sync logic can be tested without a live KWin daemon.
+/// Minimal `org.kde.KGlobalAccel` surface, factored behind a trait so conflict, toggle, rollback,
+/// recording-block, and startup sync logic can be tested without a live KWin daemon.
 trait Accel {
     fn shortcut(&self, action: &[&str]) -> zbus::Result<Vec<i32>>;
     fn action(&self, key: i32) -> zbus::Result<Vec<String>>;
@@ -70,6 +84,7 @@ trait Accel {
     fn set_shortcut(&self, action: &[&str], keys: &[i32]) -> zbus::Result<Vec<i32>>;
     fn set_foreign_shortcut(&self, action: &[&str], keys: &[i32]) -> zbus::Result<()>;
     fn unregister(&self, component: &str, action: &str) -> zbus::Result<bool>;
+    fn block_global_shortcuts(&self, block: bool) -> zbus::Result<()>;
 }
 
 struct KGlobalAccel<'a>(Proxy<'a>);
@@ -99,6 +114,25 @@ impl Accel for KGlobalAccel<'_> {
     fn unregister(&self, component: &str, action: &str) -> zbus::Result<bool> {
         self.0.call("unregister", &(component, action))
     }
+
+    fn block_global_shortcuts(&self, block: bool) -> zbus::Result<()> {
+        self.0.call("blockGlobalShortcuts", &(block,))
+    }
+}
+
+/// Whether `XDG_CURRENT_DESKTOP` names KDE (case-insensitive colon-separated desktop list).
+fn is_kde_desktop(xdg_current_desktop: Option<&str>) -> bool {
+    xdg_current_desktop.is_some_and(|value| {
+        value
+            .split(':')
+            .any(|entry| entry.trim().eq_ignore_ascii_case("kde"))
+    })
+}
+
+enum DesktopAccel {
+    Ready(Connection),
+    NotKde,
+    KdeUnavailable,
 }
 
 /// Whether this is the only SebWatch running. If another one runs, its window is raised and this
@@ -129,16 +163,24 @@ pub fn first_instance() -> bool {
 /// Fills the menu's Shortcut section and syncs with KDE `KGlobalAccel` when Plasma is running.
 pub fn serve(window: &MainWindow) {
     let global = window.global::<Shortcut>();
-    let Some(connection) = connect_kglobalaccel() else {
-        global.set_shown(true);
-        global.set_unavailable(KDE_REQUIRED.into());
-        return;
+    let connection = match connect_kglobalaccel() {
+        DesktopAccel::Ready(connection) => connection,
+        DesktopAccel::NotKde => {
+            global.set_shown(true);
+            global.set_unavailable(KDE_REQUIRED.into());
+            return;
+        }
+        DesktopAccel::KdeUnavailable => {
+            global.set_shown(true);
+            global.set_unavailable(KDE_READ_ERROR.into());
+            return;
+        }
     };
     BUS.set(Some(connection));
     setup_shortcut(window);
 
-    // Recording ends when SebWatch loses focus (Alt+Tab, click elsewhere, another app's hotkey),
-    // restoring any suspended shortcut immediately.
+    // Recording ends when SebWatch loses focus (Alt+Tab, click elsewhere), immediately unblocking
+    // global shortcuts.
     let weak = window.as_weak();
     window.window().on_winit_window_event(move |_, event| {
         if matches!(event, WindowEvent::Focused(false))
@@ -147,7 +189,7 @@ pub fn serve(window: &MainWindow) {
             let global = window.global::<Shortcut>();
             if global.get_recording() {
                 global.set_recording(false);
-                record(&window, false);
+                record(false);
             }
         }
         EventResult::Propagate
@@ -156,6 +198,7 @@ pub fn serve(window: &MainWindow) {
 
 /// Gives up being the running SebWatch, so the one an update starts doesn't find this one.
 pub fn release() {
+    let _ = BLOCK_GUARD.try_with(|guard| guard.borrow_mut().take());
     if let Some(connection) = OWNER.get() {
         let _ = connection.release_name(NAME);
     }
@@ -208,13 +251,26 @@ fn global_accel(connection: &Connection) -> zbus::Result<KGlobalAccel<'_>> {
     .map(KGlobalAccel)
 }
 
-/// Connects to the session bus only when `org.kde.kglobalaccel` already owns a bus name, so
-/// non-KDE desktops are never asked to D-Bus-activate it.
-fn connect_kglobalaccel() -> Option<Connection> {
-    let connection = Connection::session().ok()?;
-    let dbus = DBusProxy::new(&connection).ok()?;
-    let name = "org.kde.kglobalaccel".try_into().ok()?;
-    dbus.name_has_owner(name).ok()?.then_some(connection)
+/// Checks `XDG_CURRENT_DESKTOP` for KDE and verifies `org.kde.kglobalaccel` already owns a bus
+/// name, so non-KDE desktops (even if KDE Connect spawned `kglobalaccel`) are never treated as KDE
+/// Plasma and `kglobalaccel` is never D-Bus-activated.
+fn connect_kglobalaccel() -> DesktopAccel {
+    if !is_kde_desktop(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref()) {
+        return DesktopAccel::NotKde;
+    }
+    let Ok(connection) = Connection::session() else {
+        return DesktopAccel::KdeUnavailable;
+    };
+    let Ok(dbus) = DBusProxy::new(&connection) else {
+        return DesktopAccel::KdeUnavailable;
+    };
+    let Ok(name) = "org.kde.kglobalaccel".try_into() else {
+        return DesktopAccel::KdeUnavailable;
+    };
+    match dbus.name_has_owner(name) {
+        Ok(true) => DesktopAccel::Ready(connection),
+        _ => DesktopAccel::KdeUnavailable,
+    }
 }
 
 fn with_accel<T>(f: impl FnOnce(&KGlobalAccel<'_>) -> zbus::Result<T>) -> zbus::Result<T> {
@@ -273,14 +329,14 @@ fn restore_system_monitor(accel: &impl Accel) -> zbus::Result<()> {
 }
 
 /// Binds `new` to SebWatch in `KGlobalAccel`, checking for conflicts first. Takes `Win+Esc` from
-/// System Monitor when binding `Win+Esc`, and restores `Win+Esc` to System Monitor when switching
-/// away from it.
-fn bind_keys(accel: &impl Accel, new: Keys, had_meta_esc: bool) -> zbus::Result<BindOutcome> {
+/// System Monitor when binding `Win+Esc` (rolling it back if registering SebWatch fails), and
+/// restores `Win+Esc` to System Monitor when switching away from it.
+fn bind_keys(accel: &impl Accel, new: Keys) -> zbus::Result<BindOutcome> {
     if let Some(holder) = holder_conflict(accel, new)? {
         return Ok(BindOutcome::Conflict(holder));
     }
     let old = accel.shortcut(SEBWATCH)?;
-    let had_meta_esc = had_meta_esc || old.contains(&META_ESC);
+    let had_meta_esc = old.contains(&META_ESC);
     let mut took_from_system_monitor = false;
     if new == shortcut::DEFAULT {
         let mut sm = accel.shortcut(SYSTEM_MONITOR)?;
@@ -291,10 +347,21 @@ fn bind_keys(accel: &impl Accel, new: Keys, had_meta_esc: bool) -> zbus::Result<
         }
     }
     let code = new.to_qt();
-    accel.do_register(SEBWATCH)?;
-    // Set as present, the way an app sets its own shortcut: a foreign one stays inactive, not
-    // grabbed, until KGlobalAccel reloads the entry at the next login.
-    let assigned = accel.set_shortcut(SEBWATCH, &[code])?;
+    let assign = (|| -> zbus::Result<Vec<i32>> {
+        accel.do_register(SEBWATCH)?;
+        // Set as present, the way an app sets its own shortcut: a foreign one stays inactive, not
+        // grabbed, until KGlobalAccel reloads the entry at the next login.
+        accel.set_shortcut(SEBWATCH, &[code])
+    })();
+    let assigned = match assign {
+        Ok(assigned) => assigned,
+        Err(error) => {
+            if took_from_system_monitor {
+                let _ = restore_system_monitor(accel);
+            }
+            return Err(error);
+        }
+    };
     if !assigned.contains(&code) {
         if took_from_system_monitor {
             let _ = restore_system_monitor(accel);
@@ -321,28 +388,6 @@ fn unbind_keys(accel: &impl Accel, always_restore_meta_esc: bool) -> zbus::Resul
     Ok(())
 }
 
-/// Temporarily releases SebWatch's active shortcut during recording without restoring System
-/// Monitor yet, so re-recording the same chord reaches the menu.
-fn suspend_for_recording(accel: &impl Accel) -> zbus::Result<Option<Suspended>> {
-    let raw = accel.shortcut(SEBWATCH)?;
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    accel.set_foreign_shortcut(SEBWATCH, &[])?;
-    let _ = accel.unregister(SEBWATCH[0], SEBWATCH[1])?;
-    Ok(Some(Suspended { raw }))
-}
-
-/// Restores a shortcut suspended by `suspend_for_recording`.
-fn resume_suspended(accel: &impl Accel, suspended: &Suspended) -> zbus::Result<()> {
-    if suspended.raw.is_empty() {
-        return Ok(());
-    }
-    accel.do_register(SEBWATCH)?;
-    let _ = accel.set_shortcut(SEBWATCH, &suspended.raw)?;
-    Ok(())
-}
-
 fn taken(keys: Keys, holder: &str) -> String {
     format!("{} is taken by {holder}.", keys.name())
 }
@@ -355,7 +400,7 @@ fn pick_and_bind(accel: &impl Accel, saved: Option<Keys>) -> zbus::Result<(Keys,
     };
     let mut last = (shortcut::DEFAULT, None);
     for &keys in candidates {
-        match bind_keys(accel, keys, false)? {
+        match bind_keys(accel, keys)? {
             BindOutcome::Bound => return Ok((keys, None)),
             BindOutcome::Conflict(holder) => last = (keys, Some(holder)),
         }
@@ -367,15 +412,14 @@ fn pick_and_bind(accel: &impl Accel, saved: Option<Keys>) -> zbus::Result<(Keys,
 struct SyncResult {
     keys_label: String,
     on: bool,
-    error: String,
     save_keys: Option<Keys>,
     save_on: Option<bool>,
 }
 
-/// Syncs SebWatch's Shortcut UI state with KDE `KGlobalAccel` and saved settings at startup.
-/// Respects whatever shortcut is already configured in KDE System Settings when present; when
-/// KDE has no shortcut for SebWatch, stays off if `use-shortcut=off` was saved, otherwise binds
-/// the saved shortcut (or default/fallback).
+/// Syncs SebWatch's Shortcut UI state with KDE `KGlobalAccel` at startup without mutating KDE:
+/// - If KDE has a shortcut bound for SebWatch, shows it as ON and syncs saved settings.
+/// - If KDE has no shortcut bound for SebWatch (fresh AppImage, cleared in KDE System Settings, or
+///   `--unbind-win-esc`), respects KDE and shows it as OFF, ready to enable from the menu.
 fn startup_sync(
     accel: &impl Accel,
     saved_keys: Option<Keys>,
@@ -387,7 +431,6 @@ fn startup_sync(
             return Ok(SyncResult {
                 keys_label: kde_keys.name(),
                 on: true,
-                error: String::new(),
                 save_keys: (saved_keys != Some(kde_keys)).then_some(kde_keys),
                 save_on: (saved_on == Some(false)).then_some(true),
             });
@@ -395,27 +438,15 @@ fn startup_sync(
         return Ok(SyncResult {
             keys_label: "Custom".into(),
             on: true,
-            error: String::new(),
             save_keys: None,
             save_on: (saved_on == Some(false)).then_some(true),
         });
     }
-    if saved_on == Some(false) {
-        return Ok(SyncResult {
-            keys_label: saved_keys.unwrap_or(shortcut::DEFAULT).name(),
-            on: false,
-            error: String::new(),
-            save_keys: None,
-            save_on: None,
-        });
-    }
-    let (keys, conflict) = pick_and_bind(accel, saved_keys)?;
     Ok(SyncResult {
-        keys_label: keys.name(),
-        on: true,
-        error: conflict.map_or_else(String::new, |holder| taken(keys, &holder)),
+        keys_label: saved_keys.unwrap_or(shortcut::DEFAULT).name(),
+        on: false,
         save_keys: None,
-        save_on: None,
+        save_on: (saved_on == Some(true)).then_some(false),
     })
 }
 
@@ -431,25 +462,22 @@ fn saved() -> Option<Keys> {
     settings::shortcut().as_deref().and_then(Keys::parse)
 }
 
-fn record(window: &MainWindow, on: bool) {
-    let global = window.global::<Shortcut>();
+/// Blocks or unblocks global shortcuts in `KGlobalAccel` while recording so existing chords
+/// (including `Win+Esc` held by System Monitor or chords owned by other apps) reach Slint's key
+/// handler without modifying SebWatch's existing KDE binding until a new chord is accepted.
+fn record(on: bool) {
     if on {
-        if !global.get_on() {
+        if BLOCK_GUARD.with_borrow(Option::is_some) {
             return;
         }
-        if SUSPENDED.with_borrow(Option::is_some) {
-            return;
-        }
-        match with_accel(|accel| suspend_for_recording(accel)) {
-            Ok(suspended) => SUSPENDED.set(suspended),
+        match with_accel(|accel| accel.block_global_shortcuts(true)) {
+            Ok(()) => BLOCK_GUARD.set(Some(BlockGuard)),
             Err(error) => {
-                eprintln!("sebwatch: cannot suspend shortcut while recording: {error}");
+                eprintln!("sebwatch: cannot block global shortcuts while recording: {error}");
             }
         }
-    } else if let Some(suspended) = SUSPENDED.take()
-        && let Err(error) = with_accel(|accel| resume_suspended(accel, &suspended))
-    {
-        eprintln!("sebwatch: cannot restore shortcut after recording: {error}");
+    } else {
+        BLOCK_GUARD.take();
     }
 }
 
@@ -459,35 +487,24 @@ fn take(window: &MainWindow, new: Keys) {
         return;
     }
     global.set_recording(false);
-    let suspended = SUSPENDED.take();
-    if global.get_on() {
-        ensure_appimage_launcher();
-        let had_meta_esc = suspended.as_ref().is_some_and(Suspended::had_meta_esc);
-        match with_accel(|accel| bind_keys(accel, new, had_meta_esc)) {
-            Ok(BindOutcome::Bound) => {}
-            Ok(BindOutcome::Conflict(holder)) => {
-                if let Some(suspended) = suspended
-                    && let Err(error) = with_accel(|accel| resume_suspended(accel, &suspended))
-                {
-                    eprintln!("sebwatch: cannot restore previous shortcut: {error}");
-                }
-                global.set_error(taken(new, &holder).into());
-                return;
-            }
-            Err(error) => {
-                eprintln!("sebwatch: cannot change the shortcut: {error}");
-                if let Some(suspended) = suspended {
-                    let _ = with_accel(|accel| resume_suspended(accel, &suspended));
-                }
-                global.set_error("Could not update the shortcut.".into());
-                return;
-            }
+    record(false);
+    ensure_appimage_launcher();
+    match with_accel(|accel| bind_keys(accel, new)) {
+        Ok(BindOutcome::Bound) => {
+            global.set_on(true);
+            global.set_error("".into());
+            global.set_keys(new.name().into());
+            settings::save_shortcut(&new.name());
+            settings::save_shortcut_on(true);
         }
-        settings::save_shortcut_on(true);
+        Ok(BindOutcome::Conflict(holder)) => {
+            global.set_error(taken(new, &holder).into());
+        }
+        Err(error) => {
+            eprintln!("sebwatch: cannot change the shortcut: {error}");
+            global.set_error("Could not update the shortcut.".into());
+        }
     }
-    global.set_error("".into());
-    global.set_keys(new.name().into());
-    settings::save_shortcut(&new.name());
 }
 
 fn turn_on(global: &Shortcut) {
@@ -512,14 +529,11 @@ fn setup_shortcut(window: &MainWindow) {
     let global = window.global::<Shortcut>();
     let saved_keys = saved();
     let saved_on = settings::shortcut_on_saved();
-    if saved_on != Some(false) {
-        ensure_appimage_launcher();
-    }
     match with_accel(|accel| startup_sync(accel, saved_keys, saved_on)) {
         Ok(sync) => {
             global.set_keys(sync.keys_label.into());
             global.set_on(sync.on);
-            global.set_error(sync.error.into());
+            global.set_error("".into());
             global.set_unavailable("".into());
             global.set_shown(true);
             if let Some(keys) = sync.save_keys {
@@ -532,17 +546,12 @@ fn setup_shortcut(window: &MainWindow) {
         Err(error) => {
             eprintln!("sebwatch: cannot read KDE global shortcuts: {error}");
             global.set_shown(true);
-            global.set_unavailable(KDE_REQUIRED.into());
+            global.set_unavailable(KDE_READ_ERROR.into());
             return;
         }
     }
 
-    let weak = window.as_weak();
-    global.on_record(move |on| {
-        if let Some(window) = weak.upgrade() {
-            record(&window, on);
-        }
-    });
+    global.on_record(record);
     let weak = window.as_weak();
     global.on_pressed(move |text, ctrl, alt, shift, win| {
         if let (Some(window), Some(new)) =
@@ -555,18 +564,17 @@ fn setup_shortcut(window: &MainWindow) {
     global.on_switched(move |on| {
         let Some(window) = weak.upgrade() else { return };
         let global = window.global::<Shortcut>();
-        global.set_recording(false);
-        let suspended = SUSPENDED.take();
+        if global.get_recording() {
+            global.set_recording(false);
+            record(false);
+        }
         if on {
             turn_on(&global);
+        } else if let Err(error) = with_accel(|accel| unbind_keys(accel, false)) {
+            eprintln!("sebwatch: cannot disable the shortcut: {error}");
+            global.set_error("Could not update the shortcut.".into());
         } else {
-            let had_meta_esc = suspended.as_ref().is_some_and(Suspended::had_meta_esc);
-            if let Err(error) = with_accel(|accel| unbind_keys(accel, had_meta_esc)) {
-                eprintln!("sebwatch: cannot disable the shortcut: {error}");
-                global.set_error("Could not update the shortcut.".into());
-            } else {
-                global.set_error("".into());
-            }
+            global.set_error("".into());
         }
         settings::save_shortcut_on(on);
     });
@@ -663,7 +671,7 @@ pub fn fatal(_error: &str) {}
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
     use super::*;
@@ -674,6 +682,9 @@ mod tests {
     #[derive(Default)]
     struct FakeAccel {
         actions: RefCell<BTreeMap<ActionKey, ActionEntry>>,
+        blocked: RefCell<Vec<bool>>,
+        fail_do_register: Cell<bool>,
+        fail_set_shortcut: Cell<bool>,
     }
 
     impl FakeAccel {
@@ -714,6 +725,9 @@ mod tests {
         }
 
         fn do_register(&self, action: &[&str]) -> zbus::Result<()> {
+            if self.fail_do_register.get() {
+                return Err(zbus::Error::Failure("doRegister failed".into()));
+            }
             let id = (action[0].to_string(), action[1].to_string());
             let full = action.iter().map(|s| (*s).to_string()).collect();
             self.actions
@@ -724,6 +738,9 @@ mod tests {
         }
 
         fn set_shortcut(&self, action: &[&str], keys: &[i32]) -> zbus::Result<Vec<i32>> {
+            if self.fail_set_shortcut.get() {
+                return Err(zbus::Error::Failure("setShortcut failed".into()));
+            }
             let id = (action[0].to_string(), action[1].to_string());
             let full = action.iter().map(|s| (*s).to_string()).collect();
             let mut map = self.actions.borrow_mut();
@@ -754,6 +771,11 @@ mod tests {
                 .remove(&(component.to_string(), action.to_string()))
                 .is_some())
         }
+
+        fn block_global_shortcuts(&self, block: bool) -> zbus::Result<()> {
+            self.blocked.borrow_mut().push(block);
+            Ok(())
+        }
     }
 
     #[test]
@@ -763,23 +785,20 @@ mod tests {
 
         // Take Win+Esc from System Monitor.
         assert_eq!(
-            bind_keys(&accel, shortcut::DEFAULT, false).unwrap(),
+            bind_keys(&accel, shortcut::DEFAULT).unwrap(),
             BindOutcome::Bound
         );
         assert_eq!(accel.keys_of(SEBWATCH), vec![META_ESC]);
         assert!(accel.keys_of(SYSTEM_MONITOR).is_empty());
 
         // Switch to Ctrl+Alt+M: System Monitor gets Win+Esc back.
-        assert_eq!(
-            bind_keys(&accel, ctrl_alt_m, false).unwrap(),
-            BindOutcome::Bound
-        );
+        assert_eq!(bind_keys(&accel, ctrl_alt_m).unwrap(), BindOutcome::Bound);
         assert_eq!(accel.keys_of(SEBWATCH), vec![ctrl_alt_m.to_qt()]);
         assert_eq!(accel.keys_of(SYSTEM_MONITOR), vec![META_ESC]);
 
         // Switch back to Win+Esc: taken from System Monitor again.
         assert_eq!(
-            bind_keys(&accel, shortcut::DEFAULT, false).unwrap(),
+            bind_keys(&accel, shortcut::DEFAULT).unwrap(),
             BindOutcome::Bound
         );
         assert_eq!(accel.keys_of(SEBWATCH), vec![META_ESC]);
@@ -787,40 +806,54 @@ mod tests {
     }
 
     #[test]
-    fn conflict_reports_holder_and_keeps_previous_shortcut_intact() {
+    fn conflict_reports_holder_and_preserves_existing_multi_chord_shortcuts() {
         let accel = FakeAccel::with_system_monitor();
         let konsole = &["org.kde.konsole.desktop", "_launch", "Konsole", "Konsole"];
         let ctrl_alt_t = Keys::parse("Ctrl+Alt+T").unwrap();
         let ctrl_alt_s = Keys::parse("Ctrl+Alt+S").unwrap();
+        let alt_f1 = Keys::parse("Alt+F1").unwrap();
         accel.set_entry(konsole, vec![ctrl_alt_t.to_qt()]);
 
-        // Bind Win+Esc to SebWatch first.
-        assert_eq!(
-            bind_keys(&accel, shortcut::DEFAULT, false).unwrap(),
-            BindOutcome::Bound
-        );
+        // SebWatch has multiple chords configured in KDE System Settings.
+        accel.set_entry(SEBWATCH, vec![META_ESC, alt_f1.to_qt()]);
+        accel.set_entry(SYSTEM_MONITOR, vec![]);
 
-        // Trying to take Konsole's chord fails cleanly without changing SebWatch or System Monitor.
+        // Trying to take Konsole's chord fails cleanly without disturbing SebWatch's chords.
         assert_eq!(
-            bind_keys(&accel, ctrl_alt_t, false).unwrap(),
+            bind_keys(&accel, ctrl_alt_t).unwrap(),
             BindOutcome::Conflict("Konsole".into())
         );
-        assert_eq!(accel.keys_of(SEBWATCH), vec![META_ESC]);
+        assert_eq!(accel.keys_of(SEBWATCH), vec![META_ESC, alt_f1.to_qt()]);
         assert!(accel.keys_of(SYSTEM_MONITOR).is_empty());
 
         // Even if System Monitor holds a non-default chord, SebWatch does not steal it.
         accel.set_entry(SYSTEM_MONITOR, vec![ctrl_alt_s.to_qt()]);
         assert_eq!(
-            bind_keys(&accel, ctrl_alt_s, false).unwrap(),
+            bind_keys(&accel, ctrl_alt_s).unwrap(),
             BindOutcome::Conflict("System Monitor".into())
         );
+    }
+
+    #[test]
+    fn bind_keys_rolls_back_system_monitor_on_dbus_errors() {
+        let accel = FakeAccel::with_system_monitor();
+        accel.fail_do_register.set(true);
+        assert!(bind_keys(&accel, shortcut::DEFAULT).is_err());
+        assert_eq!(accel.keys_of(SYSTEM_MONITOR), vec![META_ESC]);
+        assert!(accel.keys_of(SEBWATCH).is_empty());
+
+        let accel = FakeAccel::with_system_monitor();
+        accel.fail_set_shortcut.set(true);
+        assert!(bind_keys(&accel, shortcut::DEFAULT).is_err());
+        assert_eq!(accel.keys_of(SYSTEM_MONITOR), vec![META_ESC]);
+        assert!(accel.keys_of(SEBWATCH).is_empty());
     }
 
     #[test]
     fn toggle_off_restores_system_monitor_only_when_sebwatch_held_win_esc() {
         let accel = FakeAccel::with_system_monitor();
         assert_eq!(
-            bind_keys(&accel, shortcut::DEFAULT, false).unwrap(),
+            bind_keys(&accel, shortcut::DEFAULT).unwrap(),
             BindOutcome::Bound
         );
         unbind_keys(&accel, false).unwrap();
@@ -831,47 +864,34 @@ mod tests {
         // re-add Win+Esc to System Monitor.
         let accel = FakeAccel::default();
         let ctrl_alt_m = Keys::parse("Ctrl+Alt+M").unwrap();
-        assert_eq!(
-            bind_keys(&accel, ctrl_alt_m, false).unwrap(),
-            BindOutcome::Bound
-        );
+        assert_eq!(bind_keys(&accel, ctrl_alt_m).unwrap(), BindOutcome::Bound);
         unbind_keys(&accel, false).unwrap();
         assert!(accel.keys_of(SEBWATCH).is_empty());
         assert!(accel.keys_of(SYSTEM_MONITOR).is_empty());
     }
 
     #[test]
-    fn suspend_and_resume_preserves_shortcut_and_allows_rerecording_win_esc() {
+    fn pick_and_bind_falls_back_when_win_esc_owned_by_another_app() {
+        let accel = FakeAccel::default();
+        accel.set_entry(&["kwin", "Custom", "KWin", "Custom"], vec![META_ESC]);
+        let (keys, conflict) = pick_and_bind(&accel, None).unwrap();
+        assert_eq!(keys, shortcut::FALLBACK);
+        assert_eq!(conflict, None);
+        assert_eq!(accel.keys_of(SEBWATCH), vec![shortcut::FALLBACK.to_qt()]);
+
+        // Saved chord is tried directly without falling back.
         let accel = FakeAccel::with_system_monitor();
-        assert_eq!(
-            bind_keys(&accel, shortcut::DEFAULT, false).unwrap(),
-            BindOutcome::Bound
-        );
-
-        // Suspending clears SebWatch without handing Win+Esc back to System Monitor yet.
-        let suspended = suspend_for_recording(&accel).unwrap().unwrap();
-        assert!(suspended.had_meta_esc());
+        let konsole = &["org.kde.konsole.desktop", "_launch", "Konsole", "Konsole"];
+        let ctrl_alt_t = Keys::parse("Ctrl+Alt+T").unwrap();
+        accel.set_entry(konsole, vec![ctrl_alt_t.to_qt()]);
+        let (keys, conflict) = pick_and_bind(&accel, Some(ctrl_alt_t)).unwrap();
+        assert_eq!(keys, ctrl_alt_t);
+        assert_eq!(conflict.as_deref(), Some("Konsole"));
         assert!(accel.keys_of(SEBWATCH).is_empty());
-        assert!(accel.keys_of(SYSTEM_MONITOR).is_empty());
-
-        // Cancelling restores SebWatch's Win+Esc.
-        resume_suspended(&accel, &suspended).unwrap();
-        assert_eq!(accel.keys_of(SEBWATCH), vec![META_ESC]);
-        assert!(accel.keys_of(SYSTEM_MONITOR).is_empty());
-
-        // Suspending then binding a new chord restores System Monitor's Win+Esc.
-        let suspended = suspend_for_recording(&accel).unwrap().unwrap();
-        let ctrl_alt_m = Keys::parse("Ctrl+Alt+M").unwrap();
-        assert_eq!(
-            bind_keys(&accel, ctrl_alt_m, suspended.had_meta_esc()).unwrap(),
-            BindOutcome::Bound
-        );
-        assert_eq!(accel.keys_of(SEBWATCH), vec![ctrl_alt_m.to_qt()]);
-        assert_eq!(accel.keys_of(SYSTEM_MONITOR), vec![META_ESC]);
     }
 
     #[test]
-    fn startup_sync_respects_kde_system_settings_and_saved_preferences() {
+    fn startup_sync_respects_kde_without_silently_hijacking_win_esc() {
         // 1. KDE already has a custom shortcut configured in System Settings.
         let accel = FakeAccel::with_system_monitor();
         let kde_custom = Keys::parse("Alt+F1").unwrap();
@@ -882,7 +902,6 @@ mod tests {
             SyncResult {
                 keys_label: "Alt+F1".into(),
                 on: true,
-                error: String::new(),
                 save_keys: Some(kde_custom),
                 save_on: Some(true),
             }
@@ -897,7 +916,6 @@ mod tests {
             SyncResult {
                 keys_label: "Ctrl+Alt+M".into(),
                 on: false,
-                error: String::new(),
                 save_keys: None,
                 save_on: None,
             }
@@ -905,42 +923,69 @@ mod tests {
         assert!(accel.keys_of(SEBWATCH).is_empty());
         assert_eq!(accel.keys_of(SYSTEM_MONITOR), vec![META_ESC]);
 
-        // 3. Fresh install (nothing in KDE or settings): takes Win+Esc from System Monitor.
+        // 3. Fresh launch (nothing in KDE or settings): stays OFF and leaves System Monitor alone.
         let accel = FakeAccel::with_system_monitor();
         let sync = startup_sync(&accel, None, None).unwrap();
-        assert_eq!(sync.keys_label, "Win+Esc");
-        assert!(sync.on);
-        assert!(sync.error.is_empty());
-        assert_eq!(accel.keys_of(SEBWATCH), vec![META_ESC]);
-        assert!(accel.keys_of(SYSTEM_MONITOR).is_empty());
-
-        // 4. Fresh start where another app owns Win+Esc: falls back to Ctrl+Alt+Esc.
-        let accel = FakeAccel::default();
-        accel.set_entry(&["kwin", "Custom", "KWin", "Custom"], vec![META_ESC]);
-        let sync = startup_sync(&accel, None, None).unwrap();
-        assert_eq!(sync.keys_label, "Ctrl+Alt+Esc");
-        assert!(sync.on);
-        assert!(sync.error.is_empty());
-        assert_eq!(accel.keys_of(SEBWATCH), vec![shortcut::FALLBACK.to_qt()]);
-
-        // 5. Saved shortcut conflicts with Konsole: kept shown with error, nothing overwritten.
-        let accel = FakeAccel::with_system_monitor();
-        let konsole = &["org.kde.konsole.desktop", "_launch", "Konsole", "Konsole"];
-        let ctrl_alt_t = Keys::parse("Ctrl+Alt+T").unwrap();
-        accel.set_entry(konsole, vec![ctrl_alt_t.to_qt()]);
-        let sync = startup_sync(&accel, Some(ctrl_alt_t), Some(true)).unwrap();
-        assert_eq!(sync.keys_label, "Ctrl+Alt+T");
-        assert!(sync.on);
-        assert_eq!(sync.error, "Ctrl+Alt+T is taken by Konsole.");
+        assert_eq!(
+            sync,
+            SyncResult {
+                keys_label: "Win+Esc".into(),
+                on: false,
+                save_keys: None,
+                save_on: None,
+            }
+        );
         assert!(accel.keys_of(SEBWATCH).is_empty());
+        assert_eq!(accel.keys_of(SYSTEM_MONITOR), vec![META_ESC]);
 
-        // 6. Unrecognized exotic KDE keycode stays untouched and displays "Custom".
+        // 4. User cleared SebWatch's shortcut in KDE System Settings or ran `--unbind-win-esc`:
+        // stays OFF and syncs use-shortcut=off without re-binding.
+        let accel = FakeAccel::with_system_monitor();
+        let sync = startup_sync(&accel, Some(ctrl_alt_m), Some(true)).unwrap();
+        assert_eq!(
+            sync,
+            SyncResult {
+                keys_label: "Ctrl+Alt+M".into(),
+                on: false,
+                save_keys: None,
+                save_on: Some(false),
+            }
+        );
+        assert!(accel.keys_of(SEBWATCH).is_empty());
+        assert_eq!(accel.keys_of(SYSTEM_MONITOR), vec![META_ESC]);
+
+        // 5. Unrecognized exotic KDE keycode stays untouched and displays "Custom".
         let accel = FakeAccel::default();
         accel.set_entry(SEBWATCH, vec![0x0100_0055]);
         let sync = startup_sync(&accel, None, None).unwrap();
         assert_eq!(sync.keys_label, "Custom");
         assert!(sync.on);
-        assert!(sync.error.is_empty());
         assert_eq!(accel.keys_of(SEBWATCH), vec![0x0100_0055]);
+    }
+
+    #[test]
+    fn block_global_shortcuts_does_not_touch_existing_bindings() {
+        let accel = FakeAccel::with_system_monitor();
+        let alt_f1 = Keys::parse("Alt+F1").unwrap();
+        accel.set_entry(SEBWATCH, vec![META_ESC, alt_f1.to_qt()]);
+
+        accel.block_global_shortcuts(true).unwrap();
+        accel.block_global_shortcuts(false).unwrap();
+
+        assert_eq!(*accel.blocked.borrow(), vec![true, false]);
+        assert_eq!(accel.keys_of(SEBWATCH), vec![META_ESC, alt_f1.to_qt()]);
+    }
+
+    #[test]
+    fn kde_desktop_detection_matches_xdg_current_desktop_list() {
+        assert!(is_kde_desktop(Some("KDE")));
+        assert!(is_kde_desktop(Some("kde")));
+        assert!(is_kde_desktop(Some("Plasma:KDE")));
+        assert!(is_kde_desktop(Some("KDE:Wayland")));
+        assert!(!is_kde_desktop(Some("GNOME")));
+        assert!(!is_kde_desktop(Some("ubuntu:GNOME")));
+        assert!(!is_kde_desktop(Some("Hyprland")));
+        assert!(!is_kde_desktop(Some("")));
+        assert!(!is_kde_desktop(None));
     }
 }

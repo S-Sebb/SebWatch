@@ -315,9 +315,16 @@ fn raise(window: MainWindow) {
 }
 
 /// Registers `keys` as the shortcut in place of the one before; None unregisters it. False when
-/// another app has the keys, leaving no shortcut.
+/// another app has the keys (or a punctuation key has no unshifted VK on this layout), leaving no
+/// shortcut.
 fn register(keys: Option<Keys>) -> bool {
-    let (modifiers, key) = keys.map_or((0, 0), Keys::to_win32);
+    let (modifiers, key) = match keys {
+        None => (0, 0),
+        Some(keys) => match keys.to_win32() {
+            Some(pair) => pair,
+            None => return false,
+        },
+    };
     // SAFETY: the listening window lives until exit; its thread answers the message.
     unsafe { SendMessageW(LISTENER.get(), SET_KEYS, modifiers as WPARAM, key as LPARAM) != 0 }
 }

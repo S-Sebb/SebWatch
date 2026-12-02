@@ -1287,8 +1287,8 @@ export global Shortcut {
     // Waiting for the new keys; `held` shows the modifiers pressed so far ("Ctrl+Alt+…").
     in-out property <bool> recording;
     in-out property <string> held;
-    // Recording starts or stops: Windows polls the keys held meanwhile, and Linux suspends
-    // SebWatch's active shortcut so re-recording the same chord reaches the menu.
+    // Recording starts or stops: Windows polls the keys held meanwhile, and Linux blocks global
+    // shortcuts in KGlobalAccel so chords reach the menu.
     callback record(bool);
     // A key pressed while recording, with Ctrl, Alt, Shift and Win.
     callback pressed(string, bool, bool, bool, bool);

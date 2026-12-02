@@ -171,6 +171,30 @@ const QT_NAMED: [(KeyCode, i32); 15] = [
 /// Unshifted ASCII punctuation characters accepted as shortcut keys.
 const PUNCT: [char; 11] = ['-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/', '`'];
 
+/// Decodes a `VkKeyScanW` return value: returns the virtual key only when the character maps to an
+/// unshifted key (high byte 0) on the active keyboard layout.
+#[cfg(any(windows, test))]
+fn decode_vk_key_scan(scanned: i16) -> Option<u16> {
+    if scanned == -1 {
+        return None;
+    }
+    let shift = ((scanned as u16) >> 8) & 0xFF;
+    let vk = (scanned as u16) & 0xFF;
+    (shift == 0 && vk != 0 && vk != 0xFF).then_some(vk)
+}
+
+/// Decodes a `MapVirtualKeyW(..., MAPVK_VK_TO_CHAR)` return value into a supported unshifted
+/// punctuation key on the active keyboard layout, ignoring dead keys (high bit set).
+#[cfg(any(windows, test))]
+fn decode_map_vk_char(mapped: u32) -> Option<KeyCode> {
+    if mapped == 0 || mapped & 0x8000_0000 != 0 {
+        return None;
+    }
+    char::from_u32(mapped & 0xFFFF)
+        .filter(|ch| PUNCT.contains(ch))
+        .map(KeyCode::Punct)
+}
+
 impl KeyCode {
     pub fn name(self) -> String {
         match self {
@@ -276,53 +300,43 @@ impl KeyCode {
     }
 
     #[cfg(windows)]
-    pub fn to_win32_vk(self) -> u16 {
+    pub fn to_win32_vk(self) -> Option<u16> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT,
-            VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-            VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
-            VK_SPACE, VK_TAB, VK_UP,
+            VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, VkKeyScanW,
         };
         match self {
-            KeyCode::Letter(b) | KeyCode::Digit(b) => u16::from(b),
-            KeyCode::Function(n) => VK_F1 + u16::from(n - 1),
-            KeyCode::Escape => VK_ESCAPE,
-            KeyCode::Tab => VK_TAB,
-            KeyCode::Space => VK_SPACE,
-            KeyCode::Backspace => VK_BACK,
-            KeyCode::Return => VK_RETURN,
-            KeyCode::Insert => VK_INSERT,
-            KeyCode::Delete => VK_DELETE,
-            KeyCode::Home => VK_HOME,
-            KeyCode::End => VK_END,
-            KeyCode::PageUp => VK_PRIOR,
-            KeyCode::PageDown => VK_NEXT,
-            KeyCode::Up => VK_UP,
-            KeyCode::Down => VK_DOWN,
-            KeyCode::Left => VK_LEFT,
-            KeyCode::Right => VK_RIGHT,
-            KeyCode::Punct('-') => VK_OEM_MINUS,
-            KeyCode::Punct('=') => VK_OEM_PLUS,
-            KeyCode::Punct('[') => VK_OEM_4,
-            KeyCode::Punct(']') => VK_OEM_6,
-            KeyCode::Punct('\\') => VK_OEM_5,
-            KeyCode::Punct(';') => VK_OEM_1,
-            KeyCode::Punct('\'') => VK_OEM_7,
-            KeyCode::Punct(',') => VK_OEM_COMMA,
-            KeyCode::Punct('.') => VK_OEM_PERIOD,
-            KeyCode::Punct('/') => VK_OEM_2,
-            KeyCode::Punct('`') => VK_OEM_3,
-            KeyCode::Punct(_) => unreachable!("unexpected punctuation key"),
+            KeyCode::Letter(b) | KeyCode::Digit(b) => Some(u16::from(b)),
+            KeyCode::Function(n) => Some(VK_F1 + u16::from(n - 1)),
+            KeyCode::Escape => Some(VK_ESCAPE),
+            KeyCode::Tab => Some(VK_TAB),
+            KeyCode::Space => Some(VK_SPACE),
+            KeyCode::Backspace => Some(VK_BACK),
+            KeyCode::Return => Some(VK_RETURN),
+            KeyCode::Insert => Some(VK_INSERT),
+            KeyCode::Delete => Some(VK_DELETE),
+            KeyCode::Home => Some(VK_HOME),
+            KeyCode::End => Some(VK_END),
+            KeyCode::PageUp => Some(VK_PRIOR),
+            KeyCode::PageDown => Some(VK_NEXT),
+            KeyCode::Up => Some(VK_UP),
+            KeyCode::Down => Some(VK_DOWN),
+            KeyCode::Left => Some(VK_LEFT),
+            KeyCode::Right => Some(VK_RIGHT),
+            KeyCode::Punct(c) => {
+                // SAFETY: `VkKeyScanW` takes any UTF-16 code unit and reads the active layout.
+                let scanned = unsafe { VkKeyScanW(c as u16) };
+                decode_vk_key_scan(scanned)
+            }
         }
     }
 
     #[cfg(windows)]
     pub fn from_win32_vk(vk: u16) -> Option<KeyCode> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT,
-            VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-            VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
-            VK_SPACE, VK_TAB, VK_UP,
+            MAPVK_VK_TO_CHAR, MapVirtualKeyW, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+            VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
+            VK_TAB, VK_UP,
         };
         match vk {
             0x30..=0x39 => Some(KeyCode::Digit(vk as u8)),
@@ -343,18 +357,11 @@ impl KeyCode {
             VK_DOWN => Some(KeyCode::Down),
             VK_LEFT => Some(KeyCode::Left),
             VK_RIGHT => Some(KeyCode::Right),
-            VK_OEM_MINUS => Some(KeyCode::Punct('-')),
-            VK_OEM_PLUS => Some(KeyCode::Punct('=')),
-            VK_OEM_4 => Some(KeyCode::Punct('[')),
-            VK_OEM_6 => Some(KeyCode::Punct(']')),
-            VK_OEM_5 => Some(KeyCode::Punct('\\')),
-            VK_OEM_1 => Some(KeyCode::Punct(';')),
-            VK_OEM_7 => Some(KeyCode::Punct('\'')),
-            VK_OEM_COMMA => Some(KeyCode::Punct(',')),
-            VK_OEM_PERIOD => Some(KeyCode::Punct('.')),
-            VK_OEM_2 => Some(KeyCode::Punct('/')),
-            VK_OEM_3 => Some(KeyCode::Punct('`')),
-            _ => None,
+            _ => {
+                // SAFETY: `MapVirtualKeyW` translates any virtual-key code using the active layout.
+                let mapped = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_CHAR) };
+                decode_map_vk_char(mapped)
+            }
         }
     }
 }
@@ -401,6 +408,8 @@ impl Keys {
     /// from every other app.
     pub fn pressed(text: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<Keys> {
         let key = KeyCode::from_slint(text)?;
+        #[cfg(windows)]
+        key.to_win32_vk()?;
         let modifiers = Modifiers::new(win, ctrl, alt, shift);
         Self::usable(Keys { modifiers, key })
     }
@@ -425,7 +434,12 @@ impl Keys {
         if self.modifiers.meta {
             mods |= QT_META;
         }
-        mods | self.key.to_qt()
+        let key = if self.modifiers.shift && self.key == KeyCode::Tab {
+            QT_KEY_BACKTAB
+        } else {
+            self.key.to_qt()
+        };
+        mods | key
     }
 
     /// Parses a combined Qt key code returned by `KGlobalAccel` back into `Keys`.
@@ -445,12 +459,14 @@ impl Keys {
         Self::usable(Keys { modifiers, key })
     }
 
-    /// Win32 `(MOD_*, VK_*)` pair for `RegisterHotKey`.
+    /// Win32 `(MOD_*, VK_*)` pair for `RegisterHotKey`, or `None` if a punctuation key has no
+    /// unshifted virtual key on the active keyboard layout.
     #[cfg(windows)]
-    pub fn to_win32(self) -> (u32, u16) {
+    pub fn to_win32(self) -> Option<(u32, u16)> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
         };
+        let vk = self.key.to_win32_vk()?;
         let mut mods = 0;
         if self.modifiers.meta {
             mods |= MOD_WIN;
@@ -464,7 +480,7 @@ impl Keys {
         if self.modifiers.shift {
             mods |= MOD_SHIFT;
         }
-        (mods, self.key.to_win32_vk())
+        Some((mods, vk))
     }
 }
 
@@ -653,10 +669,17 @@ mod tests {
             assert_eq!(Keys::from_qt(keys.to_qt()), Some(keys), "{name}");
         }
 
-        // Backtab and keypad Enter normalize cleanly.
+        // Shift+Tab emits Qt::Key_Backtab (0x0100_0002), while plain Ctrl+Tab emits Qt::Key_Tab.
+        let ctrl_shift_tab = Keys::parse("Ctrl+Shift+Tab").unwrap();
+        assert_eq!(ctrl_shift_tab.to_qt(), QT_CTRL | QT_SHIFT | 0x0100_0002);
+        assert_eq!(Keys::from_qt(ctrl_shift_tab.to_qt()), Some(ctrl_shift_tab));
         assert_eq!(
-            Keys::from_qt(QT_CTRL | QT_SHIFT | 0x0100_0002),
-            Keys::parse("Ctrl+Shift+Tab")
+            Keys::parse("Ctrl+Tab").unwrap().to_qt(),
+            QT_CTRL | 0x0100_0001
+        );
+        assert_eq!(
+            Keys::from_qt(QT_CTRL | QT_SHIFT | 0x0100_0001),
+            Some(ctrl_shift_tab)
         );
         assert_eq!(
             Keys::from_qt(QT_CTRL | 0x0100_0005),
@@ -674,6 +697,33 @@ mod tests {
             key: KeyCode::Letter(b'M'),
         };
         assert_eq!(direct, ctrl_alt_m);
+    }
+
+    #[test]
+    fn win32_layout_punctuation_decoders_require_unshifted_non_dead_keys() {
+        use super::{decode_map_vk_char, decode_vk_key_scan};
+
+        // Unshifted OEM key on active layout (high byte 0).
+        assert_eq!(decode_vk_key_scan(0x00BD), Some(0xBD));
+        // Shifted key (e.g. '/' via Shift+7 on German QWERTZ, high byte 1) or AltGr (6): rejected.
+        assert_eq!(decode_vk_key_scan(0x0137), None);
+        assert_eq!(decode_vk_key_scan(0x0651), None);
+        // Unmapped character (-1) or 0xFF low byte: rejected.
+        assert_eq!(decode_vk_key_scan(-1), None);
+        assert_eq!(decode_vk_key_scan(0x00FF), None);
+
+        // MapVirtualKeyW unshifted punctuation vs dead key vs non-punctuation.
+        assert_eq!(
+            decode_map_vk_char(u32::from(b'-')),
+            Some(KeyCode::Punct('-'))
+        );
+        assert_eq!(
+            decode_map_vk_char(u32::from(b'/')),
+            Some(KeyCode::Punct('/'))
+        );
+        assert_eq!(decode_map_vk_char(0x8000_0000 | u32::from(b'`')), None);
+        assert_eq!(decode_map_vk_char(0), None);
+        assert_eq!(decode_map_vk_char(u32::from(b'!')), None);
     }
 
     #[test]
