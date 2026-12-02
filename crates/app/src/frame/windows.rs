@@ -32,13 +32,40 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
 };
 
-use crate::{MainWindow, Theme, WindowFrame};
+use crate::{MainWindow, SetupWindow, Theme, WindowFrame};
 
 thread_local! {
     static WINDOW: Cell<Option<HWND>> = const { Cell::new(None) };
     static COMPONENT: std::cell::RefCell<Weak<MainWindow>> = Default::default();
     static HOVER: Cell<bool> = const { Cell::new(false) };
     static PRESSED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn decorate_setup(window: &SetupWindow) {
+    let frame = window.global::<WindowFrame>();
+    frame.on_system_shadow(|on| {
+        if let Some(hwnd) = WINDOW.get() {
+            shadow(hwnd, on);
+        }
+    });
+    let weak = window.as_weak();
+    let _ = slint::spawn_local(async move {
+        let Some(component) = weak.upgrade() else {
+            return;
+        };
+        let Ok(window) = component.window().winit_window().await else {
+            return;
+        };
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = handle.hwnd.get() as HWND;
+        WINDOW.set(Some(hwnd));
+        shadow(hwnd, !component.global::<Theme>().get_picnic());
+    });
 }
 
 pub fn decorate(window: &MainWindow) {

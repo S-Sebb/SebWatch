@@ -820,6 +820,48 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// Checks whether KDE Plasma's `KGlobalAccel` is active for the setup wizard's shortcut row.
+pub fn setup_shortcut_unavailable() -> Option<&'static str> {
+    match connect_kglobalaccel() {
+        DesktopAccel::Ready(_) => None,
+        DesktopAccel::NotKde => Some(kde_required()),
+        DesktopAccel::KdeUnavailable => Some(kde_read_error()),
+    }
+}
+
+/// Blocks/unblocks KDE global shortcuts while the setup wizard records a chord.
+pub fn setup_shortcut_record(on: bool) {
+    record(on);
+}
+
+/// Returns whether SebWatch currently has a global shortcut bound in KDE `KGlobalAccel`.
+pub fn setup_shortcut_bound() -> bool {
+    let Ok(connection) = Connection::session() else {
+        return false;
+    };
+    let Ok(accel) = global_accel(&connection) else {
+        return false;
+    };
+    accel.shortcut(SEBWATCH).is_ok_and(|keys| !keys.is_empty())
+}
+
+/// Applies the setup wizard's shortcut choice in KDE `KGlobalAccel`.
+/// Returns `Ok(Some(conflict_message))` if another app holds the chord, `Ok(None)` on success.
+pub fn setup_apply_shortcut(keys: Option<Keys>) -> Result<Option<String>, String> {
+    let connection = Connection::session().map_err(|_| update_error().to_string())?;
+    let accel = global_accel(&connection).map_err(|_| update_error().to_string())?;
+    match keys {
+        Some(keys) => match bind_keys(&accel, keys).map_err(|_| update_error().to_string())? {
+            BindOutcome::Bound => Ok(None),
+            BindOutcome::Conflict(holder) => Ok(Some(taken(keys, &holder))),
+        },
+        None => {
+            unbind_keys(&accel, false).map_err(|_| update_error().to_string())?;
+            Ok(None)
+        }
+    }
+}
+
 /// A start that failed: stderr, already written, says it.
 pub fn fatal(_error: &str) {}
 

@@ -160,6 +160,11 @@ pub fn theme() -> ThemeChoice {
     parse_theme(&read())
 }
 
+/// Whether the user has explicitly saved a `theme=` setting.
+pub fn has_saved_theme() -> bool {
+    !get(&read(), "theme").is_empty()
+}
+
 pub fn save_theme(choice: ThemeChoice) {
     save("theme", format_theme(choice));
 }
@@ -167,6 +172,11 @@ pub fn save_theme(choice: ThemeChoice) {
 /// System when nothing is saved yet.
 pub fn language() -> LanguageChoice {
     parse_language(&read())
+}
+
+/// Whether the user has explicitly saved a `language=` setting.
+pub fn has_saved_language() -> bool {
+    !get(&read(), "language").is_empty()
 }
 
 pub fn save_language(choice: LanguageChoice) {
@@ -208,7 +218,6 @@ fn parse_shortcut_on_saved(text: &str) -> Option<bool> {
 }
 
 /// Explicitly saved shortcut toggle (`use-shortcut=on|off`), or None when unset.
-#[cfg(target_os = "linux")]
 pub fn shortcut_on_saved() -> Option<bool> {
     parse_shortcut_on_saved(&read())
 }

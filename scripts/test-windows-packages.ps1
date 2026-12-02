@@ -1,10 +1,9 @@
-# Install/uninstall round-trip test for the Windows release packages (MSI and portable zip).
-# Runs elevated on Windows (e.g. GitHub Actions windows-latest).
-# Usage: scripts\test-windows-packages.ps1 [-Msi <path>] [-Zip <path>]
-# One PASS or FAIL line per check; msiexec and app logs in target\logs\.
+# Install, upgrade, launch, and uninstall round-trip test for the Windows Setup installer
+# (SebWatch-setup-<version>.exe). Runs elevated on Windows (e.g. GitHub Actions windows-latest).
+# Usage: scripts\test-windows-packages.ps1 [-Setup <path>]
+# One PASS or FAIL line per check; Inno Setup and app logs in target\logs\.
 param(
-    [string]$Msi = '',
-    [string]$Zip = ''
+    [string]$Setup = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,33 +20,19 @@ if ($cargoToml -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')
     $expectedVersion = $Matches[1]
 }
 
-if (-not $Msi) {
-    $found = Get-ChildItem -Path $packagesDir -Filter 'SebWatch-*-x86_64.msi' -ErrorAction SilentlyContinue |
+if (-not $Setup) {
+    $found = Get-ChildItem -Path $packagesDir -Filter 'SebWatch-setup-*.exe' -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime | Select-Object -Last 1
     if (-not $found) {
-        Write-Output "MISSING: msi in $packagesDir (run scripts/package msi or pass -Msi)"
+        Write-Output "MISSING: Windows Setup installer in $packagesDir (run scripts/package windows or pass -Setup)"
         exit 1
     }
-    $Msi = $found.FullName
-} elseif (-not (Test-Path $Msi)) {
-    Write-Output "MISSING: $Msi not found"
+    $Setup = $found.FullName
+} elseif (-not (Test-Path $Setup)) {
+    Write-Output "MISSING: $Setup not found"
     exit 1
 }
-$Msi = (Resolve-Path $Msi).Path
-
-if (-not $Zip) {
-    $found = Get-ChildItem -Path $packagesDir -Filter 'SebWatch-*-x86_64.zip' -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime | Select-Object -Last 1
-    if (-not $found) {
-        Write-Output "MISSING: zip in $packagesDir (run scripts/package zip or pass -Zip)"
-        exit 1
-    }
-    $Zip = $found.FullName
-} elseif (-not (Test-Path $Zip)) {
-    Write-Output "MISSING: $Zip not found"
-    exit 1
-}
-$Zip = (Resolve-Path $Zip).Path
+$Setup = (Resolve-Path $Setup).Path
 
 # Runs a native executable without turning stderr into a terminating PowerShell error.
 function Invoke-Native([string]$File, [string[]]$Arguments) {
@@ -68,6 +53,7 @@ function Invoke-Native([string]$File, [string[]]$Arguments) {
 $installDir = Join-Path $env:ProgramFiles 'SebWatch'
 $shortcutPath = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\SebWatch.lnk'
 $regPath = 'HKLM:\SOFTWARE\SebWatch'
+$arpKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{4F3A7B6E-8C2D-4E91-A5B0-9D1C6E3F2A84}_is1'
 
 # Preflight: refuse to run if SebWatch is already running or installed, so local runs cannot
 # overwrite and then uninstall a real install.
@@ -104,7 +90,7 @@ public static class SebWatchPkgWin32 {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd, StringBuilder sb, int max);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
 
-    public static IntPtr FindWindowForPid(uint pid) {
+    public static IntPtr FindWindowForPid(uint pid, string prefix) {
         IntPtr found = IntPtr.Zero;
         EnumWindows(delegate(IntPtr h, IntPtr l) {
             uint p = 0;
@@ -112,7 +98,7 @@ public static class SebWatchPkgWin32 {
             if (p == pid && IsWindowVisible(h)) {
                 StringBuilder sb = new StringBuilder(256);
                 GetWindowText(h, sb, sb.Capacity);
-                if (sb.ToString().StartsWith("SebWatch", StringComparison.OrdinalIgnoreCase)) {
+                if (sb.ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) {
                     found = h;
                     return false;
                 }
@@ -141,7 +127,7 @@ function Invoke-Check([string]$Name, [scriptblock]$Body) {
     }
 }
 
-function Test-AppLaunches([string]$ExePath, [string]$Tag) {
+function Test-WindowLaunches([string]$ExePath, [string[]]$Arguments, [string]$TitlePrefix, [string]$Tag) {
     $tempHome = Join-Path ([IO.Path]::GetTempPath()) ("sebwatch-pkg-" + $Tag + "-" + [guid]::NewGuid().ToString('N'))
     $tempRoaming = Join-Path $tempHome 'roaming'
     $tempLocal = Join-Path $tempHome 'local'
@@ -157,8 +143,16 @@ function Test-AppLaunches([string]$ExePath, [string]$Tag) {
         $env:APPDATA = $tempRoaming
         $env:LOCALAPPDATA = $tempLocal
         try {
-            $proc = Start-Process -FilePath $ExePath -PassThru `
-                -RedirectStandardOutput $appOut -RedirectStandardError $appErr
+            $startParams = @{
+                FilePath               = $ExePath
+                PassThru               = $true
+                RedirectStandardOutput = $appOut
+                RedirectStandardError  = $appErr
+            }
+            if ($Arguments -and $Arguments.Count -gt 0) {
+                $startParams.ArgumentList = $Arguments
+            }
+            $proc = Start-Process @startParams
             $script:StartedProcs.Add($proc)
         } finally {
             $env:APPDATA = $origAppData
@@ -169,13 +163,13 @@ function Test-AppLaunches([string]$ExePath, [string]$Tag) {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         while ($hwnd -eq [IntPtr]::Zero -and $clock.ElapsedMilliseconds -lt 30000 -and -not $proc.HasExited) {
             Start-Sleep -Milliseconds 200
-            $hwnd = [SebWatchPkgWin32]::FindWindowForPid([uint32]$proc.Id)
+            $hwnd = [SebWatchPkgWin32]::FindWindowForPid([uint32]$proc.Id, $TitlePrefix)
         }
         if ($proc.HasExited) {
             throw "exited early with code $($proc.ExitCode) (see $appErr)"
         }
         if ($hwnd -eq [IntPtr]::Zero) {
-            throw "window did not appear within 30 s (see $appErr)"
+            throw "window '$TitlePrefix' did not appear within 30 s (see $appErr)"
         }
 
         # Let it survive the initial refresh tick.
@@ -203,32 +197,66 @@ function Test-AppLaunches([string]$ExePath, [string]$Tag) {
     }
 }
 
-$installLog = Join-Path $logsDir 'msi-install.log'
-$uninstallLog = Join-Path $logsDir 'msi-uninstall.log'
-$msiInstalled = $false
-$zipStage = Join-Path ([IO.Path]::GetTempPath()) ("sebwatch-zip-test-" + [guid]::NewGuid().ToString('N'))
+function Invoke-SilentUninstall([string]$LogFile) {
+    $unins = Join-Path $installDir 'unins000.exe'
+    if (-not (Test-Path -LiteralPath $unins)) {
+        return
+    }
+    $p = Start-Process -FilePath $unins `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$LogFile") `
+        -Wait -PassThru
+    if ($p.ExitCode -ne 0) {
+        throw "unins000.exe exited with code $($p.ExitCode) (see $LogFile)"
+    }
+    # Inno's uninstaller hands off to a temporary copy in %TEMP%; wait for it to finish cleaning up.
+    $deadline = (Get-Date).AddMinutes(2)
+    while ((Test-Path -LiteralPath $arpKey) -or (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$env:TEMP\*-uninstall.tmp\*" })) {
+        if ((Get-Date) -gt $deadline) {
+            throw "uninstaller did not finish within 2 minutes"
+        }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+$installLog = Join-Path $logsDir 'setup-install.log'
+$upgradeLog = Join-Path $logsDir 'setup-upgrade.log'
+$uninstallLog = Join-Path $logsDir 'setup-uninstall.log'
+$installed = $false
 
 try {
-    # 1. MSI install
-    Invoke-Check 'msi-install' {
-        $p = Start-Process -FilePath 'msiexec.exe' `
-            -ArgumentList @('/i', "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$installLog`"") `
+    # 1. Silent Setup install
+    Invoke-Check 'setup-install' {
+        $p = Start-Process -FilePath $Setup `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOUSERSTEPS', "/LOG=$installLog") `
             -Wait -PassThru
-        # 3010 (ERROR_SUCCESS_REBOOT_REQUIRED) means the product and service were installed; mark
-        # it installed before failing so finally still uninstalls and cleans up the host.
-        if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) {
-            $script:msiInstalled = $true
+        if (Test-Path -LiteralPath $installDir) {
+            $script:installed = $true
         }
         if ($p.ExitCode -ne 0) {
-            throw "msiexec /i exited with code $($p.ExitCode) (see $installLog)"
+            throw "Setup exited with code $($p.ExitCode) (see $installLog)"
         }
+        $script:installed = $true
     }
 
-    if ($msiInstalled) {
-        # 2. Installed files
-        Invoke-Check 'msi-files' {
-            foreach ($name in @('sebwatch.exe', 'sebwatch-net.exe', 'LICENSE')) {
-                $path = Join-Path $installDir $name
+    if ($installed) {
+        # 2. Installed files (binaries, icon, license, and uninstaller look assets)
+        Invoke-Check 'setup-files' {
+            $expectedFiles = @(
+                'sebwatch.exe',
+                'sebwatch-net.exe',
+                'LICENSE',
+                'sebwatch.ico',
+                'unins000.exe',
+                'look\cloth.png',
+                'look\small-1.png',
+                'look\small-2.png',
+                'look\Jersey10-Regular.ttf',
+                'look\Nunito-Bold.ttf',
+                'look\OFL-Jersey10.txt',
+                'look\OFL-Nunito.txt'
+            )
+            foreach ($rel in $expectedFiles) {
+                $path = Join-Path $installDir $rel
                 if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
                     throw "missing $path"
                 }
@@ -236,7 +264,7 @@ try {
         }
 
         # 3. All-users Start Menu shortcut
-        Invoke-Check 'msi-shortcut' {
+        Invoke-Check 'setup-shortcut' {
             if (-not (Test-Path -LiteralPath $shortcutPath -PathType Leaf)) {
                 throw "missing $shortcutPath"
             }
@@ -249,7 +277,7 @@ try {
         }
 
         # 4. Registry marker and Add/Remove Programs registration
-        Invoke-Check 'msi-registry' {
+        Invoke-Check 'setup-registry' {
             if (-not (Test-Path -LiteralPath $regPath)) {
                 throw "missing registry key $regPath"
             }
@@ -261,10 +289,12 @@ try {
                 throw "InstallDir '$val' != '$installDir'"
             }
 
-            $arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-                Where-Object { $_.DisplayName -eq 'SebWatch' } | Select-Object -First 1
-            if (-not $arp) {
-                throw "Add/Remove Programs entry for SebWatch not found"
+            if (-not (Test-Path -LiteralPath $arpKey)) {
+                throw "Add/Remove Programs key $arpKey not found"
+            }
+            $arp = Get-ItemProperty -LiteralPath $arpKey
+            if ($arp.DisplayName -ne 'SebWatch') {
+                throw "ARP DisplayName '$($arp.DisplayName)' != 'SebWatch'"
             }
             if ($arp.Publisher -ne 'S-Sebb') {
                 throw "ARP Publisher '$($arp.Publisher)' != 'S-Sebb'"
@@ -275,7 +305,7 @@ try {
         }
 
         # 5. SebWatchHelper service running, auto-start, failure recovery configured
-        Invoke-Check 'msi-service' {
+        Invoke-Check 'setup-service' {
             $q = Invoke-Native 'sc.exe' @('query', 'SebWatchHelper')
             if ($q.ExitCode -ne 0) {
                 throw "sc.exe query SebWatchHelper exited $($q.ExitCode): $($q.Output)"
@@ -298,7 +328,7 @@ try {
         }
 
         # 6. SebWatchETW kernel session active
-        Invoke-Check 'msi-etw' {
+        Invoke-Check 'setup-etw' {
             $etw = Invoke-Native 'logman.exe' @('query', 'SebWatchETW', '-ets')
             if ($etw.ExitCode -ne 0 -or $etw.Output -notmatch 'SebWatchETW') {
                 throw "SebWatchETW session not active (exit $($etw.ExitCode)): $($etw.Output)"
@@ -306,7 +336,7 @@ try {
         }
 
         # 7. Named pipe \\.\pipe\sebwatch-net returns a valid protocol-1 snapshot
-        Invoke-Check 'msi-pipe' {
+        Invoke-Check 'setup-pipe' {
             $lines = $null
             $lastErr = $null
             for ($attempt = 1; $attempt -le 3; $attempt++) {
@@ -364,23 +394,37 @@ try {
         }
 
         # 8. Installed sebwatch.exe launches cleanly
-        Invoke-Check 'msi-starts' {
-            Test-AppLaunches -ExePath (Join-Path $installDir 'sebwatch.exe') -Tag 'msi'
+        Invoke-Check 'setup-starts' {
+            Test-WindowLaunches -ExePath (Join-Path $installDir 'sebwatch.exe') -Arguments @() -TitlePrefix 'SebWatch' -Tag 'app'
         }
 
-        # 9. MSI uninstall
-        Invoke-Check 'msi-uninstall' {
-            $p = Start-Process -FilePath 'msiexec.exe' `
-                -ArgumentList @('/x', "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$uninstallLog`"") `
+        # 9. Setup wizard launches cleanly at Common settings
+        Invoke-Check 'setup-wizard' {
+            Test-WindowLaunches -ExePath (Join-Path $installDir 'sebwatch.exe') -Arguments @('--setup-step', '2') -TitlePrefix 'SebWatch Setup' -Tag 'wizard'
+        }
+
+        # 10. In-place silent upgrade while SebWatchHelper is running
+        Invoke-Check 'setup-upgrade' {
+            $p = Start-Process -FilePath $Setup `
+                -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOUSERSTEPS', "/LOG=$upgradeLog") `
                 -Wait -PassThru
             if ($p.ExitCode -ne 0) {
-                throw "msiexec /x exited with code $($p.ExitCode) (see $uninstallLog)"
+                throw "upgrade Setup exited with code $($p.ExitCode) (see $upgradeLog)"
             }
-            $script:msiInstalled = $false
+            $svc = Get-Service -Name 'SebWatchHelper'
+            if ($svc.Status -ne 'Running') {
+                throw "SebWatchHelper status after upgrade is $($svc.Status), expected Running"
+            }
         }
 
-        # 10. Nothing left behind after uninstall
-        Invoke-Check 'msi-nothing-left' {
+        # 11. Silent uninstall
+        Invoke-Check 'setup-uninstall' {
+            Invoke-SilentUninstall -LogFile $uninstallLog
+            $script:installed = $false
+        }
+
+        # 12. Nothing left behind after uninstall
+        Invoke-Check 'setup-nothing-left' {
             $q = $null
             $deadline = [Diagnostics.Stopwatch]::StartNew()
             do {
@@ -413,10 +457,8 @@ try {
                 throw "\\.\pipe\sebwatch-net still accepting connections after uninstall"
             }
 
-            $arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-                Where-Object { $_.DisplayName -eq 'SebWatch' } | Select-Object -First 1
-            if ($arp) {
-                throw "Add/Remove Programs entry for SebWatch still present after uninstall"
+            if (Test-Path -LiteralPath $arpKey) {
+                throw "Add/Remove Programs entry $arpKey still present after uninstall"
             }
             if (Test-Path -LiteralPath $installDir) {
                 throw "$installDir still exists after uninstall"
@@ -427,38 +469,6 @@ try {
             if (Test-Path -LiteralPath $regPath) {
                 throw "$regPath still exists after uninstall"
             }
-        }
-    }
-
-    # 11. Portable zip contents
-    $zipExtracted = $false
-    Invoke-Check 'zip-extract' {
-        New-Item -ItemType Directory -Path $zipStage -Force | Out-Null
-        Expand-Archive -Path $Zip -DestinationPath $zipStage -Force
-        $exe = Join-Path $zipStage 'sebwatch.exe'
-        $lic = Join-Path $zipStage 'LICENSE'
-        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-            throw "missing sebwatch.exe at root of portable zip"
-        }
-        if (-not (Test-Path -LiteralPath $lic -PathType Leaf)) {
-            throw "missing LICENSE at root of portable zip"
-        }
-        $helper = @(Get-ChildItem -Path $zipStage -Recurse -Filter 'sebwatch-net.exe' -ErrorAction SilentlyContinue)
-        if ($helper.Count -gt 0) {
-            throw "portable zip must not contain sebwatch-net.exe"
-        }
-        $entries = @(Get-ChildItem -Path $zipStage -Recurse)
-        if ($entries.Count -ne 2) {
-            $names = ($entries | ForEach-Object { $_.Name }) -join ', '
-            throw "portable zip should contain only sebwatch.exe and LICENSE, found: $names"
-        }
-        $script:zipExtracted = $true
-    }
-
-    # 12. Portable zip sebwatch.exe launches cleanly
-    if ($zipExtracted) {
-        Invoke-Check 'zip-starts' {
-            Test-AppLaunches -ExePath (Join-Path $zipStage 'sebwatch.exe') -Tag 'zip'
         }
     }
 } finally {
@@ -473,12 +483,12 @@ try {
             $p.Dispose()
         }
     }
-    if ($msiInstalled) {
-        Start-Process -FilePath 'msiexec.exe' `
-            -ArgumentList @('/x', "`"$Msi`"", '/qn', '/norestart') `
-            -Wait -ErrorAction SilentlyContinue | Out-Null
+    if ($installed) {
+        try {
+            Invoke-SilentUninstall -LogFile (Join-Path $logsDir 'setup-cleanup-uninstall.log')
+        } catch {
+        }
     }
-    Remove-Item -Path $zipStage -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 if ($script:Failed) {

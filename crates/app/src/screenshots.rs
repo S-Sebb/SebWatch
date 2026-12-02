@@ -3260,3 +3260,132 @@ fn language_screenshots() {
     shot.tap(Key::Escape);
     ui.hide().unwrap();
 }
+
+/// Renders every step of the SebChat/Picnic setup wizard (plus Dark, Light, and Chinese previews)
+/// offscreen to `$SEBWATCH_SCREENSHOTS` for visual inspection.
+#[test]
+#[ignore = "run with SEBWATCH_SCREENSHOTS=<dir> cargo test -p sebwatch --bin sebwatch screenshots::setup_screenshots -- --ignored --exact"]
+fn setup_screenshots() {
+    let dir = std::path::PathBuf::from(
+        std::env::var("SEBWATCH_SCREENSHOTS").unwrap_or_else(|_| "target/screenshots".into()),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let now = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(Offscreen {
+        window: window.clone(),
+        now: now.clone(),
+    }))
+    .unwrap();
+
+    let ui = crate::SetupWindow::new().unwrap();
+    let art = ui.global::<crate::Art>();
+    art.set_cloth(crate::art::cloth());
+    art.set_hatch(crate::art::hatch());
+    ui.global::<Theme>().set_windows(false);
+    ui.global::<Theme>().set_desktop_dark(true);
+    crate::i18n::apply_setup_resolved(&ui, LanguageChoice::English, crate::i18n::Language::En);
+
+    let state = ui.global::<crate::SetupState>();
+    state.set_version(env!("CARGO_PKG_VERSION").into());
+    state.set_first_step(0);
+    state.set_theme_choice(ThemeChoice::Sebchat);
+    state.set_language_choice(LanguageChoice::System);
+    state.set_shortcut_on(true);
+    state.set_shortcut_keys("Win+Esc".into());
+    state.set_helper_on(true);
+    state.set_auto_update(true);
+    state.set_open_app(true);
+
+    ui.show().unwrap();
+
+    let resize = |choice: ThemeChoice| {
+        ui.global::<Theme>().set_choice(choice);
+        state.set_theme_choice(choice);
+        let drop = ui.global::<WindowFrame>().get_drop() as u32;
+        let shot = Shot {
+            window: window.clone(),
+            now: now.clone(),
+            width: 600 + drop,
+            height: 550 + drop,
+        };
+        window.set_size(PhysicalSize::new(shot.width, shot.height));
+        shot
+    };
+
+    // 1. Welcome (SebChat)
+    let shot = resize(ThemeChoice::Sebchat);
+    state.set_step(0);
+    shot.save(&shot.render(), &dir.join("setup-0-welcome.png"));
+
+    // 2. Installing (SebChat)
+    state.set_step(1);
+    state.set_install_phase(0);
+    shot.save(&shot.render(), &dir.join("setup-1-installing.png"));
+
+    // 3. Common settings (SebChat, English)
+    state.set_step(2);
+    shot.save(&shot.render(), &dir.join("setup-2-common-sebchat.png"));
+
+    // 4. Common settings (Dark, English)
+    let shot_dark = resize(ThemeChoice::Dark);
+    shot_dark.save(&shot_dark.render(), &dir.join("setup-2-common-dark.png"));
+
+    // 5. Common settings (Light, English)
+    let shot_light = resize(ThemeChoice::Light);
+    shot_light.save(&shot_light.render(), &dir.join("setup-2-common-light.png"));
+
+    // 6. Common settings (SebChat, Simplified Chinese)
+    let shot = resize(ThemeChoice::Sebchat);
+    crate::i18n::apply_setup_resolved(&ui, LanguageChoice::ZhCn, crate::i18n::Language::ZhCn);
+    state.set_language_choice(LanguageChoice::ZhCn);
+    shot.save(&shot.render(), &dir.join("setup-2-common-zh.png"));
+
+    // 7. Ready - all checks OK (SebChat, English)
+    crate::i18n::apply_setup_resolved(&ui, LanguageChoice::English, crate::i18n::Language::En);
+    state.set_language_choice(LanguageChoice::English);
+    state.set_step(3);
+    state.set_ready(true);
+    state.set_ready_checks(
+        Rc::new(slint::VecModel::from(vec![
+            crate::SetupCheck {
+                kind: 0,
+                ok: true,
+                text: "Network helper is running".into(),
+                action: "".into(),
+            },
+            crate::SetupCheck {
+                kind: 1,
+                ok: true,
+                text: "Global shortcut (Win+Esc) is ready".into(),
+                action: "".into(),
+            },
+        ]))
+        .into(),
+    );
+    shot.save(&shot.render(), &dir.join("setup-3-ready.png"));
+
+    // 8. Ready - one check needs attention (SebChat, English)
+    state.set_ready(false);
+    state.set_ready_checks(
+        Rc::new(slint::VecModel::from(vec![
+            crate::SetupCheck {
+                kind: 0,
+                ok: false,
+                text: "Network helper isn't running yet".into(),
+                action: "Start".into(),
+            },
+            crate::SetupCheck {
+                kind: 1,
+                ok: true,
+                text: "Global shortcut (Win+Esc) is ready".into(),
+                action: "".into(),
+            },
+        ]))
+        .into(),
+    );
+    shot.save(&shot.render(), &dir.join("setup-3-ready-fix.png"));
+
+    ui.hide().unwrap();
+}

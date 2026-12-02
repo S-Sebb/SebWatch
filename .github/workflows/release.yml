@@ -1,15 +1,15 @@
 name: Release packages
 
-# A pushed vX.Y.Z tag builds the rpm, AppImage, MSI and portable zip, tests them and attaches them
-# to that tag's release. The release itself, with its patch notes, is made by hand
-# (docs/release.md); if it doesn't exist yet, the job makes a draft, so nothing is ever published
-# from here. Run by hand (workflow_dispatch) or on a PR, it builds and tests all four and keeps
-# them as the run's artifacts only.
+# A pushed vX.Y.Z tag builds the Linux `.sh` installer and Windows Setup `.exe`, tests both, and
+# attaches them (with SHA256SUMS) to that tag's release. The release itself, with its patch notes,
+# is made by hand (docs/release.md); if it doesn't exist yet, the job makes a draft, so nothing is
+# ever published from here. Run by hand (workflow_dispatch) or on a PR, it builds and tests both
+# installers and keeps them as the run's artifacts only.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-  # A PR that changes how the packages build builds and tests them the same way.
+  # A PR that changes how the installers build or run builds and tests them the same way.
   pull_request:
     paths:
       [
@@ -19,114 +19,92 @@ on:
         "scripts/test-packages",
         "scripts/test-windows-packages.ps1",
         "crates/net/**",
+        "crates/app/src/setup.rs",
+        "crates/app/src/update.rs",
+        "crates/app/ui/setup.slint",
+        "crates/app/fonts/**",
         "art/sebwatch.ico",
+        "art/icons/**",
         "Cargo.toml",
         "Cargo.lock",
       ]
 
 jobs:
-  rpm:
+  linux-setup:
     runs-on: ubuntu-24.04
     container: fedora:44
     steps:
       - name: Install build tools
-        run: dnf -y install git cargo rust gcc rpm-build fontconfig-devel freetype-devel libxkbcommon-devel
+        run: dnf -y install git cargo rust gcc rpm-build cpio fontconfig-devel freetype-devel libxkbcommon-devel
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: scripts/package rpm
+      - name: Build Linux installer
+        run: scripts/package linux
       - uses: actions/upload-artifact@v4
         with:
-          name: rpm
-          path: target/packages/*.rpm
+          name: linux-setup
+          path: target/packages/SebWatch-setup-*-linux-x86_64.sh
           if-no-files-found: error
 
-  appimage:
-    # The oldest supported runner: the AppImage needs a glibc at least as new as the build's.
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install system libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev
-      - name: Build
-        run: scripts/package appimage
-      - uses: actions/upload-artifact@v4
-        with:
-          name: appimage
-          path: target/packages/*.AppImage
-          if-no-files-found: error
-
-  msi:
+  windows-setup:
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-python@v5
         with:
-          dotnet-version: "8.x"
-      - name: Build
+          python-version: "3.13"
+      - name: Install Pillow
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check --quiet pillow
+      - name: Install Inno Setup 6.7.4
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP\innosetup.exe"
+          curl.exe --limit-rate 35M -sSfL -o $exe https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+          if ((Get-FileHash $exe).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+            throw 'Inno Setup: checksum mismatch'
+          }
+          Start-Process -Wait $exe '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=$env:RUNNER_TEMP\inno"
+      - name: Build Windows installer
         shell: bash
-        run: scripts/package msi
+        env:
+          ISCC: ${{ runner.temp }}/inno/ISCC.exe
+        run: scripts/package windows
       - uses: actions/upload-artifact@v4
         with:
-          name: msi
-          path: target/packages/*.msi
+          name: windows-setup
+          path: target/packages/SebWatch-setup-*.exe
           if-no-files-found: error
 
-  zip:
-    runs-on: windows-latest
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build
-        shell: bash
-        run: scripts/package zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zip
-          path: target/packages/*.zip
-          if-no-files-found: error
-
-  test:
-    needs: [rpm, appimage]
+  test-linux:
+    needs: [linux-setup]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: rpm
+          name: linux-setup
           path: target/packages
-      - uses: actions/download-artifact@v4
-        with:
-          name: appimage
-          path: target/packages
-      - name: Test in Fedora and Ubuntu containers
-        run: chmod +x target/packages/*.AppImage && scripts/test-packages
+      - name: Test Linux installer in Fedora container
+        run: chmod +x target/packages/SebWatch-setup-*-linux-x86_64.sh && scripts/test-packages
       - name: Logs
         if: failure()
         run: tail -n 100 target/logs/packages-*.log
 
   test-windows:
-    needs: [msi, zip]
+    needs: [windows-setup]
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: msi
+          name: windows-setup
           path: target/packages
-      - uses: actions/download-artifact@v4
-        with:
-          name: zip
-          path: target/packages
-      - name: Test MSI install/uninstall and portable zip
+      - name: Test Windows Setup install/upgrade/uninstall
         timeout-minutes: 10
         shell: powershell
         run: '& .\scripts\test-windows-packages.ps1'
@@ -134,15 +112,8 @@ jobs:
         if: failure()
         shell: powershell
         run: |
-          Get-ChildItem -Path 'target\logs' -Include 'msi-*.log', 'windows-packages-*.log' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem -Path 'target\logs' -Include 'setup-*.log', 'windows-packages-*.log' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
             Write-Output "=== $($_.Name) ==="
-            if ($_.Name -like 'msi-*.log') {
-              $hits = Select-String -Path $_.FullName -Pattern 'Return value 3' -Context 2, 2 -ErrorAction SilentlyContinue
-              if ($hits) {
-                Write-Output "--- Return value 3 matches ---"
-                $hits | ForEach-Object { $_.ToString() }
-              }
-            }
             Get-Content -Path $_.FullName -Tail 100 -ErrorAction SilentlyContinue
           }
       - name: Upload failure logs
@@ -155,7 +126,7 @@ jobs:
 
   attach:
     if: github.event_name == 'push'
-    needs: [test, test-windows]
+    needs: [test-linux, test-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -167,8 +138,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: linux-setup
           path: packages
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-setup
+          path: packages
       - name: Check the tag matches the version
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)

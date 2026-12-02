@@ -3,7 +3,7 @@
 
 use slint::ComponentHandle;
 
-use crate::{L10n, LanguageChoice, MainWindow};
+use crate::{L10n, LanguageChoice, MainWindow, SetupWindow};
 
 /// A resolved UI language.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -242,6 +242,21 @@ pub fn apply_resolved(window: &MainWindow, choice: LanguageChoice, lang: Languag
     populate_slint(&l10n, lang);
 }
 
+/// Applies `choice` to the setup wizard window (`L10n` global and active language).
+pub fn apply_setup(window: &SetupWindow, choice: LanguageChoice) -> Language {
+    let lang = resolve(choice);
+    apply_setup_resolved(window, choice, lang);
+    lang
+}
+
+/// Applies an explicit `choice` and resolved `lang` to the setup wizard window.
+pub fn apply_setup_resolved(window: &SetupWindow, choice: LanguageChoice, lang: Language) {
+    set(lang);
+    let l10n = window.global::<L10n>();
+    l10n.set_choice(choice);
+    populate_slint(&l10n, lang);
+}
+
 /// Populates every localized property on Slint's `L10n` global for `lang`.
 pub fn populate_slint(l10n: &L10n<'_>, lang: Language) {
     l10n.set_cjk(lang.is_cjk());
@@ -382,6 +397,56 @@ pub fn populate_slint(l10n: &L10n<'_>, lang: Language) {
             l10n.set_confirm_end_btn("End".into());
             l10n.set_confirm_kill_btn("Kill".into());
             l10n.set_cancel("Cancel".into());
+
+            l10n.set_setup_window_title("SebWatch Setup".into());
+            l10n.set_setup_step_prefix("Step ".into());
+            l10n.set_setup_step_of(" of ".into());
+            l10n.set_setup_step_suffix("".into());
+            l10n.set_setup_welcome_title("Hi! Let's set up SebWatch".into());
+            l10n.set_setup_welcome_intro(
+                "See what each app uses — RAM, CPU, GPU, disk, and network — with the parts adding up to the totals."
+                    .into(),
+            );
+            l10n.set_setup_welcome_details(
+                "This installs SebWatch, its launcher entry, and the system helper for per-app network activity."
+                    .into(),
+            );
+            l10n.set_setup_welcome_upgrade(
+                "Already have SebWatch? This updates it and keeps all your settings.".into(),
+            );
+            l10n.set_setup_install_btn("Install".into());
+            l10n.set_setup_installing_title("Setting up SebWatch".into());
+            l10n.set_setup_phase_packages("Installing SebWatch packages…".into());
+            l10n.set_setup_phase_finishing("Finishing setup…".into());
+            l10n.set_setup_phase_failed("Installation didn't finish".into());
+            l10n.set_setup_phase_packages_hint(
+                "Approve the administrator prompt when asked. Your settings stay.".into(),
+            );
+            l10n.set_setup_phase_finishing_hint(
+                "Checking installed files and helper status…".into(),
+            );
+            l10n.set_setup_retry_btn("Retry".into());
+            l10n.set_setup_common_title("Common settings".into());
+            l10n.set_setup_common_subtitle(
+                "You can change all of these later in SebWatch's menu.".into(),
+            );
+            l10n.set_setup_shortcut_title("Global shortcut".into());
+            l10n.set_setup_shortcut_change("Change…".into());
+            l10n.set_setup_shortcut_press("Press shortcut…".into());
+            l10n.set_setup_helper_title_linux("Network helper".into());
+            l10n.set_setup_helper_desc_linux("Per-app Download & Upload".into());
+            l10n.set_setup_helper_title_windows("Network & Disk helper".into());
+            l10n.set_setup_helper_desc_windows("Per-app Disk, Download & Upload".into());
+            l10n.set_setup_next_btn("Next".into());
+            l10n.set_setup_saving_btn("Saving…".into());
+            l10n.set_setup_ready_title("SebWatch is ready!".into());
+            l10n.set_setup_checking_title("Checking…".into());
+            l10n.set_setup_almost_ready_title("Almost ready".into());
+            l10n.set_setup_still_to_do("Still to do for full monitoring:".into());
+            l10n.set_setup_tip_shortcut("Open or raise SebWatch from anywhere".into());
+            l10n.set_setup_tip_menu("Switch theme, language, or check for updates".into());
+            l10n.set_setup_open_app("Open SebWatch".into());
+            l10n.set_setup_finish_btn("Finish".into());
         }
         Language::ZhCn => {
             l10n.set_win_minimise("最小化".into());
@@ -516,6 +581,51 @@ pub fn populate_slint(l10n: &L10n<'_>, lang: Language) {
             l10n.set_confirm_end_btn("结束".into());
             l10n.set_confirm_kill_btn("强制结束".into());
             l10n.set_cancel("取消".into());
+
+            l10n.set_setup_window_title("SebWatch 安装向导".into());
+            l10n.set_setup_step_prefix("第 ".into());
+            l10n.set_setup_step_of(" / ".into());
+            l10n.set_setup_step_suffix(" 步".into());
+            l10n.set_setup_welcome_title("你好！来安装 SebWatch 吧".into());
+            l10n.set_setup_welcome_intro(
+                "一目了然地查看每个应用占用的内存、CPU、GPU、磁盘与网络，各项之和精确等于系统总量。"
+                    .into(),
+            );
+            l10n.set_setup_welcome_details(
+                "这将安装 SebWatch、应用启动器，以及用于按应用监控网络的系统助手。".into(),
+            );
+            l10n.set_setup_welcome_upgrade(
+                "已经装过 SebWatch？这次会直接更新它，并保留你的全部设置。".into(),
+            );
+            l10n.set_setup_install_btn("安装".into());
+            l10n.set_setup_installing_title("正在安装 SebWatch".into());
+            l10n.set_setup_phase_packages("正在安装 SebWatch 软件包…".into());
+            l10n.set_setup_phase_finishing("正在完成设置…".into());
+            l10n.set_setup_phase_failed("安装未能完成".into());
+            l10n.set_setup_phase_packages_hint(
+                "请在弹出提示时批准管理员权限。你的设置会保留。".into(),
+            );
+            l10n.set_setup_phase_finishing_hint("正在检查已安装文件与助手服务状态…".into());
+            l10n.set_setup_retry_btn("重试".into());
+            l10n.set_setup_common_title("常用设置".into());
+            l10n.set_setup_common_subtitle("这些选项之后都可以随时在 SebWatch 菜单中修改。".into());
+            l10n.set_setup_shortcut_title("全局快捷键".into());
+            l10n.set_setup_shortcut_change("更改…".into());
+            l10n.set_setup_shortcut_press("按下快捷键…".into());
+            l10n.set_setup_helper_title_linux("网络助手".into());
+            l10n.set_setup_helper_desc_linux("按应用统计下载与上传".into());
+            l10n.set_setup_helper_title_windows("网络与磁盘助手".into());
+            l10n.set_setup_helper_desc_windows("按应用统计磁盘、下载与上传".into());
+            l10n.set_setup_next_btn("下一步".into());
+            l10n.set_setup_saving_btn("正在保存…".into());
+            l10n.set_setup_ready_title("SebWatch 已准备就绪！".into());
+            l10n.set_setup_checking_title("正在检查…".into());
+            l10n.set_setup_almost_ready_title("即将就绪".into());
+            l10n.set_setup_still_to_do("完成以下检查即可启用全部监控功能：".into());
+            l10n.set_setup_tip_shortcut("随时随地打开或唤起 SebWatch".into());
+            l10n.set_setup_tip_menu("切换主题、语言或检查更新".into());
+            l10n.set_setup_open_app("打开 SebWatch".into());
+            l10n.set_setup_finish_btn("完成".into());
         }
     }
 }

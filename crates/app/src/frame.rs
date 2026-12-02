@@ -9,7 +9,7 @@ use slint::winit_030::winit::dpi::PhysicalPosition;
 use slint::winit_030::winit::window::{ResizeDirection, Window};
 use slint::{ComponentHandle, LogicalPosition, Weak};
 
-use crate::{MainWindow, ResizeEdge, WindowFrame};
+use crate::{MainWindow, ResizeEdge, SetupWindow, WindowFrame};
 
 #[cfg(windows)]
 mod windows;
@@ -18,6 +18,17 @@ pub fn decorate(window: &MainWindow) {
     #[cfg(windows)]
     windows::decorate(window);
     let frame = window.global::<WindowFrame>();
+    wire_frame(window, &frame);
+}
+
+pub fn decorate_setup(window: &SetupWindow) {
+    #[cfg(windows)]
+    windows::decorate_setup(window);
+    let frame = window.global::<WindowFrame>();
+    wire_frame(window, &frame);
+}
+
+fn wire_frame<C: ComponentHandle + 'static>(window: &C, frame: &WindowFrame<'_>) {
     let weak = window.as_weak();
     frame.on_drag(move || {
         winit(&weak, |window| drop(window.drag_window()));
@@ -67,13 +78,13 @@ pub fn decorate(window: &MainWindow) {
     });
 }
 
-fn winit(weak: &Weak<MainWindow>, act: impl FnOnce(&Window)) {
+fn winit<C: ComponentHandle>(weak: &Weak<C>, act: impl FnOnce(&Window)) {
     with(weak, |component| {
         component.window().with_winit_window(act);
     });
 }
 
-fn with(weak: &Weak<MainWindow>, act: impl FnOnce(&MainWindow)) {
+fn with<C: ComponentHandle>(weak: &Weak<C>, act: impl FnOnce(&C)) {
     if let Some(component) = weak.upgrade() {
         act(&component);
     }
@@ -82,7 +93,7 @@ fn with(weak: &Weak<MainWindow>, act: impl FnOnce(&MainWindow)) {
 // The compositor moves or resizes the window and keeps the button's release, so Slint would
 // think the press never ended and send every later click to the title bar. The release goes
 // outside the window, so it is not a click.
-fn released(weak: &Weak<MainWindow>) {
+fn released<C: ComponentHandle + 'static>(weak: &Weak<C>) {
     let weak = weak.clone();
     slint::Timer::single_shot(Duration::ZERO, move || {
         with(&weak, |component| {
