@@ -6,7 +6,7 @@ Name:           sebwatch
 Version:        %{pkg_version}
 Release:        1
 Summary:        See what each app uses: CPU, memory, GPU, disk and network
-License:        MIT
+License:        Apache-2.0
 URL:            https://github.com/S-Sebb/SebWatch
 ExclusiveArch:  x86_64
 

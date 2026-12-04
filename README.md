@@ -161,7 +161,7 @@ scripts/screenshots out/  # draw the window in each theme offscreen, with sample
 
 ## Licence
 
-SebWatch is under the [MIT licence](LICENSE), Copyright (c) 2026 S-Sebb. Its window is built with
+SebWatch is under the [Apache 2.0 licence](LICENSE), Copyright 2026 S-Sebb. Its window is built with
 [Slint](https://slint.dev), under Slint's royalty-free licence:
 
 <a href="https://slint.dev"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg" height="48" alt="Made with Slint" /></a>
